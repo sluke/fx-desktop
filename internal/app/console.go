@@ -1,6 +1,7 @@
 package app
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -67,14 +68,12 @@ func (ctl *consoleController) attach(run *consoleRun) *consoleRun {
 }
 
 // trimConsoles drops the oldest finished run while the drawer holds more than
-// its limit. A run that is still working is never closed for space: when every
-// tab is live the drawer keeps them all, because closing one would kill work
-// the user started.
+// its limit, keeping live runs and the output the user is currently reading.
 func (ctl *consoleController) trim() {
 	for len(ctl.runs) > consoleRunLimit {
 		drop := -1
 		for i, run := range ctl.runs {
-			if run.exited {
+			if run.exited && run.id != ctl.window.shell.ConsoleRun {
 				drop = i
 				break
 			}
@@ -82,13 +81,17 @@ func (ctl *consoleController) trim() {
 		if drop < 0 {
 			return
 		}
-		run := ctl.runs[drop]
-		run.removed = true
-		if run.term != nil {
-			run.term.Close()
-		}
-		ctl.runs = append(ctl.runs[:drop], ctl.runs[drop+1:]...)
+		ctl.removeRun(drop)
 	}
+}
+
+func (ctl *consoleController) removeRun(i int) {
+	run := ctl.runs[i]
+	run.removed = true
+	if run.term != nil {
+		run.term.Close()
+	}
+	ctl.runs = slices.Delete(ctl.runs, i, i+1)
 }
 
 // activeConsole is the run the drawer draws, or nil when the selection points
@@ -180,16 +183,14 @@ func (c *Coordinator) startConsoleTerminal(s *ProjectWindow, run *consoleRun, cm
 	return s.console.attach(run), nil
 }
 
-// finishConsoleRun records a run's end. The tab stays: the output and the exit
-// code are the point of a console, and a window that vanished on exit could
-// never be read twice.
+// finishConsoleRun records a run's end and keeps its output within the tab limit.
 func (c *Coordinator) finishConsoleRun(s *ProjectWindow, run *consoleRun, code int) {
 	s.console.finish(run, code)
 }
 
 // finish records a run's end.
 func (ctl *consoleController) finish(run *consoleRun, code int) {
-	if run.removed {
+	if run.removed || run.exited {
 		return
 	}
 	run.exited = true
@@ -197,6 +198,7 @@ func (ctl *consoleController) finish(run *consoleRun, code int) {
 	if run.done != nil {
 		run.done(code)
 	}
+	ctl.trim()
 	ctl.window.invalidate()
 }
 
@@ -291,11 +293,7 @@ func (ctl *consoleController) closeRun(id uint64) {
 		if run.id != id {
 			continue
 		}
-		run.removed = true
-		if run.term != nil {
-			run.term.Close()
-		}
-		ctl.runs = append(ctl.runs[:i], ctl.runs[i+1:]...)
+		ctl.removeRun(i)
 		if ctl.window.shell.ConsoleRun == id {
 			// Fall to the run that took its place, or to the one before it.
 			ctl.window.shell.ConsoleRun = 0

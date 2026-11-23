@@ -180,7 +180,9 @@ func (w *workspaceController) publishGit(gen uint64, info *GitInfo, err error) b
 // changeStamp is what one working-tree read says about one changed file: the
 // facts that move when the file's diff would. It is compared, never shown.
 type changeStamp struct {
+	base        string
 	renamedFrom string
+	recreated   bool
 	listed      bool
 	kind        string
 	adds, dels  int
@@ -194,15 +196,18 @@ func stampFor(git *GitInfo, path string) changeStamp {
 	}
 	for _, change := range git.Changes {
 		if change.Path == path {
-			return changeStamp{renamedFrom: git.RenamedFrom[path], listed: true, kind: change.Kind, adds: change.Adds, dels: change.Dels, modified: git.Modified[path]}
+			return changeStamp{
+				base: git.Base, renamedFrom: git.RenamedFrom[path], recreated: git.Recreated[path],
+				listed: true, kind: change.Kind, adds: change.Adds, dels: change.Dels, modified: git.Modified[path],
+			}
 		}
 	}
-	return changeStamp{}
+	return changeStamp{base: git.Base}
 }
 
 // beginReviewRead starts one diff selection: it becomes the path on screen
 // immediately, and its generation is what a late reply must still match.
-func (w *workspaceController) beginReviewRead(path string) uint64 {
+func (w *workspaceController) beginReviewRead(path string) (uint64, changeStamp) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.reviewGen++
@@ -210,7 +215,7 @@ func (w *workspaceController) beginReviewRead(path string) uint64 {
 	w.reviewBusy = true
 	w.reviewNote = ""
 	w.reviewSeen = stampFor(w.git, path)
-	return w.reviewGen
+	return w.reviewGen, w.reviewSeen
 }
 
 // reviewLoading reports whether path's diff is being read right now.
@@ -251,6 +256,11 @@ func (w *workspaceController) publishReview(gen uint64, path string, lines []wor
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if gen != w.reviewGen || w.reviewPath != path {
+		return false
+	}
+	if w.git != nil && w.git.Base != w.reviewSeen.base {
+		// The Git refresh can publish before its reconciliation runs on the
+		// app loop. An old-base read must not publish in that interval.
 		return false
 	}
 	w.reviewBusy = false

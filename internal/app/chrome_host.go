@@ -176,7 +176,7 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 	a.ManageWorkspace = func() { c.openManagement(s) }
 	a.OpenHistory = func() { mygo.App.WhenReady(func() { c.openHistory(s) }) }
 	a.Commit = nativeAction(func() { c.commitChanges(s) })
-	a.RefreshChanges = nativeAction(func() { s.startGitRefresh() })
+	a.RefreshChanges = nativeAction(func() { s.startGitRefresh(true) })
 	// The review drawer reads one workspace's tree. A command window has
 	// none, so it gets no entry point — not even a status-strip button.
 	// A project that is not a git repository has nothing the drawer could
@@ -388,7 +388,7 @@ func (c *Coordinator) runCommand(s *ProjectWindow, id string) {
 	case "docs":
 		openDocs()
 	case "refresh-git":
-		s.startGitRefresh()
+		s.startGitRefresh(true)
 	case "review-changes":
 		c.toggleReview(s)
 	case "session-interrupt":
@@ -452,7 +452,7 @@ func (c *Coordinator) commitChanges(s *ProjectWindow) {
 		finalOut, finalErr := out, err
 		s.dispatch(func() {
 			s.shell.GitWriteBusy = false
-			s.startGitRefresh()
+			s.startGitRefresh(false)
 			s.invalidate()
 			if finalErr != nil {
 				mygo.Dialog.Error("Commit", firstLineWith(finalOut, finalErr.Error()))
@@ -517,7 +517,7 @@ func (c *Coordinator) stageAll(s *ProjectWindow) {
 		finalOut, finalErr := out, err
 		s.dispatch(func() {
 			s.shell.GitWriteBusy = false
-			s.startGitRefresh()
+			s.startGitRefresh(false)
 			s.invalidate()
 			if finalErr != nil {
 				mygo.Dialog.Error("Stage all", firstLineWith(finalOut, finalErr.Error()))

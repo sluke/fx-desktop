@@ -57,7 +57,7 @@ func (c *Coordinator) toggleReview(s *ProjectWindow) {
 // its own budget — because that is the read that can still answer for it.
 // The stamp taken for that read is "not listed", so later partial lists that
 // still omit the file cost nothing further.
-func (s *ProjectWindow) reconcileReview() {
+func (s *ProjectWindow) reconcileReview(forceDiff bool) {
 	path := s.shell.ReviewPath
 	if path == "" {
 		return
@@ -70,7 +70,7 @@ func (s *ProjectWindow) reconcileReview() {
 		s.shell.ReviewPath = ""
 		s.workspace.clearReview()
 		s.invalidate()
-	case stale && s.shell.ReviewOpen:
+	case (stale || forceDiff) && s.shell.ReviewOpen:
 		// Closed, the drawer reloads when it is opened; there is nobody to
 		// read the diff until then.
 		s.loadReviewDiff(path)
@@ -110,11 +110,7 @@ func (s *ProjectWindow) loadReviewDiff(path string) {
 	// The selection is ticketed here, on the app loop, before the read
 	// starts: A→B→A gives each A its own generation, so the first A's late
 	// answer cannot pass on a path comparison alone (N4).
-	gen := s.workspace.beginReviewRead(path)
-	var from string
-	if git, _ := s.workspace.gitSnapshot(); git != nil {
-		from = git.RenamedFrom[path]
-	}
+	gen, target := s.workspace.beginReviewRead(path)
 	s.invalidate()
 
 	// The scope belongs to the selection, so it is claimed here rather than
@@ -123,7 +119,7 @@ func (s *ProjectWindow) loadReviewDiff(path string) {
 	scope, stop := s.scope("review")
 	go func() {
 		defer stop()
-		lines, omitted, truncated, err := gitFileDiffFrom(scope, s.project, path, from)
+		lines, omitted, truncated, err := gitFileDiffFrom(scope, s.project, path, target)
 		if scope.Err() != nil {
 			return
 		}
@@ -145,6 +141,11 @@ func (c *Coordinator) sessionReview(s *ProjectWindow) chrome.ReviewData {
 	d.Omitted = s.workspace.reviewMore
 	d.Note = s.workspace.reviewNote
 	d.Busy = s.workspace.reviewBusy
+	if git != nil && d.Selected != "" && git.Base != s.workspace.reviewSeen.base {
+		// The refresh has published a new base and the app loop is about
+		// to reconcile the selected diff.
+		d.Diff, d.Omitted, d.Note, d.Busy = nil, 0, "", true
+	}
 	s.workspace.mu.Unlock()
 	d.Workspace = workspaceState(git, err)
 	if git != nil {

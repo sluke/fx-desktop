@@ -20,7 +20,7 @@ func reviewing(t *testing.T) *ProjectWindow {
 		{Path: "earlier.txt", Kind: "M", Adds: 1},
 		{Path: "later.txt", Kind: "M", Adds: 2},
 	}}, nil)
-	gen := s.workspace.beginReviewRead("later.txt")
+	gen, _ := s.workspace.beginReviewRead("later.txt")
 	if !s.workspace.publishReview(gen, "later.txt", []workspace.DiffLine{{Text: "+kept"}}, 0, false, nil) {
 		t.Fatal("the fixture's diff was not published")
 	}
@@ -53,7 +53,7 @@ func TestReviewSelectionFollowsListCompleteness(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := reviewing(t)
 			s.workspace.setGit(tc.next, nil)
-			s.reconcileReview()
+			s.reconcileReview(false)
 			d := (&Coordinator{}).sessionReview(s)
 			if tc.keep {
 				if s.shell.ReviewPath != "later.txt" || d.Selected != "later.txt" || len(d.Diff) != 1 {
@@ -85,13 +85,13 @@ func TestReviewPartialListRechecksTheFileOnce(t *testing.T) {
 	}
 	before := reviewGen(s)
 	s.workspace.setGit(partial(), nil)
-	s.reconcileReview()
+	s.reconcileReview(false)
 	if got := reviewGen(s); got != before+1 {
 		t.Fatalf("the unconfirmed file was read %d times, want once", got-before)
 	}
 	for i := 0; i < 3; i++ {
 		s.workspace.setGit(partial(), nil)
-		s.reconcileReview()
+		s.reconcileReview(false)
 	}
 	if got := reviewGen(s); got != before+1 {
 		t.Fatalf("a quiet partial tree cost %d more reads", got-before-1)
@@ -102,13 +102,13 @@ func TestReviewPartialListRechecksTheFileOnce(t *testing.T) {
 
 	// The complete list names it again: the stamp moved, so it is read once.
 	s.workspace.setGit(&GitInfo{Changes: []workspace.Change{{Path: "later.txt", Kind: "M", Adds: 2}}}, nil)
-	s.reconcileReview()
+	s.reconcileReview(false)
 	if got := reviewGen(s); got != before+2 || s.shell.ReviewPath != "later.txt" {
 		t.Fatalf("gen moved %d, path %q", got-before, s.shell.ReviewPath)
 	}
 	// And a complete list without it is the confirmed removal.
 	s.workspace.setGit(&GitInfo{}, nil)
-	s.reconcileReview()
+	s.reconcileReview(false)
 	if s.shell.ReviewPath != "" || (&Coordinator{}).sessionReview(s).Selected != "" {
 		t.Fatal("a complete list did not clear the committed file")
 	}

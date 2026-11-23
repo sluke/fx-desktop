@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo"
 
 	"fx-desktop/internal/app/chrome"
+	"fx-desktop/internal/safedir"
 )
 
 // maxFileEntries bounds one folder's row count. A workspace folder can hold
@@ -161,7 +162,7 @@ func readFileEntries(ctx context.Context, dir string, byModified bool) ([]fileEn
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	f, err := os.Open(dir)
+	f, err := safedir.Open(dir)
 	if err != nil {
 		return nil, 0, err
 	}

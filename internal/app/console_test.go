@@ -222,6 +222,29 @@ func TestConsoleTabsStayBoundedWithoutKillingRunningRuns(t *testing.T) {
 	}
 }
 
+func TestConsoleReclaimsFinishedOverflowAndKeepsActiveRun(t *testing.T) {
+	s := consoleSession()
+	var runs []*consoleRun
+	for range consoleRunLimit + 4 {
+		runs = append(runs, s.console.attach(&consoleRun{}))
+	}
+	s.console.selectRun(runs[0].id)
+	completed := 0
+	runs[1].done = func(int) { completed++ }
+	s.console.finish(runs[0], 0)
+	s.console.finish(runs[1], 0)
+	s.console.finish(runs[1], 0)
+	if completed != 1 || !runs[1].removed || len(s.console.runs) != len(runs)-1 {
+		t.Fatalf("finished run retained or callback repeated: tabs=%d completed=%d", len(s.console.runs), completed)
+	}
+	for _, run := range runs[2:] {
+		s.console.finish(run, 0)
+	}
+	if len(s.console.runs) != consoleRunLimit || s.console.active() != runs[0] || s.console.runs[1] != runs[5] {
+		t.Fatalf("want the selected run and the newest seven, got %+v", s.console.data())
+	}
+}
+
 func TestToggleConsoleAcceptsShellInput(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX shell syntax")

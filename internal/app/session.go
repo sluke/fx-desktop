@@ -444,12 +444,12 @@ func (s *ProjectWindow) agentState() chrome.Agent {
 // generation is allocated here — where the refresh is asked for — rather than
 // inside the goroutine, so a read that starts late cannot claim to be newer
 // than one requested after it (N4).
-func (s *ProjectWindow) startGitRefresh() {
+func (s *ProjectWindow) startGitRefresh(forceDiff bool) {
 	ctx, stop := s.scope("git")
 	gen := s.workspace.beginGitRead()
 	go func() {
 		defer stop()
-		s.readGit(ctx, gen)
+		s.readGit(ctx, gen, forceDiff)
 	}()
 }
 
@@ -457,13 +457,13 @@ func (s *ProjectWindow) startGitRefresh() {
 func (s *ProjectWindow) refreshGit() {
 	ctx, stop := s.scope("git")
 	defer stop()
-	s.readGit(ctx, s.workspace.beginGitRead())
+	s.readGit(ctx, s.workspace.beginGitRead(), false)
 }
 
 // readGit performs one read and publishes it only while it is still the
 // newest. A result that lost the race is dropped instead of repainting a
 // snapshot that a newer read already replaced.
-func (s *ProjectWindow) readGit(ctx context.Context, gen uint64) {
+func (s *ProjectWindow) readGit(ctx context.Context, gen uint64, forceDiff bool) {
 	info, err := gitInfo(ctx, s.project)
 	if ctx.Err() != nil {
 		return
@@ -471,7 +471,7 @@ func (s *ProjectWindow) readGit(ctx context.Context, gen uint64) {
 	if s.workspace.publishGit(gen, info, err) {
 		s.invalidate()
 		// The drawer's file follows the tree it was read from.
-		s.dispatch(s.reconcileReview)
+		s.dispatch(func() { s.reconcileReview(forceDiff) })
 	}
 }
 
@@ -707,7 +707,7 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 	c.addSession(s)
 	s.startConversation(s.chat)
 
-	s.startGitRefresh()
+	s.startGitRefresh(false)
 	s.startFxRefresh()
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)

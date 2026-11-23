@@ -322,7 +322,7 @@ func TestGitInfoReadsQuotedAndRenamedPaths(t *testing.T) {
 	if info.RenamedFrom["new name.go"] != "old name.go" {
 		t.Fatal("rename source was lost")
 	}
-	lines, _, _, err := gitFileDiffFrom(context.Background(), dir, "new name.go", info.RenamedFrom["new name.go"])
+	lines, _, _, err := gitFileDiffFrom(context.Background(), dir, "new name.go", stampFor(info, "new name.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +539,7 @@ func TestGitLastCommitReadsTime(t *testing.T) {
 	isolateWithGit(t)
 	dir := t.TempDir()
 	runGit(t, dir, "init", "-q")
-	if got := gitLastCommit(context.Background(), dir); !got.IsZero() {
+	if got := gitLastCommit(context.Background(), dir, "HEAD"); !got.IsZero() {
 		t.Fatalf("a repository with no commits has no commit time, got %v", got)
 	}
 	runGit(t, dir, "config", "user.email", "t@e.com")
@@ -549,7 +549,7 @@ func TestGitLastCommitReadsTime(t *testing.T) {
 	}
 	runGit(t, dir, "add", "-A")
 	runGit(t, dir, "commit", "-q", "-m", "init")
-	got := gitLastCommit(context.Background(), dir)
+	got := gitLastCommit(context.Background(), dir, "HEAD")
 	if got.IsZero() {
 		t.Fatal("expected a commit time after committing")
 	}
