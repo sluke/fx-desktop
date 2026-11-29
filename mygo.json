@@ -3,7 +3,7 @@
   "identifier": "com.github.sluke.fenghuang",
   "version": "0.2.181",
   "out": "outputs",
-  "icon": "resources/FH-icon-1024.png",
+  "icon": "resources/FH.iconset/icon_256x256.png",
   "urlSchemes": ["fenghuang"],
   "resourcesExclude": ["FH-icon-1024.png", "FH-icon.icns", "FH-Dock.icns", "FH.iconset", ".DS_Store"],
   "macos": {

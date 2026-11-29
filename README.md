@@ -111,7 +111,7 @@ internal/projects/     recent projects and persistence
 internal/prefs/        application preferences
 internal/configdir/    platform config paths
 internal/sessionstats/ per-conversation usage records
-resources/FH-icon-1024.png  app icon source for cross-platform packaging
+resources/FH.iconset/icon_256x256.png  desktop icon for cross-platform packaging
 resources/FH-Dock.icns      macOS bundle icon
 ```
 

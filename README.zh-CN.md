@@ -111,7 +111,7 @@ internal/projects/      最近项目及持久化
 internal/prefs/         应用偏好设置
 internal/configdir/     各平台配置目录
 internal/sessionstats/  每个会话的用量记录
-resources/FH-icon-1024.png  跨平台打包图标源文件
+resources/FH.iconset/icon_256x256.png  跨平台桌面图标
 resources/FH-Dock.icns      macOS 应用包图标
 ```
 
