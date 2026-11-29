@@ -1,7 +1,7 @@
 {
   "name": "Fenghuang",
   "identifier": "com.github.sluke.fenghuang",
-  "version": "0.2.18",
+  "version": "0.2.181",
   "out": "outputs",
   "icon": "resources/FH-icon-1024.png",
   "urlSchemes": ["fenghuang"],
