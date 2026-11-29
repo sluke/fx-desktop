@@ -17,7 +17,7 @@ func TestModuleIntegrations(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	if _, ok := app.ProjectFromURL("fx-desktop://open?path=/x"); !ok {
+	if _, ok := app.ProjectFromURL("fenghuang://open?path=/x"); !ok {
 		t.Fatal("deeplink")
 	}
 }

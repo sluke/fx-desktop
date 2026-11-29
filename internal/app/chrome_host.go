@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo"
 
 	"fx-desktop/internal/app/chrome"
+	"fx-desktop/internal/brand"
 	"fx-desktop/internal/prefs"
 )
 
@@ -635,9 +636,9 @@ func (c *Coordinator) focusNextAttention(current *ProjectWindow) {
 func sessionTitle(project string) string {
 	base := filepath.Base(project)
 	if base == "" || base == "." || base == string(filepath.Separator) {
-		return "fx"
+		return brand.Name
 	}
-	return "fx — " + base
+	return brand.Name + " — " + base
 }
 
 func (c *Coordinator) newSession(w *mygo.Window) {

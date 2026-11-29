@@ -1,12 +1,20 @@
-# fx Desktop
+# Fenghuang
 
 [简体中文](README.zh-CN.md)
 
 Community desktop client for [fx](https://fx.sh/) — a native [MyGo](https://github.com/egoist/mygo) app that connects to the **fx** agent over ACP. Conversations, tool output and permissions are rendered natively; noninteractive fx commands run behind native forms, and the in-window console runs interactive authentication or a full fx terminal session with optional agent profiles and multiple instances.
 
-This is not an official Vercel Labs release.
+Fenghuang is maintained independently of Vercel Labs.
 
 **Platforms:** macOS and Linux. The official fx 0.0.18 macOS binary requires macOS 15 or later.
+
+## The name
+
+The name **Fenghuang** comes from the first and fourth letters of `fx.sh`, counting only letters. **F** and **H** form **FH**, the initials of *Feng* and *Huang*.
+
+**Emerald Fenghuang** (翠凤凰) draws on the fenghuang of Chinese tradition. Its emerald plumage and rising silhouette express a quick, precise and composed style.
+
+**Swift. Sharp. Soaring.** Swift in everyday interaction, sharp in how it presents tools and decisions, and ready to move from a single conversation to a full project workflow.
 
 ## Features
 
@@ -25,7 +33,7 @@ This is not an official Vercel Labs release.
 - **Everyday shell** — command palette, recent projects, open-folder, restore-last-project, reveal-in-Finder
 - **fx management** — install or upgrade fx, run `fx doctor`, open the fx state directory
 - **Preferences** — default project folder, theme, terminal font, tray and update behavior
-- **System integration** — menu-bar tray, close-to-tray, single instance and `fx-desktop://` deep links
+- **System integration** — menu-bar tray, close-to-tray, single instance and `fenghuang://` deep links
 - **Themes** — System, Light and Dark, previewed live and applied everywhere when saved
 
 ## Requirements
@@ -59,7 +67,7 @@ FX_DESKTOP_FX_PATH=/path/to/fx go tool mygo dev
 go tool mygo build
 ```
 
-The packaged app and installer land in `outputs/` (gitignored). For a local build without the DMG:
+The packaged app and installer land in `outputs/` (gitignored). On macOS the bundle is named `Fenghuang.app`. For a local build without the DMG:
 
 ```bash
 go tool mygo build -skip-dmg
@@ -103,13 +111,16 @@ internal/projects/     recent projects and persistence
 internal/prefs/        application preferences
 internal/configdir/    platform config paths
 internal/sessionstats/ per-conversation usage records
-resources/icon.png     app icon used by the MyGo packager
+resources/FH-icon-1024.png  app icon source for cross-platform packaging
+resources/FH-Dock.icns      macOS bundle icon
 ```
 
 ## Deep link
 
+Use `fenghuang://` for project links after upgrading.
+
 ```text
-fx-desktop://open?path=/Users/you/myproject
+fenghuang://open?path=/Users/you/myproject
 ```
 
 ## License

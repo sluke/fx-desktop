@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"fx-desktop/internal/brand"
 	"fx-desktop/internal/cmdlimit"
 )
 
@@ -249,7 +250,7 @@ func Install(ctx context.Context) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "fx-desktop")
+	req.Header.Set("User-Agent", brand.Name)
 	resp, err := installDo(req)
 	if err != nil {
 		return "", err
@@ -297,7 +298,7 @@ func downloadArchive(ctx context.Context, downloadURL, target string) (string, e
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "fx-desktop")
+	req.Header.Set("User-Agent", brand.Name)
 	resp, err := installDo(req)
 	if err != nil {
 		return "", err
@@ -335,7 +336,7 @@ func verifyChecksum(ctx context.Context, downloadURL, assetName, archivePath str
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "fx-desktop")
+	req.Header.Set("User-Agent", brand.Name)
 	resp, err := installDo(req)
 	if err != nil {
 		return fmt.Errorf("checksum: %w", err)

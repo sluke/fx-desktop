@@ -17,7 +17,7 @@ func noop() {}
 func testHost() (Host, *ShellState) {
 	sh := DefaultShell()
 	h := Host{
-		Title:       "fx — proj",
+		Title:       "Fenghuang — proj",
 		Subtitle:    "~/Projects/proj",
 		StatusLeft:  []string{"fx v0.0.13"},
 		StatusHi:    "● 1 modified",
@@ -395,7 +395,7 @@ func TestCenterPageRenders(t *testing.T) {
 	ts := ui.NewTester(func(c *ui.Context) {
 		CenterPage(c, "02 / PROJECT", "Open a project", "Pick a folder.", "Choose folder…", func() {})
 	}, 1280, 800)
-	mustHave(t, ts, "fx", "Open a project", "Pick a folder.", "Choose folder…")
+	mustHave(t, ts, "FH", "Fenghuang", "Open a project", "Pick a folder.", "Choose folder…")
 }
 
 // ---- interaction: clicks drive shell state and fire the wired actions ----

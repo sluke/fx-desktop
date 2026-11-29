@@ -4,9 +4,11 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+
+	"fx-desktop/internal/brand"
 )
 
-// ProjectFromURL parses fx-desktop://open?path=/abs/project.
+// ProjectFromURL parses fenghuang://open?path=/abs/project.
 //
 // The path must be absolute. A link is handed over by the system from
 // wherever it was clicked, so a relative path would be resolved against
@@ -16,7 +18,7 @@ func ProjectFromURL(raw string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	if u.Scheme != "fx-desktop" {
+	if u.Scheme != brand.Slug {
 		return "", false
 	}
 	switch strings.ToLower(u.Host) {

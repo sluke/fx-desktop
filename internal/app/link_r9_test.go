@@ -16,10 +16,10 @@ import (
 // resolved against whatever directory the app started in.
 func TestRegressionR9_LinkPathMustBeAbsolute(t *testing.T) {
 	for _, raw := range []string{
-		"fx-desktop://open?path=relative/dir",
-		"fx-desktop://open?path=..%2F..%2Ftmp",
-		"fx-desktop://open?path=.",
-		"fx-desktop://?path=Users/Shared/x",
+		"fenghuang://open?path=relative/dir",
+		"fenghuang://open?path=..%2F..%2Ftmp",
+		"fenghuang://open?path=.",
+		"fenghuang://?path=Users/Shared/x",
 	} {
 		if got, ok := ProjectFromURL(raw); ok {
 			t.Errorf("ProjectFromURL(%q) = %q, want it refused", raw, got)
@@ -28,7 +28,7 @@ func TestRegressionR9_LinkPathMustBeAbsolute(t *testing.T) {
 			t.Errorf("ProjectRequestFromArg(%q) = %+v, want it refused", raw, got)
 		}
 	}
-	request, ok := ProjectRequestFromArg("fx-desktop://open?path=%2Fdl%2Fproj", "/work/wd")
+	request, ok := ProjectRequestFromArg("fenghuang://open?path=%2Fdl%2Fproj", "/work/wd")
 	if !ok || request.Path != "/dl/proj" || !request.FromLink {
 		t.Errorf("a link argument = %+v, %v", request, ok)
 	}
@@ -74,7 +74,7 @@ func TestRegressionR9_LinkToUnknownFolderAsksFirst(t *testing.T) {
 
 	// The second-instance route (a link in argv) takes the same question.
 	c, asked, opened = linkCoordinator(t)
-	c.HandleSecondInstance([]string{"--flag", "fx-desktop://open?path=" + unknown}, "/work/wd")
+	c.HandleSecondInstance([]string{"--flag", "fenghuang://open?path=" + unknown}, "/work/wd")
 	if len(*asked) != 1 || len(*opened) != 0 {
 		t.Errorf("link in argv: asked %v, opened %v; want one question and nothing opened", *asked, *opened)
 	}

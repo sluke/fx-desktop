@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"fx-desktop/internal/acp"
+	"fx-desktop/internal/brand"
 	"fx-desktop/internal/conversation"
 	"fx-desktop/internal/sessionstats"
 	"fx-desktop/internal/workspace"
@@ -748,7 +749,7 @@ func (c *chatSession) start() (*acp.Client, error) {
 			} `json:"_meta"`
 		} `json:"agentCapabilities"`
 	}
-	if err = client.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "fx-desktop", "version": "0.2.18"}, "clientCapabilities": map[string]any{"session": map[string]any{"notices": map[string]any{}}}, "_meta": map[string]any{"fx": map[string]bool{"terminal": false}}}, &init); err != nil {
+	if err = client.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": brand.Slug, "version": "0.2.18"}, "clientCapabilities": map[string]any{"session": map[string]any{"notices": map[string]any{}}}, "_meta": map[string]any{"fx": map[string]bool{"terminal": false}}}, &init); err != nil {
 		return client, c.abandonStart(client, err)
 	}
 	if init.ProtocolVersion != 1 {

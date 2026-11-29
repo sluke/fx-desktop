@@ -1,10 +1,13 @@
 {
-  "name": "fx",
-  "identifier": "sh.fx.desktop",
+  "name": "Fenghuang",
+  "identifier": "com.github.sluke.fenghuang",
   "version": "0.2.18",
   "out": "outputs",
-  "urlSchemes": ["fx-desktop"],
+  "icon": "resources/FH-icon-1024.png",
+  "urlSchemes": ["fenghuang"],
+  "resourcesExclude": ["FH-icon-1024.png", "FH-icon.icns", "FH-Dock.icns", "FH.iconset", ".DS_Store"],
   "macos": {
-    "minimumSystemVersion": "13.0"
+    "minimumSystemVersion": "13.0",
+    "icon": "resources/FH-Dock.icns"
   }
 }

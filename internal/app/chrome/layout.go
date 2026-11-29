@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"fx-desktop/internal/brand"
 	"fx-desktop/internal/workspace"
 )
 
@@ -537,7 +538,7 @@ func titleBar(c *ui.Context, h Host, p Palette, sh *ShellState) {
 		Children(func() {
 			title := h.Title
 			if title == "" {
-				title = "fx"
+				title = brand.Name
 			}
 			if !h.CenterOnly {
 				ui.Button(c, "").Label("Toggle Sidebar").Tooltip("Toggle Sidebar (⌘B)").
@@ -583,12 +584,12 @@ func titleBar(c *ui.Context, h Host, p Palette, sh *ShellState) {
 		})
 }
 
-// brandMark is the small bordered fx tile at the head of the toolbar: the
+// brandMark is the small bordered FH tile at the head of the toolbar: the
 // product's signature, not another menu.
 func brandMark(c *ui.Context, p Palette) {
 	ui.Row(c).Width(24).Height(24).Center().Radius(RadiusControl).Shrink(0).
 		Background(p.Surface).BorderWidth(1).BorderColor(p.Edge).Children(func() {
-		ui.Text(c, "fx").Font(MonoFont).FontSize(TypeControl).FontWeight(600).TextColor(p.InkStrong)
+		ui.Text(c, brand.Monogram).Font(MonoFont).FontSize(TypeControl).FontWeight(600).TextColor(p.InkStrong)
 	})
 }
 
@@ -1525,9 +1526,9 @@ func CenterSteps(c *ui.Context, index, title, subtitle string, steps []Step, pri
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(Space4).Children(func() {
 				ui.Row(c).Width(30).Height(30).Center().Radius(RadiusControl).Background(p.Surface).
 					BorderWidth(1).BorderColor(p.Edge).Children(func() {
-					ui.Text(c, "fx").Font(MonoFont).FontSize(TypeInput).FontWeight(600).TextColor(p.InkStrong)
+					ui.Text(c, brand.Monogram).Font(MonoFont).FontSize(TypeInput).FontWeight(600).TextColor(p.InkStrong)
 				})
-				ui.Text(c, "fx").Font(MonoFont).FontSize(DisplayTitle).FontWeight(600).LetterSpacing(-0.6).TextColor(p.InkStrong)
+				ui.Text(c, brand.Name).Font(MonoFont).FontSize(DisplayTitle).FontWeight(600).LetterSpacing(-0.6).TextColor(p.InkStrong)
 				ui.Box(c).Grow(1)
 				if index != "" {
 					badge(c, p, index, p.Accent)

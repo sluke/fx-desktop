@@ -18,7 +18,7 @@ func TestPickerViewRenders(t *testing.T) {
 	c := NewCoordinator()
 	c.fxVersion = "fx v0.0.13"
 	ts := ui.NewTester(c.pickerView, 1280, 800)
-	for _, want := range []string{"Open a project", "Choose folder…", "fx v0.0.13"} {
+	for _, want := range []string{"Fenghuang — Open a project", "FH", "Choose folder…", "fx v0.0.13"} {
 		if !ts.HasText(want) {
 			t.Errorf("picker is missing %q\nhave: %v", want, ts.Texts())
 		}
@@ -37,7 +37,7 @@ func TestPickerViewWithoutVersion(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
 	ts := ui.NewTester(c.pickerView, 1280, 800)
-	if !ts.HasText("Select a folder. fx runs the agent in that directory") {
+	if !ts.HasText("Select a folder to run the fx agent") {
 		t.Errorf("lede: %v", ts.Texts())
 	}
 }
@@ -106,7 +106,7 @@ func TestWelcomeViewRendersInstallStep(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
 	ts := ui.NewTester(c.welcomeView, 1280, 800)
-	for _, want := range []string{"Install the fx CLI", "Download fx", "Documentation"} {
+	for _, want := range []string{"Fenghuang — Setup", "Fenghuang", "FH", "Install the fx CLI", "Download fx", "Documentation"} {
 		if !ts.HasText(want) {
 			t.Errorf("welcome is missing %q\nhave: %v", want, ts.Texts())
 		}

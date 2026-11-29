@@ -662,7 +662,7 @@ func TestDesignSystemAudit(t *testing.T) {
 		return
 	}
 	var b strings.Builder
-	b.WriteString("# fx-desktop 设计系统存量审计报告\n\n")
+	b.WriteString("# 翠凤凰设计系统存量审计报告\n\n")
 	fmt.Fprintf(&b, "生成时间：%s（由 `TestDesignSystemAudit` 从源码 AST 实时扫描，非手工清单）\n\n", time.Now().Format("2006-01-02 15:04"))
 	b.WriteString("本报告列出**存量**偏离；门禁 `TestDesignSystemRatchet` 保证后续任务不新增偏离。\n")
 	b.WriteString("规则与工作流见 `docs/design-system.md`。\n\n")

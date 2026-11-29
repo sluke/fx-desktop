@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/app/chrome"
+	"fx-desktop/internal/brand"
 	"fx-desktop/internal/fxbin"
 	"fx-desktop/internal/fxhome"
 	"fx-desktop/internal/prefs"
@@ -311,8 +312,7 @@ func (c *Coordinator) Setup() {
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		c.beginQuit(e, mygo.App.Quit)
 	})
-	mygo.App.SetName("fx")
-	_ = mygo.App.RegisterURLScheme("fx-desktop")
+	_ = mygo.App.RegisterURLScheme(brand.Slug)
 	// Clicking an attention notification raises the session it is about.
 	// This is the one registration that also catches the click that
 	// launched the app, which no Notification of this run can hold.
@@ -738,7 +738,7 @@ func (c *Coordinator) openRequest(request ProjectRequest) bool {
 	return true
 }
 
-// OpenProjectFromLink opens a folder an fx-desktop:// link names, and reports
+// OpenProjectFromLink opens the folder named by a fenghuang:// link, and reports
 // whether it did.
 //
 // Opening a project is not a passive act: fx is started in the folder and
@@ -938,7 +938,7 @@ func (c *Coordinator) showPicker() {
 	}
 	c.pickerState.shell = chrome.DefaultShell()
 	c.pickerWin = mygo.NewWindow(mygo.WindowOptions{
-		Title:                "fx",
+		Title:                brand.Name,
 		Width:                1280,
 		Height:               800,
 		MinWidth:             720,
@@ -959,7 +959,7 @@ func (c *Coordinator) pickerView(ctx *ui.Context) {
 	}
 	chrome.Frame(ctx, chrome.Host{
 		Appearance:  string(c.prefs.Appearance),
-		Title:       "fx — Open a project",
+		Title:       brand.Name + " — Open a project",
 		CenterOnly:  true,
 		Subtitle:    sub,
 		Auth:        c.fxAuthNotice(),
@@ -969,7 +969,7 @@ func (c *Coordinator) pickerView(ctx *ui.Context) {
 		Data:        c.sidebarData("", nil),
 		Shell:       &c.pickerState.shell,
 		Main: func(inner *ui.Context) {
-			lede := "Select a folder. fx runs the agent in that directory, with its own session window and context."
+			lede := "Select a folder to run the fx agent with its own session window and context."
 			if ver != "" {
 				lede = ver + " installed · " + lede
 			}
@@ -977,8 +977,8 @@ func (c *Coordinator) pickerView(ctx *ui.Context) {
 			ui.Scroll(inner).Fill().Children(func() {
 				ui.Column(inner).FillWidth().MinHeight(height-chrome.TitleBarHeight-24).Center().Padding(36, 24).Children(func() {
 					ui.Column(inner).FillWidth().MaxWidth(560).Gap(20).AlignItems(ui.Start).Children(func() {
-						ui.Row(inner).Width(34).Height(34).Center().Radius(5).Background(chrome.SurfaceColor(inner)).BorderWidth(1).BorderColor(chrome.EdgeColor(inner)).Children(func() {
-							ui.Text(inner, "fx").Font(chrome.MonoFont).FontSize(13).FontWeight(600).TextColor(chrome.InkStrongColor(inner))
+						ui.Row(inner).Width(34).Height(34).Center().Radius(chrome.RadiusControl).Background(chrome.SurfaceColor(inner)).BorderWidth(1).BorderColor(chrome.EdgeColor(inner)).Children(func() {
+							ui.Text(inner, brand.Monogram).Font(chrome.MonoFont).FontSize(chrome.TypeTitle).FontWeight(600).TextColor(chrome.InkStrongColor(inner))
 						})
 						ui.Column(inner).FillWidth().Gap(10).Children(func() {
 							ui.Text(inner, "Open a project").Font(chrome.SansFont).FontSize(26).FontWeight(500).LetterSpacing(-0.6).TextColor(chrome.InkStrongColor(inner))
@@ -1012,7 +1012,7 @@ func (c *Coordinator) showWelcome() {
 	c.welcomeState.version = c.fxVersionSnapshot()
 	c.welcomeState.shell = chrome.DefaultShell()
 	c.welcomeWin = mygo.NewWindow(mygo.WindowOptions{
-		Title:                "fx — Setup",
+		Title:                brand.Name + " — Setup",
 		Width:                1280,
 		Height:               800,
 		MinWidth:             720,
@@ -1051,7 +1051,7 @@ func (c *Coordinator) welcomeView(ctx *ui.Context) {
 	subtitle := "Install fx to continue"
 	statusLeft := "fx not installed"
 	headline := "Install the fx CLI"
-	body := "fx Desktop runs the agent in a native conversation window. The CLI is not installed yet — download it to ~/.local/bin/fx to continue."
+	body := brand.Name + " runs the fx agent in a native conversation window. Download the CLI to ~/.local/bin/fx to continue."
 	if broken {
 		subtitle = "Repair fx to continue"
 		statusLeft = "fx cannot run"
@@ -1060,7 +1060,7 @@ func (c *Coordinator) welcomeView(ctx *ui.Context) {
 	}
 	chrome.Frame(ctx, chrome.Host{
 		Appearance:  string(c.prefs.Appearance),
-		Title:       "fx — Setup",
+		Title:       brand.Name + " — Setup",
 		CenterOnly:  true,
 		Subtitle:    subtitle,
 		StatusLeft:  []string{statusLeft},
@@ -1304,7 +1304,7 @@ func drawPrefs(c *ui.Context, p *prefs.Prefs, onChooseFolder, onSave, onRevert f
 func (c *Coordinator) openFxConfig() {
 	dir, err := fxhome.Root()
 	if err != nil {
-		mygo.Dialog.Error("fx", err.Error())
+		mygo.Dialog.Error("Open fx state", err.Error())
 		return
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -1322,7 +1322,7 @@ func (c *Coordinator) checkUpdates() {
 	}
 	fxPath := c.fxPathSnapshot()
 	if fxPath == "" {
-		mygo.Dialog.Error("fx", "fx is not installed")
+		mygo.Dialog.Error("Upgrade fx CLI", "fx is not installed")
 		return
 	}
 	go func() {
@@ -1337,7 +1337,7 @@ func (c *Coordinator) checkUpdates() {
 			c.refreshFx()
 			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
 				Type:    mygo.MessageInfo,
-				Title:   "fx",
+				Title:   "fx CLI",
 				Message: "Update finished",
 				Detail:  "New sessions use the updated CLI.",
 			})

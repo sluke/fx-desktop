@@ -6,13 +6,14 @@ import (
 	"github.com/egoist/mygo"
 
 	"fx-desktop/internal/app/chrome"
+	"fx-desktop/internal/brand"
 )
 
 // notificationPrefix namespaces notification IDs so a click can be traced
 // back to a rail row, including on a later run: macOS delivers the click of
 // the notification that launched the app, when no Notification of this run
 // exists to hold it (§5).
-const notificationPrefix = "fx-desktop:"
+const notificationPrefix = brand.Slug + ":"
 
 // notificationRailID is the rail row a notification belongs to.
 func notificationRailID(id string) (string, bool) {
@@ -83,9 +84,9 @@ func postAttentionNotification(sum chrome.SessionSummary) {
 		// and tells the click handler which row to raise.
 		n := mygo.NewNotification(mygo.NotificationOptions{
 			ID:    notificationPrefix + sum.ID,
-			Title: "fx · " + sum.Title,
+			Title: brand.Name + " · " + sum.Title,
 			Body:  body,
-			Group: "fx-desktop",
+			Group: brand.Slug,
 		})
 		_ = n.Show()
 	}()

@@ -6,9 +6,10 @@ import (
 	"runtime"
 )
 
+// Keep the original folder so upgrades retain preferences, projects and usage.
 const appFolder = "fx-desktop"
 
-// Root returns the per-user config directory for fx-desktop data files.
+// Root returns the per-user config directory for Fenghuang data files.
 func Root() (string, error) {
 	var base string
 	switch runtime.GOOS {

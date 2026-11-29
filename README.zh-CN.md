@@ -1,12 +1,20 @@
-# fx Desktop
+# 翠凤凰
 
 [English](README.md) | 简体中文
 
 面向 [fx](https://fx.sh/) 的社区桌面客户端。它使用 [MyGo](https://github.com/egoist/mygo) 构建原生界面，通过 ACP 连接 **fx** agent。对话、工具输出和权限请求均在原生界面中呈现；非交互式 fx 命令通过原生表单运行，窗口内控制台用于交互式认证，也可启动完整的 fx 终端会话，支持 Agent Profile 与多实例。
 
-本项目并非 Vercel Labs 官方发布。
+翠凤凰由社区维护，独立于 Vercel Labs。
 
 **支持平台：**macOS 和 Linux。官方 fx 0.0.18 macOS 二进制要求 macOS 15 或更高版本。
+
+## 名称由来
+
+**Fenghuang** 源自 `fx.sh` 的第一个和第四个字母。略过圆点，取 **F** 和 **H**，分别对应 *Feng*（凤）和 *Huang*（凰），合为简称 **FH**。
+
+**翠凤凰**的英文品牌名是 **Emerald Fenghuang**。「翠」取自图标的青绿色羽翼，凤凰取自中国传统意象。展翼上扬的姿态呼应产品追求的轻快、精准与从容。
+
+**Swift. Sharp. Soaring.** 日常操作轻快，工具与决策清晰，从单轮对话延展到完整的项目工作流。
 
 ## 功能
 
@@ -25,7 +33,7 @@
 - **常用操作**：命令面板、最近项目、打开文件夹、恢复上次项目和在 Finder 中显示。
 - **fx 管理**：安装或升级 fx、运行 `fx doctor`、打开 fx 状态目录。
 - **偏好设置**：默认项目目录、主题、终端字体、托盘和更新行为。
-- **系统集成**：菜单栏托盘、关闭到托盘、单实例和 `fx-desktop://` 深层链接。
+- **系统集成**：菜单栏托盘、关闭到托盘、单实例和 `fenghuang://` 深层链接。
 - **主题**：跟随系统、浅色和深色；支持实时预览，保存后全局应用。
 
 ## 环境要求
@@ -59,7 +67,7 @@ FX_DESKTOP_FX_PATH=/path/to/fx go tool mygo dev
 go tool mygo build
 ```
 
-打包后的应用和安装程序位于 `outputs/`（不纳入 Git）。本地构建时如不需要 DMG：
+打包后的应用和安装程序位于 `outputs/`（不纳入 Git）。macOS 应用名为 `Fenghuang.app`。本地构建时如不需要 DMG：
 
 ```bash
 go tool mygo build -skip-dmg
@@ -103,13 +111,16 @@ internal/projects/      最近项目及持久化
 internal/prefs/         应用偏好设置
 internal/configdir/     各平台配置目录
 internal/sessionstats/  每个会话的用量记录
-resources/icon.png      MyGo 打包使用的应用图标
+resources/FH-icon-1024.png  跨平台打包图标源文件
+resources/FH-Dock.icns      macOS 应用包图标
 ```
 
 ## 深层链接
 
+升级后请使用 `fenghuang://` 打开项目链接。
+
 ```text
-fx-desktop://open?path=/Users/you/myproject
+fenghuang://open?path=/Users/you/myproject
 ```
 
 ## 许可证

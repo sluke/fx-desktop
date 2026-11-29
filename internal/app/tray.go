@@ -6,9 +6,11 @@ import (
 	"runtime"
 
 	"github.com/egoist/mygo"
+
+	"fx-desktop/internal/brand"
 )
 
-// trayIcon is the menu-bar mark: a square FX badge, black on transparent so
+// trayIcon is the menu-bar mark: a square FH badge, black on transparent so
 // macOS tints it for light and dark menu bars. Embedding keeps the tray
 // independent of where the app runs; this PNG is the rendered copy that the
 // binary carries.
@@ -20,7 +22,7 @@ func (c *Coordinator) setupTray() {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		Icon:           trayIcon,
 		IconIsTemplate: runtime.GOOS == "darwin",
-		ToolTip:        "fx",
+		ToolTip:        brand.Name,
 	})
 	if err != nil {
 		log.Println("tray:", err)

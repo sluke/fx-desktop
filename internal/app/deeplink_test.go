@@ -14,19 +14,19 @@ func TestProjectFromURL(t *testing.T) {
 	}{
 		{
 			name: "open with path",
-			raw:  "fx-desktop://open?path=/tmp/foo",
+			raw:  "fenghuang://open?path=/tmp/foo",
 			want: "/tmp/foo",
 			ok:   true,
 		},
 		{
 			name: "no host path query",
-			raw:  "fx-desktop://?path=/var/proj",
+			raw:  "fenghuang://?path=/var/proj",
 			want: "/var/proj",
 			ok:   true,
 		},
 		{
 			name: "encoded path",
-			raw:  "fx-desktop://open?path=%2FUsers%2Fme%2Fcode",
+			raw:  "fenghuang://open?path=%2FUsers%2Fme%2Fcode",
 			want: "/Users/me/code",
 			ok:   true,
 		},
@@ -37,12 +37,12 @@ func TestProjectFromURL(t *testing.T) {
 		},
 		{
 			name: "missing path",
-			raw:  "fx-desktop://open",
+			raw:  "fenghuang://open",
 			ok:   false,
 		},
 		{
 			name: "unknown host",
-			raw:  "fx-desktop://install?path=/tmp",
+			raw:  "fenghuang://install?path=/tmp",
 			ok:   false,
 		},
 		{
@@ -80,8 +80,8 @@ func TestProjectFromArg(t *testing.T) {
 		{name: "absolute", arg: "/abs/proj", want: "/abs/proj", ok: true},
 		{name: "relative", arg: "child", wd: wd, want: filepath.Join(wd, "child"), ok: true},
 		{name: "relative dot", arg: ".", wd: wd, want: wd, ok: true},
-		{name: "deep link", arg: "fx-desktop://open?path=/dl/proj", want: "/dl/proj", ok: true},
-		{name: "deep link no host", arg: "fx-desktop://?path=/dl/other", want: "/dl/other", ok: true},
+		{name: "deep link", arg: "fenghuang://open?path=/dl/proj", want: "/dl/proj", ok: true},
+		{name: "deep link no host", arg: "fenghuang://?path=/dl/other", want: "/dl/other", ok: true},
 		{name: "dot clean", arg: "/abs/../proj", want: "/proj", ok: true},
 		{name: "flag long", arg: "--model", ok: false},
 		{name: "flag short", arg: "-c", ok: false},

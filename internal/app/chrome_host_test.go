@@ -17,10 +17,10 @@ func TestSessionTitle(t *testing.T) {
 		project string
 		want    string
 	}{
-		{project: "/Users/me/code/myapp", want: "fx — myapp"},
-		{project: "", want: "fx"},
-		{project: ".", want: "fx"},
-		{project: string(filepath.Separator), want: "fx"},
+		{project: "/Users/me/code/myapp", want: "Fenghuang — myapp"},
+		{project: "", want: "Fenghuang"},
+		{project: ".", want: "Fenghuang"},
+		{project: string(filepath.Separator), want: "Fenghuang"},
 	}
 	for _, tc := range tests {
 		if got := sessionTitle(tc.project); got != tc.want {

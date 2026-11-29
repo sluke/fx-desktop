@@ -6,9 +6,11 @@ import (
 	"github.com/egoist/mygo"
 
 	"fx-desktop/internal/app"
+	"fx-desktop/internal/brand"
 )
 
 func main() {
+	mygo.App.SetName(brand.Name)
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}

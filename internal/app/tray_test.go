@@ -20,7 +20,7 @@ func TestTrayIconIsBlackTemplate(t *testing.T) {
 	}
 	ratio := float64(cfg.Width) / float64(cfg.Height)
 	if ratio < 0.95 || ratio > 1.05 {
-		t.Fatalf("tray icon aspect %.2f, want the square FX badge", ratio)
+		t.Fatalf("tray icon aspect %.2f, want the square FH badge", ratio)
 	}
 
 	img, err := png.Decode(bytes.NewReader(trayIcon))
