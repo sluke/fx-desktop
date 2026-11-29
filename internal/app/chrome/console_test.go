@@ -222,3 +222,34 @@ func TestPaletteOffersToggleConsole(t *testing.T) {
 		t.Fatalf("the palette row did not touch the drawer: %d", toggled)
 	}
 }
+
+func TestInteractiveFXConsoleCanExpandAndRestore(t *testing.T) {
+	h, sh := testHost()
+	h.Console = ConsoleData{
+		Runs: []ConsoleRun{{ID: 1, Title: "Interactive fx"}},
+		Body: func(c *ui.Context) { ui.Text(c, "fx terminal fixture").Fill() },
+	}
+	sh.ConsoleOpen, sh.ConsoleRun = true, 1
+	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 768, 700)
+	ts.Frame()
+	compact, found := ts.Find("fx terminal fixture")
+	if !found {
+		t.Fatal("missing inline terminal")
+	}
+	if err := ts.Click("Expand console"); err != nil {
+		t.Fatal(err)
+	}
+	ts.Frame()
+	expanded, found := ts.Find("fx terminal fixture")
+	if !found || !sh.ConsoleExpanded || expanded.H <= compact.H {
+		t.Fatalf("expanded terminal height %v; compact height %v", expanded.H, compact.H)
+	}
+	if err := ts.Click("Restore console"); err != nil {
+		t.Fatal(err)
+	}
+	ts.Frame()
+	restored, found := ts.Find("fx terminal fixture")
+	if !found || sh.ConsoleExpanded || restored.H != compact.H {
+		t.Fatalf("restored terminal height %v; compact height %v", restored.H, compact.H)
+	}
+}

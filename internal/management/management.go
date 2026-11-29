@@ -21,14 +21,14 @@ import (
 // own state embeds it, so the fields the user edits and the fields that are
 // validated are the same ones, named once.
 type Form struct {
-	Provider, Name, Transport, Command, Arguments, URL, Directory   string
-	Period, SessionID, Model, Ultra, LogPath, Channel, Effort, Fast string
-	ContextLimits, AddDirs, ProviderOverride                        string
-	Headers, Environment                                            string
-	ConfigKey, ConfigValue, Tail                                    string
-	MCPProject, NoAdditionalDirs, MCPNoLogin, LiveAll               bool
-	ProviderDefault                                                 string
-	Project                                                         string
+	Provider, Name, Transport, Command, Arguments, URL, Directory               string
+	Period, SessionID, Model, Ultra, LogPath, Channel, Effort, Fast             string
+	ContextLimits, AddDirs, ProviderOverride                                    string
+	Headers, Environment                                                        string
+	ConfigKey, ConfigValue, Tail                                                string
+	MCPProject, NoAdditionalDirs, MCPNoLogin, LiveAll, MCPNoBrowser             bool
+	ProviderDefault, MCPScope, Profile, Instances, CompletionShell, ConfigScope string
+	Project                                                                     string
 }
 
 // GitHubForm is the `fx pr` / `fx issue` request form.
@@ -76,7 +76,7 @@ func Command(action string, form Form) ([]string, bool, error) {
 			args = append(args, provider)
 		}
 		return args, action == "logout", nil
-	case "setup":
+	case "gateway-key", "setup":
 		// fx 0.0.17 deprecated `fx setup` and removes it in 0.0.18. The
 		// interactive console still runs the replacement login.
 		return []string{"login", "vercel", "--api-key"}, false, nil
@@ -92,6 +92,9 @@ func Command(action string, form Form) ([]string, bool, error) {
 		return []string{"mcp", "show", name, "--json"}, false, nil
 	case "mcp-add-slack":
 		args := []string{"mcp", "add"}
+		if form.MCPProject {
+			args = append(args, "--project")
+		}
 		if form.MCPNoLogin {
 			args = append(args, "--no-login")
 		}
@@ -157,11 +160,22 @@ func Command(action string, form Form) ([]string, bool, error) {
 		case "mcp-reject":
 			return []string{"mcp", "reject", name}, true, nil
 		case "mcp-login":
+			if form.MCPNoBrowser {
+				return []string{"mcp", "login", "--no-browser", name}, false, nil
+			}
 			return []string{"mcp", "login", name}, false, nil
 		case "mcp-logout":
 			return []string{"mcp", "logout", name}, true, nil
 		default:
-			return []string{"mcp", "remove", name}, true, nil
+			args := []string{"mcp", "remove"}
+			switch form.MCPScope {
+			case "":
+			case "global", "project":
+				args = append(args, "--"+form.MCPScope)
+			default:
+				return nil, false, fmt.Errorf("Choose a valid server scope")
+			}
+			return append(args, name), true, nil
 		}
 	case "provider-set":
 		name, err := value(form.ProviderDefault, "provider name")
@@ -177,8 +191,22 @@ func Command(action string, form Form) ([]string, bool, error) {
 		return []string{"upgrade", "--channel", channel}, true, nil
 	case "models":
 		return []string{"models", "--json"}, false, nil
-	case "doctor":
-		return []string{"doctor", "--json"}, false, nil
+	case "doctor", "doctor-deep", "doctor-fix":
+		args := []string{"doctor", "--json"}
+		switch action {
+		case "doctor-deep":
+			args = append(args, "--deep")
+		case "doctor-fix":
+			args = append(args, "--fix")
+		}
+		return args, action == "doctor-fix", nil
+	case "completion":
+		switch form.CompletionShell {
+		case "bash", "zsh", "fish":
+			return []string{"completion", form.CompletionShell}, false, nil
+		default:
+			return nil, false, fmt.Errorf("Choose bash, zsh or fish")
+		}
 	case "credits":
 		return []string{"credits", "--json"}, false, nil
 	case "slack-status":
@@ -187,8 +215,27 @@ func Command(action string, form Form) ([]string, bool, error) {
 		return []string{"slack", "install", "--json"}, true, nil
 	case "slack-refresh":
 		return []string{"slack", "refresh", "--json"}, true, nil
-	case "config-list":
-		return []string{"config", "list", "--show-origin", "--json"}, false, nil
+	case "config-list", "config-get":
+		args := []string{"config", strings.TrimPrefix(action, "config-")}
+		if action == "config-get" {
+			key, err := value(form.ConfigKey, "setting key")
+			if err != nil {
+				return nil, false, err
+			}
+			args = append(args, key)
+		}
+		switch form.ConfigScope {
+		case "":
+		case "global", "workspace":
+			args = append(args, "--"+form.ConfigScope)
+		default:
+			return nil, false, fmt.Errorf("Choose a valid setting scope")
+		}
+		return append(args, "--show-origin", "--json"), false, nil
+	case "config-schema":
+		return []string{"config", "schema"}, false, nil
+	case "config-schema-project":
+		return []string{"config", "schema", "--project"}, false, nil
 	case "config-set":
 		args, err := fxconfig.SetArgs(form.ConfigKey, form.ConfigValue)
 		if err != nil {
@@ -233,6 +280,12 @@ func Command(action string, form Form) ([]string, bool, error) {
 			}
 		}
 		return []string{"workspace", strings.TrimPrefix(action, "workspace-"), filepath.Clean(dir)}, action == "workspace-remove", nil
+	case "session-fork":
+		id := strings.TrimSpace(form.SessionID)
+		if !fxsessions.ValidID(id) || strings.HasPrefix(id, "-") {
+			return nil, false, fmt.Errorf("Choose a saved or live root session ID")
+		}
+		return []string{"session", "fork", "--id", id, "--json"}, false, nil
 	case "session-inspect", "session-recover":
 		id, err := value(form.SessionID, "session id")
 		if err != nil {
@@ -243,7 +296,7 @@ func Command(action string, form Form) ([]string, bool, error) {
 		}
 		// fx 0.0.15 removed `session migrate`; recovery is still available.
 		return []string{"session", "recover", "--id", id}, true, nil
-	case "launch":
+	case "launch", "launch-terminal":
 		if form.NoAdditionalDirs && strings.TrimSpace(form.AddDirs) != "" {
 			return nil, false, fmt.Errorf("Choose additional directories or ignore saved ones, not both")
 		}
@@ -294,6 +347,23 @@ func Command(action string, form Form) ([]string, bool, error) {
 		}
 		if form.NoAdditionalDirs {
 			args = append(args, "--no-additional-dirs")
+		}
+		if action == "launch-terminal" {
+			if strings.TrimSpace(form.Profile) != "" {
+				profile, err := value(form.Profile, "agent profile")
+				if err != nil {
+					return nil, false, err
+				}
+				args = append(args, "--profile", profile)
+			}
+			if strings.TrimSpace(form.Instances) != "" {
+				n, err := strconv.ParseUint(strings.TrimSpace(form.Instances), 10, 32)
+				if err != nil || n == 0 {
+					return nil, false, fmt.Errorf("Enter a positive instance count")
+				}
+				args = append(args, "--instances", strconv.FormatUint(n, 10))
+			}
+			return args, false, nil
 		}
 		if strings.TrimSpace(form.LogPath) != "" {
 			path := strings.TrimSpace(form.LogPath)
@@ -420,7 +490,7 @@ func JobTimeout(action string) time.Duration {
 		return 10 * time.Minute
 	case "slack-install", "slack-refresh", "mcp-add-slack":
 		return 5 * time.Minute
-	case "sessions-convert", "session-recover":
+	case "sessions-convert", "session-recover", "session-fork":
 		return 2 * time.Minute
 	default:
 		return 60 * time.Second

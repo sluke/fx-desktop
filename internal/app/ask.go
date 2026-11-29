@@ -39,10 +39,12 @@ func askArgs(req chrome.AskRequest) ([]string, error) {
 	switch strings.TrimSpace(req.Access) {
 	case "", "auto":
 		args = append(args, "--auto")
+	case "ask":
+		args = append(args, "--ask", "--prompt-permissions")
 	case "full-access":
 		args = append(args, "--full-access")
 	default:
-		return nil, fmt.Errorf("Choose automatic review or full access")
+		return nil, fmt.Errorf("Choose Ask, automatic review or full access")
 	}
 	value := func(raw, label string) (string, error) {
 		raw = strings.TrimSpace(raw)
@@ -210,6 +212,7 @@ type fxAskRecovery struct {
 	State   string `json:"state"`
 	Attempt int    `json:"attempt"`
 	Message string `json:"message"`
+	Cause   string `json:"cause"`
 	// Need is what fx says the user must do, e.g. "quota" or "sign_in".
 	Need string `json:"need"`
 }
@@ -243,6 +246,12 @@ func (a *fxAskAuthFailure) Label() string {
 	return strings.Join(parts, " · ")
 }
 
+type fxAskSubagent struct {
+	Name  string      `json:"name"`
+	ID    string      `json:"id"`
+	Usage *fxAskUsage `json:"usage"`
+}
+
 type fxAskResult struct {
 	Output           string            `json:"output"`
 	FinalOutput      string            `json:"final_output"`
@@ -253,6 +262,7 @@ type fxAskResult struct {
 	Steps            int               `json:"steps"`
 	ToolCalls        []json.RawMessage `json:"tool_calls"`
 	Usage            *fxAskUsage       `json:"usage"`
+	Subagents        []fxAskSubagent   `json:"subagents"`
 	Error            string            `json:"error"`
 	// AuthFailure stays raw so a documented object decodes as one, while a
 	// string or other type becomes an explicit protocol error instead of
@@ -293,23 +303,8 @@ func askResultMeta(result fxAskResult) string {
 	if len(result.ToolCalls) > 0 {
 		parts = append(parts, fmt.Sprintf("%d tool call(s)", len(result.ToolCalls)))
 	}
-	if usage := result.Usage; usage != nil {
-		var tokens []string
-		if usage.InputTokens != nil {
-			tokens = append(tokens, "in "+compactCount(*usage.InputTokens))
-		}
-		if usage.OutputTokens != nil {
-			tokens = append(tokens, "out "+compactCount(*usage.OutputTokens))
-		}
-		if usage.CacheReadTokens != nil {
-			tokens = append(tokens, "cache read "+compactCount(*usage.CacheReadTokens))
-		}
-		if usage.CacheWriteTokens != nil {
-			tokens = append(tokens, "cache write "+compactCount(*usage.CacheWriteTokens))
-		}
-		if len(tokens) > 0 {
-			parts = append(parts, strings.Join(tokens, ", "))
-		}
+	if tokens := askUsageLabel(result.Usage, compactCount); tokens != "" {
+		parts = append(parts, tokens)
 	}
 	if result.SessionID != "" {
 		parts = append(parts, "session "+result.SessionID)
@@ -322,9 +317,41 @@ func askResultMeta(result fxAskResult) string {
 		if result.Recovery.Attempt > 0 {
 			label = fmt.Sprintf("%s attempt %d", label, result.Recovery.Attempt)
 		}
+		if result.Recovery.Cause != "" {
+			label += " (" + recoveryCauseLabel(result.Recovery.Cause) + ")"
+		}
 		parts = append(parts, "recovery "+label)
 	}
 	return strings.Join(parts, " · ")
+}
+
+func askUsageLabel(usage *fxAskUsage, format func(int64) string) string {
+	if usage == nil {
+		return ""
+	}
+	var parts []string
+	for _, field := range []struct {
+		label string
+		count *int64
+	}{
+		{"in", usage.InputTokens}, {"out", usage.OutputTokens},
+		{"cache read", usage.CacheReadTokens}, {"cache write", usage.CacheWriteTokens},
+	} {
+		if field.count != nil {
+			parts = append(parts, field.label+" "+format(*field.count))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func askSubagentUsage(agents []fxAskSubagent) []chrome.DetailFact {
+	var rows []chrome.DetailFact
+	for _, agent := range agents {
+		label := valueOr(agent.Name, valueOr(agent.ID, "Subagent"))
+		usage := valueOr(askUsageLabel(agent.Usage, func(n int64) string { return strconv.FormatInt(n, 10) }), "Usage unavailable")
+		rows = append(rows, chrome.DetailFact{Label: label, Value: usage})
+	}
+	return rows
 }
 
 // maxAskDiagnosticBytes bounds the raw output shown when fx did not return
@@ -337,13 +364,13 @@ const maxAskDiagnosticBytes = 512
 // status, cancellation and process outcome cannot be lost on the way there
 // (A5). Quick Ask no longer decodes stdout on its own.
 type askOutcome struct {
-	result  fxAskResult
-	parsed  bool
-	text    string
-	stderr  string
-	runErr  error
-	decode  error
-	notes   []string
+	result    fxAskResult
+	parsed    bool
+	text      string
+	stderr    string
+	runErr    error
+	decode    error
+	notes     []string
 	truncated bool
 }
 
@@ -474,6 +501,7 @@ func (c *Coordinator) cancelAsk(s *ProjectWindow) {
 func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 	if c.quitting() {
 		s.shell.AskBusy = false
+		s.shell.AskAgents = nil
 		s.shell.AskOutput = ""
 		s.shell.AskMeta = ""
 		s.shell.AskProblem = errQuitting.Error()
@@ -494,12 +522,27 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 		s.invalidate()
 		return
 	}
+	if strings.TrimSpace(req.Access) == "ask" {
+		executable := c.fxPathSnapshot()
+		run := &consoleRun{title: "Quick Ask", command: "fx ask", interactiveFx: true, focusPending: true}
+		_, err := c.startConsoleTerminal(s, run, append([]string{executable}, args...))
+		s.shell.AskBusy = false
+		if err != nil {
+			s.shell.AskProblem = err.Error()
+		} else {
+			s.shell.AskOpen = false
+			run.done = func(int) { c.refreshSavedLists() }
+		}
+		s.invalidate()
+		return
+	}
 	s.shell.AskGeneration++
 	generation := s.shell.AskGeneration
 	s.shell.AskBusy = true
 	s.shell.AskProblem = ""
 	s.shell.AskOutput = ""
 	s.shell.AskMeta = ""
+	s.shell.AskAgents = nil
 	s.invalidate()
 	executable, dir := c.fxPathSnapshot(), s.project
 	scope, stop := s.scope("ask")
@@ -525,6 +568,7 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 			}
 			s.shell.AskBusy = false
 			s.shell.AskOutput, s.shell.AskMeta, s.shell.AskProblem = outcome.presentation()
+			s.shell.AskAgents = askSubagentUsage(outcome.result.Subagents)
 			s.invalidate()
 		})
 	}()

@@ -834,6 +834,10 @@ func itoa3(n int) string {
 // replaceConversation keeps one project window while fx owns each saved thread.
 // The prior process finishes shutdown before its replacement is started.
 func (s *ProjectWindow) replaceConversation(args []string) {
+	s.replaceConversationWithInstructions(args, "")
+}
+
+func (s *ProjectWindow) replaceConversationWithInstructions(args []string, instructions string) {
 	if s.coord != nil && s.coord.quitting() {
 		return
 	}
@@ -853,6 +857,7 @@ func (s *ProjectWindow) replaceConversation(args []string) {
 	}
 	next := newChatSession(s.coord.fxPathSnapshot(), s.project, args, s.invalidate)
 	next.stats = s.coord.stats
+	next.systemInstructions = instructions
 	s.chat = next
 	s.conversationKey++
 	// A submission prepared against the old conversation must not land in

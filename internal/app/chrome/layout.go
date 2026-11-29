@@ -92,6 +92,8 @@ type ShellState struct {
 	AskBusy             bool
 	AskOutput           string
 	AskMeta             string
+	AskAgents           []DetailFact
+	AskAgentsOpen       bool
 	AskProblem          string
 	AskModel            string
 	AskEffort           string
@@ -125,8 +127,8 @@ type ShellState struct {
 	// terminal it draws (§4.7). Both are app state for the same reason: ⌘J,
 	// the status strip, the palette and a run that just started all move one
 	// flag rather than keeping one each.
-	ConsoleOpen bool
-	ConsoleRun  uint64
+	ConsoleOpen, ConsoleExpanded bool
+	ConsoleRun                   uint64
 	// InspectorOpen shows the right-hand file browser. It is on by
 	// default and gives way to the review drawer and to windows that are
 	// too narrow to keep a usable conversation beside it.
@@ -203,8 +205,7 @@ func clampSidebarWidth(width, window float32) float32 {
 }
 
 // AskRequest is the native Quick ask form's complete fx ask surface. Empty
-// values mean "let fx use its default"; prompt-permissions is deliberately
-// absent because a noninteractive JSON run has no TTY to answer it.
+// values mean "let fx use its default". Ask access uses the console TTY.
 type AskRequest struct {
 	Prompt           string
 	Model            string
@@ -425,6 +426,11 @@ func Frame(c *ui.Context, h Host) {
 	h.Shell = sh
 	ui.Column(c).Fill().Background(p.Window).Children(func() {
 		titleBar(c, h, p, sh)
+		if sh.ConsoleOpen && sh.ConsoleExpanded && h.Actions.ToggleConsole != nil {
+			consoleDrawer(c, h, sh, p)
+			statusBar(c, h, p)
+			return
+		}
 		if h.CenterOnly {
 			ui.Column(c).Grow(1).MinHeight(0).Fill().Children(func() {
 				// A start screen is exactly where a signed-out user lands,
@@ -1334,6 +1340,7 @@ func askDialog(c *ui.Context, h Host, sh *ShellState, p Palette) {
 							mono(ui.Text(c, "Access")).FontSize(TypeBadge).TextColor(p.InkMuted)
 							ui.RadioGroup(c, func() {
 								ui.Radio(c, &sh.AskAccess, "auto", "Auto · rules, then review").FontSize(TypeControl)
+								ui.Radio(c, &sh.AskAccess, "ask", "Ask in terminal").FontSize(TypeControl)
 								ui.Radio(c, &sh.AskAccess, "full-access", "Full access").FontSize(TypeControl)
 							})
 						})
@@ -1390,16 +1397,32 @@ func askDialog(c *ui.Context, h Host, sh *ShellState, p Palette) {
 						if sh.AskProblem != "" {
 							ui.Text(c, sh.AskProblem).FontSize(TypeControl).TextColor(p.Danger).Wrap().Selectable()
 						}
-						if sh.AskOutput != "" {
+						if sh.AskOutput != "" || sh.AskMeta != "" {
 							ui.Column(c).FillWidth().Gap(Space2).Children(func() {
 								mono(ui.Text(c, "Result")).FontSize(TypeBadge).TextColor(p.InkMuted)
 								if sh.AskMeta != "" {
 									ui.Text(c, sh.AskMeta).Font(MonoFont).FontSize(TypeBadge).TextColor(p.InkMuted).Wrap()
 								}
-								ui.Scroll(c).FillWidth().MaxHeight(180).Children(func() {
-									ui.Text(c, sh.AskOutput).FontSize(TypeInput).TextColor(p.Ink).Wrap().Selectable().Padding(Space4, Space5).Background(p.Sunken)
-								})
+								if sh.AskOutput != "" {
+									ui.Scroll(c).FillWidth().MaxHeight(180).Children(func() {
+										ui.Text(c, sh.AskOutput).FontSize(TypeInput).TextColor(p.Ink).Wrap().Selectable().Padding(Space4, Space5).Background(p.Sunken)
+									})
+								}
 							})
+						}
+						if len(sh.AskAgents) > 0 {
+							ui.Button(c, fmt.Sprintf("Subagent usage (%d)", len(sh.AskAgents))).FontSize(TypeControl).OnClick(func() {
+								sh.AskAgentsOpen = !sh.AskAgentsOpen
+							})
+							if sh.AskAgentsOpen {
+								ui.Scroll(c).FillWidth().MaxHeight(180).Children(func() {
+									ui.Column(c).FillWidth().Gap(Space2).Children(func() {
+										for _, agent := range sh.AskAgents {
+											ui.Text(c, agent.Label+" · "+agent.Value).FontSize(TypeLabel).TextColor(p.InkMuted).Selectable().Wrap()
+										}
+									})
+								})
+							}
 						}
 					})
 				})
@@ -1427,6 +1450,8 @@ func askDialog(c *ui.Context, h Host, sh *ShellState, p Palette) {
 								sh.AskProblem = ""
 								sh.AskOutput = ""
 								sh.AskMeta = ""
+								sh.AskAgents = nil
+								sh.AskAgentsOpen = false
 								h.Actions.AskAdvanced(AskRequest{
 									Prompt: prompt, Model: sh.AskModel, Effort: sh.AskEffort,
 									Access: sh.AskAccess, Fast: sh.AskFast, Ultra: sh.AskUltra,

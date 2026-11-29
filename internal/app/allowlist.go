@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -21,17 +22,19 @@ import (
 //	permission                 user scope, shared by every workspace
 //	workspaces[path].permission local scope, shadows the user rules
 //
-// Each category is a map of pattern to "allow". The TUI's /allowlist writes
-// exactly this shape. Editing it here keeps the operation native; the file is
+// fx accepts a decision string or a category map. A category can hold a
+// wildcard decision string or a map of patterns. The file is
 // read and rewritten through the same settings.lock fx itself uses, and the
 // replacement is atomic.
 var allowlistToolNames = map[string]string{
-	"read":     "Read files",
-	"edit":     "Edit files",
-	"glob":     "Glob files",
-	"grep":     "Grep files",
-	"skill":    "Skills",
-	"subagent": "Subagents",
+	"*":         "All tools",
+	"web_fetch": "Web fetch",
+	"read":      "Read files",
+	"edit":      "Edit files",
+	"glob":      "Glob files",
+	"grep":      "Grep files",
+	"skill":     "Skills",
+	"subagent":  "Subagents",
 }
 
 // allowlistToolAlias maps older tool names onto the key fx actually checks.
@@ -78,12 +81,28 @@ func allowlistWorkspaceKey(workspace string) string {
 // when something is first changed, so its absence means "no settings", and
 // showing the page a raw "no such file" for it was wrong.
 func readSettingsRoot(path string) (root map[string]json.RawMessage, missing bool, err error) {
-	data, err := os.ReadFile(path)
+	file, err := openSettingsRead(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return make(map[string]json.RawMessage), true, nil
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("read fx settings: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, false, fmt.Errorf("read fx settings: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("fx configuration is not a regular file")
+	}
+	const maxConfigBytes = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
+	if err != nil {
+		return nil, false, fmt.Errorf("read fx settings: %w", err)
+	}
+	if len(data) > maxConfigBytes {
+		return nil, false, fmt.Errorf("fx configuration exceeds 1 MiB")
 	}
 	root, err = parseSettingsRoot(data)
 	return root, false, err
@@ -134,17 +153,52 @@ func decodeSettingsObject(raw json.RawMessage) (map[string]json.RawMessage, erro
 }
 
 func decodePermission(raw json.RawMessage) (map[string]map[string]string, error) {
+	permission := make(map[string]map[string]string)
 	if len(raw) == 0 || string(raw) == "null" {
-		return make(map[string]map[string]string), nil
+		return permission, nil
 	}
-	var value map[string]map[string]string
-	if err := json.Unmarshal(raw, &value); err != nil {
+	var decision string
+	if json.Unmarshal(raw, &decision) == nil {
+		permission["*"] = map[string]string{"*": decision}
+		return permission, nil
+	}
+	var categories map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &categories); err != nil {
 		return nil, err
 	}
-	if value == nil {
-		value = make(map[string]map[string]string)
+	for category, rules := range categories {
+		if len(rules) > 0 && rules[0] == '"' && json.Unmarshal(rules, &decision) == nil {
+			permission[category] = map[string]string{"*": decision}
+			continue
+		}
+		var patterns map[string]string
+		if err := json.Unmarshal(rules, &patterns); err != nil {
+			return nil, err
+		}
+		permission[category] = patterns
 	}
-	return value, nil
+	return permission, nil
+}
+
+// Keep untouched shorthand decisions in the shape used by the source file.
+func encodePermission(original json.RawMessage, permission map[string]map[string]string) json.RawMessage {
+	if len(original) > 0 && original[0] == '"' && len(permission) == 1 {
+		if decision, ok := permission["*"]["*"]; ok && len(permission["*"]) == 1 {
+			return encodeSettingsValue(decision)
+		}
+	}
+	var existing map[string]json.RawMessage
+	_ = json.Unmarshal(original, &existing)
+	result := make(map[string]json.RawMessage, len(permission))
+	for category, patterns := range permission {
+		raw := existing[category]
+		if decision, ok := patterns["*"]; ok && len(patterns) == 1 && len(raw) > 0 && raw[0] == '"' {
+			result[category] = encodeSettingsValue(decision)
+		} else {
+			result[category] = encodeSettingsValue(patterns)
+		}
+	}
+	return encodeSettingsValue(result)
 }
 
 func encodeSettingsValue(value any) json.RawMessage {
@@ -228,7 +282,7 @@ func mutatePermission(root map[string]json.RawMessage, workspace, scope string, 
 		if len(perm) == 0 {
 			delete(root, "permission")
 		} else {
-			root["permission"] = encodeSettingsValue(perm)
+			root["permission"] = encodePermission(raw, perm)
 		}
 		return nil
 	case "local":
@@ -257,7 +311,7 @@ func mutatePermission(root map[string]json.RawMessage, workspace, scope string, 
 		if len(perm) == 0 {
 			delete(ws, "permission")
 		} else {
-			ws["permission"] = encodeSettingsValue(perm)
+			ws["permission"] = encodePermission(ws["permission"], perm)
 		}
 		if len(ws) == 0 {
 			delete(workspaces, key)
@@ -367,7 +421,7 @@ func allowlistApplyAt(path, workspace, action, scope, kind, tool, pattern string
 	if err != nil {
 		return err
 	}
-	if missing && action != "add" {
+	if missing && action != "add" && action != "add-ask" && action != "add-deny" {
 		// Nothing is stored, so there is nothing to remove, and removing
 		// must not be what creates the file.
 		return nil
@@ -379,12 +433,19 @@ func allowlistApplyAt(path, workspace, action, scope, kind, tool, pattern string
 		return settingsLinkError(path)
 	}
 	switch action {
-	case "add":
+	case "add", "add-ask", "add-deny":
+		decision := "allow"
+		switch action {
+		case "add-ask":
+			decision = "ask"
+		case "add-deny":
+			decision = "deny"
+		}
 		err = mutatePermission(root, workspace, scope, true, func(perm map[string]map[string]string) {
 			if perm[category] == nil {
 				perm[category] = make(map[string]string)
 			}
-			perm[category][key] = "allow"
+			perm[category][key] = decision
 		})
 	case "remove", chrome.AllowlistRemoveRule:
 		err = mutatePermission(root, workspace, scope, false, func(perm map[string]map[string]string) {
@@ -495,7 +556,7 @@ func allowlistCategoryLabel(category string) (kind, label string) {
 	case "url":
 		return "url", "URL"
 	case "web_fetch":
-		return "domain", "Web fetch domain"
+		return "domain", "Web fetch"
 	default:
 		name, ok := allowlistToolNames[category]
 		if !ok {

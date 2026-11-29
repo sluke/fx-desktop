@@ -19,15 +19,16 @@ import (
 // Every field is touched on the app loop only: the terminal's own goroutine
 // reaches them by asking the app to run the change for it.
 type consoleRun struct {
-	id           uint64
-	title        string
-	command      string
-	term         *terminal.Terminal
-	shell        bool
-	focusPending bool
-	input        ui.Handle
-	exited       bool
-	exit         int
+	id            uint64
+	title         string
+	command       string
+	term          *terminal.Terminal
+	shell         bool
+	interactiveFx bool
+	focusPending  bool
+	input         ui.Handle
+	exited        bool
+	exit          int
 	// removed is set when the tab was closed. The process may still report
 	// its end afterwards, and a closed run has nothing left to update.
 	removed bool
@@ -227,7 +228,7 @@ func (ctl *consoleController) data() chrome.ConsoleData {
 		d.Body = func(ctx *ui.Context) {
 			ctx.Key(run.id)
 			view := terminal.View(ctx, run.term).Fill()
-			if run.shell {
+			if run.shell || run.interactiveFx {
 				view.Bind(&run.input)
 				if run.focusPending {
 					run.input.Focus(ctx)
@@ -246,6 +247,10 @@ func (c *Coordinator) toggleConsole(s *ProjectWindow) {
 	if s.shell.ConsoleOpen {
 		s.shell.ConsoleOpen = false
 		s.invalidate()
+		return
+	}
+	if run := s.console.active(); run != nil && run.interactiveFx {
+		s.console.selectRun(run.id)
 		return
 	}
 	c.openConsoleShell(s)
@@ -273,7 +278,7 @@ func (c *Coordinator) selectConsole(s *ProjectWindow, id uint64) { s.console.sel
 // selectRun makes a run the one on screen, and shows the drawer.
 func (ctl *consoleController) selectRun(id uint64) {
 	ctl.window.shell.ConsoleRun = id
-	if run := ctl.active(); run != nil && run.shell {
+	if run := ctl.active(); run != nil && (run.shell || run.interactiveFx) {
 		run.focusPending = true
 	}
 	ctl.window.shell.ConsoleOpen = true

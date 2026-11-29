@@ -13,10 +13,12 @@ func TestWorkspaceToolsPagesAndDispatch(t *testing.T) {
 	for _, tc := range []struct{ page, button, action string }{
 		{"Account", "Sign in", "login"},
 		{"Account", "Sign out", "logout"},
-		{"Account", "Configure Gateway key", "setup"},
+		{"Account", "Configure Gateway key", "gateway-key"},
 		{"Account", "Choose team", "teams"},
 		{"Account", "Set default provider", "provider-set"},
 		{"Account", "Refresh credits", "credits"},
+		{"MCP", "Share stdio server", "mcp-share"},
+		{"MCP", "Isolate stdio server", "mcp-isolate"},
 		{"MCP", "List servers", "mcp-list"},
 		{"MCP", "Check server", "mcp-show"},
 		{"MCP", "Add Slack", "mcp-add-slack"},
@@ -31,10 +33,14 @@ func TestWorkspaceToolsPagesAndDispatch(t *testing.T) {
 		{"Folders", "Add directory", "workspace-add"},
 		{"Folders", "Remove directory", "workspace-remove"},
 		{"Folders", "Clear additional directories", "workspace-clear"},
+		{"Details", "Deep diagnosis", "doctor-deep"},
+		{"Details", "Clean old session files", "doctor-fix"},
+		{"Details", "Generate completion", "completion"},
 		{"Details", "Refresh details", "details"},
 		{"Details", "Run doctor", "doctor"},
 		{"Details", "Refresh credits", "credits"},
 		{"Details", "Upgrade on this channel", "upgrade-channel"},
+		{"Sessions", "Fork session", "session-fork"},
 		{"Sessions", "Browse history…", "sessions"},
 		{"Sessions", "Inspect session", "session-inspect"},
 		{"Sessions", "Recover corrupt session", "session-recover"},
@@ -44,8 +50,15 @@ func TestWorkspaceToolsPagesAndDispatch(t *testing.T) {
 		{"Sessions", "Convert old sessions", "sessions-convert"},
 		{"Models", "Refresh models", "models"},
 		{"Models", "Clear filter", "models-clear"},
+		{"Launch", "Open fx terminal", "launch-terminal"},
 		{"Launch", "Start new conversation", "launch"},
 		{"Launch", "Start with these options", "launch"},
+		{"Rules", "Read setting", "config-get"},
+		{"Rules", "User schema", "config-schema"},
+		{"Rules", "Project schema", "config-schema-project"},
+		{"Rules", "Migrate legacy display settings", "settings-migrate"},
+		{"Rules", "Enable capture", "capture-on"},
+		{"Rules", "Disable capture", "capture-off"},
 		{"Rules", "List settings", "config-list"},
 		{"Rules", "Save setting", "config-set"},
 		{"Rules", "Remove setting", "config-unset"},
@@ -182,6 +195,18 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 	}
 	// A row's Remove names the rule as fx stores it: the stored category in
 	// the kind slot, the stored key in the key slot, and no typed pattern.
+	body, ok := ts.Find("Workspace tool page")
+	if !ok {
+		t.Fatal("missing rules page")
+	}
+	for i := 0; i < 30; i++ {
+		row, found := ts.Find("Remove")
+		if found && row.Y >= body.Y && row.Y+row.H <= body.Y+body.H {
+			break
+		}
+		ts.Scroll(body.X+body.W-5, body.Y+body.H/2, 0, 100)
+		ts.Frame()
+	}
 	if err := ts.Click("Remove"); err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +221,7 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 	}
 
 	sh.Tools.Page = "Skills"
+	sh.Tools.BodyScroll.Y = 0
 	ts.Frame()
 	if err := ts.Click("Refresh skills"); err != nil {
 		t.Fatal(err)

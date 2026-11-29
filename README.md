@@ -2,11 +2,11 @@
 
 [简体中文](README.zh-CN.md)
 
-Community desktop client for [fx](https://fx.sh/) — a native [MyGo](https://github.com/egoist/mygo) app that connects to the **fx** agent over ACP. Conversations, tool output and permissions are rendered natively; noninteractive fx commands run behind native forms, and only interactive authentication (`fx login`, `fx login vercel --api-key` / setup, `teams`) uses the in-window console.
+Community desktop client for [fx](https://fx.sh/) — a native [MyGo](https://github.com/egoist/mygo) app that connects to the **fx** agent over ACP. Conversations, tool output and permissions are rendered natively; noninteractive fx commands run behind native forms, and the in-window console runs interactive authentication or a full fx terminal session with optional agent profiles and multiple instances.
 
 This is not an official Vercel Labs release.
 
-**Platforms:** macOS 13+ and Linux, matching the fx CLI.
+**Platforms:** macOS and Linux. The official fx 0.0.18 macOS binary requires macOS 15 or later.
 
 ## Features
 

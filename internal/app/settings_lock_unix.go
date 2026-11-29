@@ -23,3 +23,8 @@ func lockSettingsFile(path string) (func(), error) {
 		_ = f.Close()
 	}, nil
 }
+
+// openSettingsRead refuses to block if a configuration file is a FIFO.
+func openSettingsRead(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+}

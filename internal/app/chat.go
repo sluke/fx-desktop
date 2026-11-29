@@ -231,19 +231,20 @@ type chatSession struct {
 	// session/set_config_option method even though session/new does not list
 	// them. They are model-dependent; an unsupported value is reported on the
 	// settings panel without ending the conversation.
-	effort          string
-	fast, ultra     bool
-	initialEffort   string
-	initialFast     *bool
-	initialProvider string
-	providerArgv    bool
-	effortArgv      bool
-	fastArgv        bool
-	advancedProblem string
-	recovery        string
-	thought         string
-	turnGen         int
-	ignoreRecovery  bool
+	effort             string
+	fast, ultra        bool
+	initialEffort      string
+	initialFast        *bool
+	initialProvider    string
+	systemInstructions string
+	providerArgv       bool
+	effortArgv         bool
+	fastArgv           bool
+	advancedProblem    string
+	recovery           string
+	thought            string
+	turnGen            int
+	ignoreRecovery     bool
 	// title is the conversation name fx generates. It arrives after the
 	// first turn as session_info_update, so it is empty until then.
 	title                string
@@ -737,6 +738,9 @@ func (c *chatSession) start() (*acp.Client, error) {
 				// a file's content in the prompt itself.
 				EmbeddedContext bool `json:"embeddedContext"`
 			} `json:"promptCapabilities"`
+			SessionCapabilities struct {
+				SystemPrompt *struct{} `json:"systemPrompt"`
+			} `json:"sessionCapabilities"`
 			Meta struct {
 				FX struct {
 					Steering bool `json:"steering"`
@@ -744,7 +748,7 @@ func (c *chatSession) start() (*acp.Client, error) {
 			} `json:"_meta"`
 		} `json:"agentCapabilities"`
 	}
-	if err = client.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "fx-desktop", "version": "0.2.0"}, "clientCapabilities": map[string]any{"session": map[string]any{"notices": map[string]any{}}}, "_meta": map[string]any{"fx": map[string]bool{"terminal": false}}}, &init); err != nil {
+	if err = client.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": "fx-desktop", "version": "0.2.18"}, "clientCapabilities": map[string]any{"session": map[string]any{"notices": map[string]any{}}}, "_meta": map[string]any{"fx": map[string]bool{"terminal": false}}}, &init); err != nil {
 		return client, c.abandonStart(client, err)
 	}
 	if init.ProtocolVersion != 1 {
@@ -778,6 +782,13 @@ func (c *chatSession) start() (*acp.Client, error) {
 		"_meta":      map[string]any{"fx": map[string]bool{"profileMcpServers": true}},
 	}
 	method := "session/new"
+	if resume == "" && c.systemInstructions != "" {
+		if init.AgentCapabilities.SessionCapabilities.SystemPrompt == nil {
+			return client, c.abandonStart(client, errors.New("This fx ACP version does not accept session instructions"))
+		}
+		params["systemPrompt"] = []map[string]string{{"type": "text", "text": c.systemInstructions}}
+		params["systemPromptMode"] = "append"
+	}
 	if resume != "" {
 		// The target of a restore is claimed before the RPC that opens it:
 		// fx starts writing that directory as soon as it accepts the load, so
@@ -1143,6 +1154,7 @@ type recoveryValue struct {
 	state      string
 	attempt    int
 	message    string
+	cause      string
 	generation *int
 }
 
@@ -1156,6 +1168,7 @@ func (r *recoveryValue) UnmarshalJSON(b []byte) error {
 		State      string `json:"state"`
 		Attempt    int    `json:"attempt"`
 		Message    string `json:"message"`
+		Cause      string `json:"cause"`
 		Generation *int   `json:"generation"`
 	}
 	if err := json.Unmarshal(b, &body); err != nil {
@@ -1164,6 +1177,7 @@ func (r *recoveryValue) UnmarshalJSON(b []byte) error {
 	r.state = body.State
 	r.attempt = body.Attempt
 	r.message = body.Message
+	r.cause = body.Cause
 	r.generation = body.Generation
 	return nil
 }
@@ -1180,6 +1194,13 @@ func (c *chatSession) applyRecoveryLocked(r recoveryValue) {
 		return
 	}
 	c.recovery = recoveryLabel(r.state, r.attempt, r.message)
+	if r.cause != "" && c.recovery != "" {
+		c.recovery += " · " + recoveryCauseLabel(r.cause)
+	}
+}
+
+func recoveryCauseLabel(cause string) string {
+	return strings.ReplaceAll(strings.TrimSpace(cause), "_", " ")
 }
 
 func recoveryLabel(state string, attempt int, message string) string {
@@ -1257,14 +1278,15 @@ func (c *chatSession) event(p acp.Packet) {
 	var params struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
-			Kind      string          `json:"sessionUpdate"`
-			MessageID string          `json:"messageId"`
-			ToolID    string          `json:"toolCallId"`
-			Name      string          `json:"name"`
-			Title     string          `json:"title"`
-			Status    string          `json:"status"`
-			RawInput  json.RawMessage `json:"rawInput"`
-			Content   json.RawMessage `json:"content"`
+			Kind          string          `json:"sessionUpdate"`
+			MessageID     string          `json:"messageId"`
+			ToolID        string          `json:"toolCallId"`
+			Name          string          `json:"name"`
+			Title         string          `json:"title"`
+			Status        string          `json:"status"`
+			RawInput      json.RawMessage `json:"rawInput"`
+			CommandResult json.RawMessage `json:"command_result"`
+			Content       json.RawMessage `json:"content"`
 			// usage_update carries provider-confirmed context usage:
 			// {"sessionUpdate":"usage_update","used":N,"size":N}.
 			Used int `json:"used"`
@@ -1331,12 +1353,25 @@ func (c *chatSession) event(p acp.Packet) {
 			c.mu.Unlock()
 			return
 		}
-		if _, hidden := c.byID["hidden-tool:"+u.ToolID]; hidden {
+		if _, hidden := c.byID["hidden-tool:"+u.ToolID]; hidden && u.Kind == "tool_call_update" {
 			c.mu.Unlock()
 			return
 		}
 		key := "tool:" + u.ToolID
 		index, ok := c.byID[key]
+		if u.Kind == "tool_call" {
+			delete(c.byID, "hidden-tool:"+u.ToolID)
+			if u.ToolID == "" {
+				// Without a wire identity, later updates cannot safely be
+				// associated with this row.
+				key, ok = "", false
+			} else if ok && c.messages[index].Done {
+				ok = false
+			}
+		} else if u.ToolID == "" {
+			c.mu.Unlock()
+			return
+		}
 		if !ok {
 			index = c.appendLocked("tool", key, "")
 		}
@@ -1375,7 +1410,21 @@ func (c *chatSession) event(p acp.Packet) {
 			}
 			m.Text, m.Diff = text, diff
 		}
-		m.Done = m.Status == "completed" || m.Status == "failed"
+		if facts, command, ok := shellCommandResult(u.CommandResult); ok {
+			if m.Shell != nil {
+				facts.Truncated = facts.Truncated || m.Shell.Truncated
+				facts.Incomplete = facts.Incomplete || m.Shell.Incomplete
+				facts.Indeterminate = facts.Indeterminate || m.Shell.Indeterminate
+				if facts.Signal == "" {
+					facts.Signal = m.Shell.Signal
+				}
+			}
+			m.Shell = &facts
+			if m.Command == "" {
+				m.Command = command
+			}
+		}
+		m.Done = m.Status == "completed" || m.Status == "failed" || m.Status == "cancelled"
 		// Only a live announcement and a later completion delimit an
 		// observed interval. A session/load replay can deliver both at once.
 		if c.busy && !ok && u.Kind == "tool_call" && !m.Done {
@@ -1586,8 +1635,8 @@ func (c *chatSession) beginTurnLocked(text string, images []promptImage, appendi
 func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []promptImage, mentions []promptMention) {
 	var result struct {
 		StopReason string `json:"stopReason"`
-		// Usage is this turn's provider-reported tokens. fx includes it on
-		// every completed prompt; a provider that does not report token
+		// Usage is the provider-reported total for this ACP prompt, which
+		// can include several main-agent rounds. A provider that does not report token
 		// counts leaves it out. It is the one token count that works on every
 		// provider, unlike the AI-Gateway-only `fx usage` totals.
 		Usage *struct {
@@ -1612,7 +1661,7 @@ func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []pro
 		c.problem = err.Error()
 	}
 	if result.Usage != nil {
-		// Counts are summed, not replaced: the result describes one turn, and
+		// The result describes one ACP prompt, while
 		// the stat is for the whole conversation.
 		if result.Usage.InputTokens > 0 {
 			c.inputTokens += result.Usage.InputTokens

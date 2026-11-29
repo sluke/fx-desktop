@@ -21,6 +21,7 @@ type ManagementState struct {
 	// it, so a shorter page does not inherit the previous page's position.
 	BodyScroll    ui.ScrollState
 	Output        string
+	Completion    string
 	Generation    uint64
 	Details       []DetailSection
 	Doctor        []DoctorCheck
@@ -33,26 +34,29 @@ type ManagementState struct {
 	ModelQuery    string
 	ModelsProblem string
 	// MCP reads are structured from fx's --json output, never guessed.
-	MCPServers     []MCPServerInfo
-	MCPDetail      *MCPServerDetail
-	MCPProblem     string
-	SessionView    *SessionDetail
-	SessionProblem string
-	Live           []LiveAgent
-	LiveProblem    string
-	Profiles       []ProfileInfo
+	MCPServers            []MCPServerInfo
+	MCPDetail             *MCPServerDetail
+	MCPProblem            string
+	SessionView           *SessionDetail
+	SessionProblem        string
+	Live                  []LiveAgent
+	LiveProblem           string
+	ForkID, ForkWorkspace string
+	SessionInstructions   string
+	Profiles              []ProfileInfo
 	// Allowlist edits fx's persistent local/user allow rules. The UI keeps
 	// the selected scope, rule kind and tool, plus the raw rows loaded from
 	// ~/.fx/settings.json.
-	AllowScope   string
-	AllowKind    string
-	AllowTool    string
-	AllowPattern string
-	AllowRules   []AllowlistRule
-	AllowProblem string
-	Skills       []SkillInfo
-	SkillQuery   string
-	SkillProblem string
+	AllowScope    string
+	AllowKind     string
+	AllowDecision string
+	AllowTool     string
+	AllowPattern  string
+	AllowRules    []AllowlistRule
+	AllowProblem  string
+	Skills        []SkillInfo
+	SkillQuery    string
+	SkillProblem  string
 }
 
 // SkillInfo is one skill found in fx's workspace or global discovery roots.
@@ -104,6 +108,7 @@ type LiveAgent struct {
 	Ambiguous                                                    bool
 	Note                                                         string
 	Depth                                                        int
+	PID                                                          *int64
 }
 
 // ProfileInfo is one agent profile from a built-in name or a profile folder.
@@ -292,7 +297,7 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 					}
 					button := func(label, action string) {
 						ui.Button(c, label).FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Run == nil).OnClick(func() {
-							if h.Run != nil {
+							if !state.Busy && h.Run != nil {
 								h.Run(action)
 							}
 						})
@@ -336,7 +341,7 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 							}
 						})
 						ui.Row(c).Gap(Space4).Children(func() { button("Sign in", "login"); button("Sign out", "logout") })
-						ui.Row(c).Gap(Space4).Children(func() { button("Configure Gateway key", "setup"); button("Choose team", "teams") })
+						ui.Row(c).Gap(Space4).Children(func() { button("Configure Gateway key", "gateway-key"); button("Choose team", "teams") })
 						ui.Box(c).Height(1)
 						field("Default provider for new conversations", &state.ProviderDefault)
 						ui.Row(c).Gap(Space4).Children(func() { button("Set default provider", "provider-set") })
@@ -381,6 +386,12 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 						}
 						check("Write to this project's .mcp.json", &state.MCPProject)
 						check("Save without signing in", &state.MCPNoLogin)
+						check("Show sign-in link in terminal", &state.MCPNoBrowser)
+						ui.RadioGroup(c, func() {
+							ui.Radio(c, &state.MCPScope, "", "Auto scope").FontSize(TypeControl)
+							ui.Radio(c, &state.MCPScope, "global", "Global").FontSize(TypeControl)
+							ui.Radio(c, &state.MCPScope, "project", "Project").FontSize(TypeControl)
+						})
 						ui.Row(c).Gap(Space4).Children(func() {
 							button("Add server", "mcp-add")
 							button("Sign in server", "mcp-login")
@@ -390,6 +401,10 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 							button("Remove server", "mcp-remove")
 							button("Approve server", "mcp-approve")
 							button("Reject server", "mcp-reject")
+						})
+						ui.Row(c).Gap(Space4).Children(func() {
+							button("Share stdio server", "mcp-share")
+							button("Isolate stdio server", "mcp-isolate")
 						})
 						if state.MCPProblem != "" {
 							statusLine(state.MCPProblem)
@@ -472,11 +487,22 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 							button("Run doctor", "doctor")
 							button("Refresh credits", "credits")
 						})
+						ui.Row(c).Gap(Space4).Children(func() {
+							button("Deep diagnosis", "doctor-deep")
+							button("Clean old session files", "doctor-fix")
+						})
 						credits()
 						ui.Button(c, "Open diagnostics folder").FontSize(TypeControl).Disabled(h.OpenPath == nil).OnClick(func() {
 							if h.OpenPath != nil {
 								if root, err := fxhome.Root(); err == nil {
 									h.OpenPath(filepath.Join(root, "diagnostics"))
+								}
+							}
+						})
+						ui.Button(c, "Open last crash report").FontSize(TypeControl).Disabled(h.OpenPath == nil).OnClick(func() {
+							if h.OpenPath != nil {
+								if root, err := fxhome.Root(); err == nil {
+									h.OpenPath(filepath.Join(root, "diagnostics", "last-crash.jsonl"))
 								}
 							}
 						})
@@ -518,6 +544,20 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 							ui.Radio(c, &state.Channel, "dev", "Dev").FontSize(TypeControl)
 						})
 						button("Upgrade on this channel", "upgrade-channel")
+						section("Shell completion")
+						ui.RadioGroup(c, func() {
+							ui.Radio(c, &state.CompletionShell, "bash", "Bash").FontSize(TypeControl)
+							ui.Radio(c, &state.CompletionShell, "zsh", "Zsh").FontSize(TypeControl)
+							ui.Radio(c, &state.CompletionShell, "fish", "Fish").FontSize(TypeControl)
+						})
+						button("Generate completion", "completion")
+						if state.Completion != "" {
+							script := state.Completion
+							services := c.Services()
+							ui.Button(c, "Copy completion script").FontSize(TypeControl).OnClick(func() {
+								services.WriteClipboard(script)
+							})
+						}
 					case "Sessions":
 						section("Saved sessions")
 						button("Browse history…", "sessions")
@@ -525,7 +565,16 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 						ui.Row(c).Gap(Space4).Children(func() {
 							button("Inspect session", "session-inspect")
 							button("Recover corrupt session", "session-recover")
+							button("Fork session", "session-fork")
 						})
+						if state.ForkID != "" {
+							id, workspace := state.ForkID, state.ForkWorkspace
+							ui.Button(c, "Open fork").FontSize(TypeControl).Disabled(state.Busy || h.Resume == nil).OnClick(func() {
+								if !state.Busy && h.Resume != nil {
+									h.Resume(id, workspace)
+								}
+							})
+						}
 						field("Tail turns", &state.Tail)
 						check("Include other workspaces", &state.LiveAll)
 						ui.Row(c).Gap(Space4).Children(func() {
@@ -549,6 +598,9 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 							stateName := agent.State
 							if stateName == "" {
 								stateName = "未提供"
+							}
+							if agent.PID != nil {
+								stateName += fmt.Sprintf(" · PID %d", *agent.PID)
 							}
 							if agent.Ambiguous {
 								stateName += " · " + agent.Note
@@ -694,7 +746,15 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 						})
 						check("Do not load additional directories", &state.NoAdditionalDirs)
 						field("ACP log path", &state.LogPath)
+						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
+							labelText(c, "Append session instructions", p.InkMuted)
+							ui.TextArea(c, &state.SessionInstructions).Label("Append session instructions").FontSize(TypeInput).Lines(1, 3).FillWidth().Disabled(state.Busy)
+						})
 						button("Start with these options", "launch")
+						section("Interactive fx")
+						field("Agent profile", &state.Profile)
+						field("Instances", &state.Instances)
+						button("Open fx terminal", "launch-terminal")
 					case "Rules":
 						// The file is a location, not an explanation: naming it
 						// beside the scope controls is enough.
@@ -715,7 +775,7 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 								for _, tool := range []struct{ key, label string }{
 									{"read", "Read files"}, {"edit", "Edit files"},
 									{"glob", "Glob files"}, {"grep", "Grep files"}, {"skill", "Skills"},
-									{"subagent", "Subagents"},
+									{"subagent", "Subagents"}, {"web_fetch", "Web fetch"}, {"*", "All tools"},
 								} {
 									ui.Radio(c, &state.AllowTool, tool.key, tool.label).FontSize(TypeControl)
 								}
@@ -724,13 +784,24 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 							field("Command, URL or domain", &state.AllowPattern)
 						}
 						allow := func(action string) {
-							if h.Allowlist == nil {
+							if state.Busy || h.Allowlist == nil {
 								return
 							}
 							h.Allowlist(action, state.AllowScope, state.AllowKind, state.AllowTool, state.AllowPattern)
 						}
+						ui.RadioGroup(c, func() {
+							ui.Radio(c, &state.AllowDecision, "", "Allow").FontSize(TypeControl)
+							ui.Radio(c, &state.AllowDecision, "ask", "Ask").FontSize(TypeControl)
+							ui.Radio(c, &state.AllowDecision, "deny", "Deny").FontSize(TypeControl)
+						})
 						ui.Row(c).Gap(Space4).Children(func() {
-							ui.Button(c, "Add rule").FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() { allow("add") })
+							ui.Button(c, "Add rule").FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() {
+								action := "add"
+								if state.AllowDecision == "ask" || state.AllowDecision == "deny" {
+									action += "-" + state.AllowDecision
+								}
+								allow(action)
+							})
 							ui.Button(c, "Remove selected").FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() { allow("remove") })
 						})
 						ui.Row(c).Gap(Space4).Children(func() {
@@ -748,9 +819,14 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 									for _, rule := range state.AllowRules {
 										rule := rule
 										ui.Row(c).FillWidth().Gap(Space4).AlignItems(ui.Center).Children(func() {
-											ui.Text(c, rule.Scope).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).Width(42)
+											scope := "Global"
+											if rule.Scope == "local" {
+												scope = "Workspace"
+											}
+											ui.Text(c, scope).FontSize(TypeLabel).TextColor(p.InkMuted).Width(64)
 											ui.Text(c, rule.Label).FontSize(TypeLabel).TextColor(p.InkMuted).Width(120)
 											ui.Text(c, rule.Pattern).Font(MonoFont).FontSize(TypeLabel).TextColor(p.Ink).Wrap().Grow(1).MinWidth(0)
+											ui.Text(c, rule.Decision).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
 											ui.Button(c, "Remove").FontSize(TypeControl).Padding(InlinePadY, InlinePadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() {
 												if h.Allowlist != nil {
 													h.Allowlist(rule.RemoveRequest())
@@ -764,10 +840,26 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 						section("Preferences")
 						field("Key", &state.ConfigKey)
 						field("Value", &state.ConfigValue)
+						ui.RadioGroup(c, func() {
+							ui.Radio(c, &state.ConfigScope, "", "All sources").FontSize(TypeControl)
+							ui.Radio(c, &state.ConfigScope, "global", "Global settings").FontSize(TypeControl)
+							ui.Radio(c, &state.ConfigScope, "workspace", "Workspace settings").FontSize(TypeControl)
+						})
 						ui.Row(c).Gap(Space4).Children(func() {
 							button("List settings", "config-list")
+							button("Read setting", "config-get")
 							button("Save setting", "config-set")
 							button("Remove setting", "config-unset")
+						})
+						ui.Row(c).Gap(Space4).Children(func() {
+							button("User schema", "config-schema")
+							button("Project schema", "config-schema-project")
+							button("Migrate legacy display settings", "settings-migrate")
+						})
+						section("Experimental workspace capture")
+						ui.Row(c).Gap(Space4).Children(func() {
+							button("Enable capture", "capture-on")
+							button("Disable capture", "capture-off")
 						})
 					case "Skills":
 						field("Filter skills", &state.SkillQuery)

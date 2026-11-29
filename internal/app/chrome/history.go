@@ -31,6 +31,7 @@ type HistoryState struct {
 type HistoryHost struct {
 	Run      func(action string)
 	Resume   func(id, workspace string)
+	Fork     func(id string)
 	Delete   func(id, title string)
 	Clear    func(all bool)
 	ActiveID string
@@ -295,6 +296,15 @@ func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette)
 									})
 								}
 							})
+							if h.Fork != nil {
+								ui.Button(c, "Fork").Label("Fork saved session "+e.ID).
+									FontSize(TypeControl).Padding(InlinePadY, InlinePadX).Disabled(state.Deleting).
+									OnClick(func() {
+										if !state.Deleting {
+											h.Fork(e.ID)
+										}
+									})
+							}
 							if h.Delete != nil {
 								del := ui.Button(c, "").Label("Delete saved session " + e.ID).
 									Tooltip(historyDeleteTip(live)).Width(28).Height(28).Padding(Space0).Radius(RadiusChip).

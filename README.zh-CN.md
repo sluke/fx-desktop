@@ -2,11 +2,11 @@
 
 [English](README.md) | 简体中文
 
-面向 [fx](https://fx.sh/) 的社区桌面客户端。它使用 [MyGo](https://github.com/egoist/mygo) 构建原生界面，通过 ACP 连接 **fx** agent。对话、工具输出和权限请求均在原生界面中呈现；非交互式 fx 命令通过原生表单运行，仅交互式认证（`fx login`、`fx login vercel --api-key` / setup、`teams`）使用窗口内控制台。
+面向 [fx](https://fx.sh/) 的社区桌面客户端。它使用 [MyGo](https://github.com/egoist/mygo) 构建原生界面，通过 ACP 连接 **fx** agent。对话、工具输出和权限请求均在原生界面中呈现；非交互式 fx 命令通过原生表单运行，窗口内控制台用于交互式认证，也可启动完整的 fx 终端会话，支持 Agent Profile 与多实例。
 
 本项目并非 Vercel Labs 官方发布。
 
-**支持平台：**macOS 13 及以上版本和 Linux，与 fx CLI 一致。
+**支持平台：**macOS 和 Linux。官方 fx 0.0.18 macOS 二进制要求 macOS 15 或更高版本。
 
 ## 功能
 

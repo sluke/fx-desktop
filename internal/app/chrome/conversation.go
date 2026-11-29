@@ -652,6 +652,8 @@ func toolStateLabel(status string) string {
 		return "failed"
 	case "pending":
 		return "queued"
+	case "cancelled":
+		return "cancelled"
 	default:
 		return "working"
 	}
@@ -660,6 +662,9 @@ func toolStateLabel(status string) string {
 // toolDuration is how long a tool call took. The app times the call as it
 // arrives, so the transcript can say what the call cost.
 func toolDuration(m ChatMessage) (time.Duration, bool) {
+	if m.Shell != nil && m.Shell.DurationMS > 0 && m.Shell.DurationMS <= (1<<63-1)/int64(time.Millisecond) {
+		return time.Duration(m.Shell.DurationMS) * time.Millisecond, true
+	}
 	if m.Started.IsZero() || m.Ended.IsZero() || !m.Ended.After(m.Started) {
 		return 0, false
 	}
@@ -795,6 +800,9 @@ func shellNotes(r *ShellResult, p Palette) []shellNote {
 	}
 	if r.Incomplete {
 		notes = append(notes, shellNote{"output incomplete", p.Warn})
+	}
+	if r.TimedOut {
+		notes = append(notes, shellNote{"timed out", p.Warn})
 	}
 	if r.Indeterminate {
 		notes = append(notes, shellNote{"termination unknown", p.Danger})

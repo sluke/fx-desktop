@@ -23,6 +23,7 @@ import (
 	"fx-desktop/internal/fxhome"
 	"fx-desktop/internal/fxlive"
 	"fx-desktop/internal/fxprofile"
+	"fx-desktop/internal/fxsessions"
 	"fx-desktop/internal/management"
 )
 
@@ -72,6 +73,9 @@ func (c *Coordinator) openManagement(s *ProjectWindow) {
 	}
 	if s.shell.Tools.Fast == "" {
 		s.shell.Tools.Fast = "default"
+	}
+	if s.shell.Tools.CompletionShell == "" {
+		s.shell.Tools.CompletionShell = "zsh"
 	}
 	if s.shell.Tools.Channel == "" {
 		s.shell.Tools.Channel = "stable"
@@ -164,6 +168,17 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 	}
 }
 
+// Unknown and dev builds are allowed to report their own capability errors.
+// Block features known to be unavailable only on identified older releases.
+func (c *Coordinator) fxSupports018() bool {
+	version := strings.TrimSpace(strings.TrimPrefix(c.fxVersionSnapshot(), "fx "))
+	version = strings.TrimPrefix(version, "v")
+	var major, minor, patch int
+	var suffix string
+	n, _ := fmt.Sscanf(version, "%d.%d.%d%s", &major, &minor, &patch, &suffix)
+	return n != 3 || major != 0 || minor != 0 || patch >= 18
+}
+
 func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 	if c.quitting() {
 		s.shell.Tools.Output = errQuitting.Error()
@@ -176,6 +191,14 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 	state := &s.shell.Tools
 	if state.Busy {
 		return
+	}
+	switch action {
+	case "session-fork", "doctor-deep", "settings-migrate", "capture-on", "capture-off", "mcp-share", "mcp-isolate":
+		if !c.fxSupports018() {
+			state.Output = "This action requires fx 0.0.18 or later."
+			s.invalidate()
+			return
+		}
 	}
 	if action == "sessions" {
 		c.openHistory(s)
@@ -202,8 +225,13 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 		c.readManagement(s, action, nil)
 		return
 	}
-	if action == "details" || action == "doctor" || action == "credits" || action == "slack-status" || action == "models" {
+	if action == "details" || action == "credits" || action == "slack-status" || action == "models" {
 		c.readManagement(s, action, nil)
+		return
+	}
+	switch action {
+	case "capture-on", "capture-off", "settings-migrate", "mcp-share", "mcp-isolate":
+		c.runManagementJob(s, action, nil)
 		return
 	}
 	args, confirm, err := managementCommand(action, *state)
@@ -213,7 +241,7 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 		return
 	}
 	switch action {
-	case "mcp-list", "mcp-show", "workspace-list", "session-inspect", "sessions-live", "session-tail":
+	case "mcp-list", "mcp-show", "workspace-list", "session-inspect", "sessions-live", "session-tail", "doctor", "doctor-deep", "config-list", "config-get", "config-schema", "config-schema-project":
 		c.readManagement(s, action, args)
 		return
 	}
@@ -222,8 +250,17 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 		s.invalidate()
 		return
 	}
+	instructions := strings.TrimSpace(state.SessionInstructions)
+	if action == "launch" && (len(instructions) > 64<<10 || strings.ContainsRune(instructions, 0) || !utf8.ValidString(instructions)) {
+		state.Output = "Session instructions must be UTF-8 text, without NUL, up to 64 KiB."
+		s.invalidate()
+		return
+	}
 	if confirm {
 		message := "Run fx " + strings.Join(args, " ") + "?"
+		if action == "doctor-fix" {
+			message = "Remove old terminal and side folders whose saved session is gone?"
+		}
 		if action == "launch" {
 			message = "Start a new conversation with these launch options? The current connection will close; fx keeps its saved history."
 		}
@@ -246,24 +283,40 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 	}
 	if action == "launch" {
 		state.Open = false
-		s.replaceConversation(args)
+		s.replaceConversationWithInstructions(args, instructions)
 		return
 	}
 	// Interactive account setup still belongs to the in-window console, but
 	// every noninteractive management operation reports through the native
 	// page instead of leaving the sheet for a terminal.
 	switch action {
-	case "login", "setup", "teams":
-		run, err := c.startConsoleRun(s, "fx "+strings.Join(args, " "), args...)
+	case "mcp-login":
+		if !state.MCPNoBrowser {
+			break
+		}
+		fallthrough
+	case "login", "setup", "gateway-key", "teams", "launch-terminal":
+		title := "fx " + strings.Join(args, " ")
+		if action == "launch-terminal" {
+			title = "Interactive fx"
+		}
+		run, err := c.startConsoleRun(s, title, args...)
 		if err != nil {
 			state.Output = err.Error()
 			s.invalidate()
 			return
 		}
 		state.Open = false
+		if action == "launch-terminal" {
+			run.interactiveFx, run.focusPending = true, true
+			s.shell.ConsoleExpanded = true
+		}
 		run.done = func(code int) {
 			if code == 0 {
 				go s.refreshFxInfo()
+			}
+			if action == "launch-terminal" {
+				c.refreshSavedLists()
 			}
 		}
 		s.invalidate()
@@ -317,7 +370,7 @@ func managementJobSummary(action, text string, runErr error) string {
 	case "mcp-approve-all":
 		return "Project server approvals updated by fx.\n\n" + text
 	}
-	if strings.HasPrefix(action, "mcp-") || strings.HasPrefix(action, "workspace-") {
+	if action != "mcp-share" && action != "mcp-isolate" && (strings.HasPrefix(action, "mcp-") || strings.HasPrefix(action, "workspace-")) {
 		return "Saved by fx. Start a new conversation to load changed servers or additional directories.\n\n" + text
 	}
 	return text
@@ -386,16 +439,51 @@ func (c *Coordinator) runGitHubAction(s *ProjectWindow) {
 	}()
 }
 
+type sessionForkResult struct {
+	Kind          string `json:"kind"`
+	SourceID      string `json:"source_id"`
+	ID            string `json:"fork_id"`
+	Workspace     string `json:"workspace_root"`
+	FilesComplete *bool  `json:"files_complete"`
+}
+
+func parseSessionFork(text, source string) (sessionForkResult, error) {
+	var fork sessionForkResult
+	if err := json.Unmarshal([]byte(text), &fork); err != nil ||
+		fork.Kind != "session_fork" || fork.SourceID != source ||
+		!fxsessions.ValidID(fork.ID) || strings.HasPrefix(fork.ID, "-") ||
+		fork.ID == source || !filepath.IsAbs(fork.Workspace) ||
+		strings.ContainsRune(fork.Workspace, 0) {
+		return sessionForkResult{}, fmt.Errorf("fx did not return a valid session fork result")
+	}
+	return fork, nil
+}
+
 func (c *Coordinator) runManagementJob(s *ProjectWindow, action string, args []string) {
 	state := &s.shell.Tools
 	if state.Busy {
 		return
 	}
+	var claim *sessionClaim
+	var forkSource string
+	if action == "session-fork" {
+		forkSource = strings.TrimSpace(state.SessionID)
+		var err error
+		claim, err = c.sessionUse.claim(forkSource)
+		state.ForkID, state.ForkWorkspace = "", ""
+		if err != nil {
+			state.Output = err.Error()
+			s.invalidate()
+			return
+		}
+	}
 	state.Generation++
 	generation := state.Generation
 	state.Busy = true
 	s.toolsJob = true
-	state.Output = "Running fx " + strings.Join(args, " ") + "…"
+	state.Output = "Running workspace action…"
+	state.Completion = ""
+	form := state.Form
 	s.invalidate()
 	executable, dir := c.fxPathSnapshot(), s.project
 	timeout := managementJobTimeout(action)
@@ -404,7 +492,31 @@ func (c *Coordinator) runManagementJob(s *ProjectWindow, action string, args []s
 		defer stop()
 		ctx, cancel := context.WithTimeout(scope, timeout)
 		defer cancel()
-		text, runErr := managementRead(ctx, executable, dir, args...)
+		var text string
+		var runErr error
+		var fork sessionForkResult
+		var doctor *managementReadResult
+		switch action {
+		case "doctor-fix":
+			report := readManagementDoctor(ctx, executable, dir, args)
+			doctor = &report
+			runErr = report.problem
+		case "capture-on", "capture-off", "settings-migrate", "mcp-share", "mcp-isolate":
+			text, runErr = applyFxSettingsAction(action, dir, form.MCPScope, form.Name)
+		case "session-fork":
+			text, runErr = managementReadJSON(ctx, executable, dir, args...)
+			if runErr == nil {
+				fork, runErr = parseSessionFork(text, forkSource)
+			}
+			claim.release()
+		case "completion":
+			text, runErr = managementReadLimit(ctx, executable, dir, 1024*1024, args...)
+			if runErr != nil {
+				text = ""
+			}
+		default:
+			text, runErr = managementRead(ctx, executable, dir, args...)
+		}
 		s.dispatch(func() {
 			state := &s.shell.Tools
 			s.toolsJob = false
@@ -415,7 +527,23 @@ func (c *Coordinator) runManagementJob(s *ProjectWindow, action string, args []s
 			// a mutation that failed out of sight must be there to read when
 			// the user comes back, not dropped as if nothing had happened.
 			state.Busy = false
-			state.Output = managementJobSummary(action, text, runErr)
+			state.Output = truncateText(managementJobSummary(action, text, runErr), maxToolsTextBytes)
+			if doctor != nil {
+				state.Doctor = doctor.doctor
+				state.Output = truncateText(doctor.output, maxToolsTextBytes)
+			}
+			if action == "completion" && runErr == nil {
+				state.Completion = text
+				state.Output = ""
+			}
+			if fork.ID != "" {
+				state.ForkID, state.ForkWorkspace = fork.ID, fork.Workspace
+				state.Output = "Created session " + fork.ID
+				if fork.FilesComplete != nil && !*fork.FilesComplete {
+					state.Output += " · some files could not be copied"
+				}
+				c.refreshSavedLists()
+			}
 			s.invalidate()
 			if runErr == nil {
 				go s.refreshFxInfo()
@@ -749,7 +877,7 @@ func liveAgents(in []fxlive.Agent) []chrome.LiveAgent {
 		out = append(out, chrome.LiveAgent{
 			CLIRef: agent.CLIRef, UIKey: agent.UIKey, Name: agent.Name, Title: agent.Title, State: agent.State,
 			Model: agent.Model, Profile: agent.Profile, Workspace: agent.Workspace, Depth: depth,
-			Ambiguous: agent.Ambiguous, Note: agent.Note,
+			Ambiguous: agent.Ambiguous, Note: agent.Note, PID: agent.PID,
 		})
 		for _, child := range agent.Agents {
 			walk(child, depth+1)
@@ -955,6 +1083,29 @@ func rawPresent(raw json.RawMessage) bool { return presenter.RawPresent(raw) }
 
 func slackStatusView(s *FxSlackStatus) chrome.SlackStatus { return presenter.SlackStatus(s) }
 
+func readManagementDoctor(ctx context.Context, executable, dir string, args []string) managementReadResult {
+	var result managementReadResult
+	text, err := managementReadJSON(ctx, executable, dir, args...)
+	doctor, ok := decodeDoctor(text, err)
+	if ok {
+		for _, check := range doctor.Checks {
+			result.doctor = append(result.doctor, chrome.DoctorCheck{Name: check.Name, Status: check.Status, Detail: check.Detail})
+		}
+		for _, issue := range doctor.MCP.ConfigurationIssues {
+			result.doctor = append(result.doctor, chrome.DoctorCheck{Name: "mcp", Status: "warn", Detail: issue})
+		}
+		if rawPresent(doctor.MCP.InspectionError) {
+			result.doctor = append(result.doctor, chrome.DoctorCheck{Name: "mcp", Status: "warn", Detail: apiText(doctor.MCP.InspectionError)})
+		}
+		result.output = fmt.Sprintf("%d ok · %d warning · %d failed", doctor.OKCount, doctor.WarnCount, doctor.FailCount)
+	} else {
+		// The doctor page has no separate problem line, so the reason
+		// has to be the output: without it the page kept "Reading fx…".
+		result.output, result.problem = readProblem(text, err, "fx doctor did not return a report"), err
+	}
+	return result
+}
+
 func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []string) {
 	state := &s.shell.Tools
 	period := state.Period
@@ -972,8 +1123,12 @@ func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []str
 	state.Output = "Reading fx…"
 	s.invalidate()
 	executable, dir := c.fxPathSnapshot(), s.project
+	doctorAction := action == "doctor" || action == "doctor-deep"
 	timeout := fxTimeout
-	if action == "mcp-show" {
+	switch action {
+	case "doctor-deep":
+		timeout = 10 * time.Minute
+	case "mcp-show":
 		// `mcp show` connects to the server to report status and tools.
 		timeout = 60 * time.Second
 	}
@@ -1091,25 +1246,10 @@ func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []str
 				usagePtr = &usage
 			}
 			result.details = detailsSections(statusPtr, permissionsPtr, usagePtr, failures)
-		case "doctor":
-			text, err := managementReadJSON(ctx, executable, dir, "doctor", "--json")
-			doctor, ok := decodeDoctor(text, err)
-			if ok {
-				for _, check := range doctor.Checks {
-					result.doctor = append(result.doctor, chrome.DoctorCheck{Name: check.Name, Status: check.Status, Detail: check.Detail})
-				}
-				for _, issue := range doctor.MCP.ConfigurationIssues {
-					result.doctor = append(result.doctor, chrome.DoctorCheck{Name: "mcp", Status: "warn", Detail: issue})
-				}
-				if rawPresent(doctor.MCP.InspectionError) {
-					result.doctor = append(result.doctor, chrome.DoctorCheck{Name: "mcp", Status: "warn", Detail: apiText(doctor.MCP.InspectionError)})
-				}
-				result.output = fmt.Sprintf("%d ok · %d warning · %d failed", doctor.OKCount, doctor.WarnCount, doctor.FailCount)
-			} else {
-				// The doctor page has no separate problem line, so the reason
-				// has to be the output: without it the page kept "Reading fx…".
-				result.output, result.problem = readProblem(text, err, "fx doctor did not return a report"), err
-			}
+		case "config-list", "config-get", "config-schema", "config-schema-project":
+			result.output, result.problem = managementReadJSON(ctx, executable, dir, args...)
+		case "doctor", "doctor-deep":
+			result = readManagementDoctor(ctx, executable, dir, args)
 		case "sessions-live":
 			text, err := managementReadJSON(ctx, executable, dir, args...)
 			report, parseErr := fxlive.Parse([]byte(text))
@@ -1172,7 +1312,7 @@ func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []str
 		default:
 			result.output, result.problem = managementRead(ctx, executable, dir, args...)
 		}
-		if result.problem != nil && action != "details" && action != "doctor" && action != "slack-status" {
+		if result.problem != nil && action != "details" && !doctorAction && action != "slack-status" {
 			if result.output != "" {
 				result.output += "\n"
 			}
@@ -1188,7 +1328,7 @@ func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []str
 			if action == "details" {
 				state.Details = result.details
 			}
-			if action == "doctor" {
+			if doctorAction {
 				state.Doctor = result.doctor
 			}
 			if action == "credits" {

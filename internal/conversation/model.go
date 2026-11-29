@@ -42,6 +42,8 @@ type ShellResult struct {
 	Truncated     bool
 	Incomplete    bool
 	Indeterminate bool
+	TimedOut      bool
+	DurationMS    int64
 	Signal        string
 }
 

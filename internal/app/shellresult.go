@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"fx-desktop/internal/app/chrome"
@@ -49,6 +50,32 @@ func shellResult(text string) (chrome.ShellResult, string, bool) {
 		Signal:        jsonString(fields["signal"]),
 	}
 	return r, envelopeOutput(fields), true
+}
+
+// shellCommandResult parses fx’s structured ACP result. The older inline
+// shell envelope can still carry output and additional truncation evidence.
+func shellCommandResult(raw json.RawMessage) (chrome.ShellResult, string, bool) {
+	var wire struct {
+		Kind          string `json:"kind"`
+		Command       string `json:"command"`
+		Signal        *int   `json:"signal"`
+		Truncated     bool   `json:"truncated"`
+		Incomplete    bool   `json:"output_incomplete"`
+		Indeterminate bool   `json:"termination_indeterminate"`
+		TimedOut      bool   `json:"timed_out"`
+		DurationMS    int64  `json:"duration_ms"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &wire) != nil || wire.Kind != "command" {
+		return chrome.ShellResult{}, "", false
+	}
+	result := chrome.ShellResult{
+		Truncated: wire.Truncated, Incomplete: wire.Incomplete,
+		Indeterminate: wire.Indeterminate, TimedOut: wire.TimedOut, DurationMS: wire.DurationMS,
+	}
+	if wire.Signal != nil {
+		result.Signal = strconv.Itoa(*wire.Signal)
+	}
+	return result, wire.Command, true
 }
 
 // isShellEnvelope recognises fx's shell result by the fields it always

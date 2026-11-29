@@ -299,6 +299,21 @@ func (c *Coordinator) sessionHistory(s *ProjectWindow) chrome.HistoryHost {
 		Live:   c.liveSessionIDs(),
 		Rel:    func(ms int64) string { return relTime(ms, time.Now()) },
 	}
+	if c.fxSupports018() {
+		h.Fork = func(id string) {
+			s.dispatch(func() {
+				if s.shell.Tools.Busy && s.toolsJob {
+					s.shell.History.ResumeProblem = "A workspace action is already running."
+					s.invalidate()
+					return
+				}
+				s.shell.History.Open = false
+				c.openManagementPage(s, "Sessions")
+				s.shell.Tools.SessionID = id
+				c.runManagement(s, "session-fork")
+			})
+		}
+	}
 	if s.chat != nil {
 		h.ActiveID = s.chat.status().SessionID
 	}

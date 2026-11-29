@@ -35,11 +35,12 @@ const (
 // Ambiguous, and the UI disables querying it rather than sending a guess.
 type Agent struct {
 	ID, Name, Title, State, Model, Profile, Workspace, Updated string
-	CLIRef                                                    string
-	UIKey                                                     string
-	Ambiguous                                                 bool
-	Note                                                      string
-	Agents                                                    []Agent
+	CLIRef                                                     string
+	UIKey                                                      string
+	PID                                                        *int64
+	Ambiguous                                                  bool
+	Note                                                       string
+	Agents                                                     []Agent
 
 	// path is the display path used to derive UIKey. It is kept even when
 	// the same spelling is not a valid CLI address. refProblem carries the
@@ -244,10 +245,16 @@ func agentFrom(row map[string]json.RawMessage, parent string, depth int, b *pars
 		Name:      jsonString(row, "name"),
 		Title:     jsonString(row, "title"),
 		State:     jsonString(row, "state", "status"),
-		Model:     jsonString(row, "model"),
+		Model:     jsonString(row, "saved_model", "model"),
 		Profile:   jsonString(row, "profile", "agent_profile"),
 		Workspace: jsonString(row, "workspace", "workspace_root"),
 		Updated:   jsonString(row, "updated", "updated_at", "updated_at_ms"),
+	}
+	if raw, ok := row["pid"]; ok {
+		var pid int64
+		if json.Unmarshal(raw, &pid) == nil && pid > 0 {
+			agent.PID = &pid
+		}
 	}
 	path := agent.ID
 	if parent != "" {
@@ -263,6 +270,10 @@ func agentFrom(row map[string]json.RawMessage, parent string, depth int, b *pars
 	}
 	agent.path = path
 	agent.CLIRef, agent.refProblem = cliRef(path)
+	if address := jsonString(row, "address"); parent != "" && address != "" && address != path {
+		agent.CLIRef = ""
+		agent.refProblem = "fx reported an inconsistent agent address"
+	}
 	var children []Agent
 	for _, key := range []string{"agents", "subagents", "children"} {
 		raw, ok := row[key]

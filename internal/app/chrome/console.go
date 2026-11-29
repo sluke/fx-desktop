@@ -49,21 +49,26 @@ const (
 // a window has runs to show.
 func consoleDrawer(c *ui.Context, h Host, sh *ShellState, p Palette) {
 	d := h.Console
-	ui.Column(c).Shrink(0).Height(consoleHeight).FillWidth().Background(p.Surface).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).
-		Children(func() {
-			consoleTabs(c, h, sh, p)
-			ui.Box(c).Grow(1).MinHeight(0).FillWidth().Background(p.TermBG).Children(func() {
-				switch {
-				case len(d.Runs) == 0:
-					emptyState(c, p, IconTerminal, "No runs yet · fx doctor, fx pr and fx login land here")
-				case d.Body != nil:
-					d.Body(c)
-				default:
-					emptyState(c, p, IconTerminal, "This run has no output to show")
-				}
-			})
+	drawer := ui.Column(c).FillWidth().Background(p.Surface).
+		BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline)
+	if sh.ConsoleExpanded {
+		drawer.Grow(1).MinHeight(0)
+	} else {
+		drawer.Shrink(0).Height(consoleHeight)
+	}
+	drawer.Children(func() {
+		consoleTabs(c, h, sh, p)
+		ui.Box(c).Grow(1).MinHeight(0).FillWidth().Background(p.TermBG).Children(func() {
+			switch {
+			case len(d.Runs) == 0:
+				emptyState(c, p, IconTerminal, "No runs yet · fx doctor, fx pr and fx login land here")
+			case d.Body != nil:
+				d.Body(c)
+			default:
+				emptyState(c, p, IconTerminal, "This run has no output to show")
+			}
 		})
+	})
 }
 
 func consoleTabs(c *ui.Context, h Host, sh *ShellState, p Palette) {
@@ -85,6 +90,14 @@ func consoleTabs(c *ui.Context, h Host, sh *ShellState, p Palette) {
 				ui.Button(c, "Shell").Label("Open interactive shell").Tooltip("Open interactive shell").FontSize(TypeControl).Padding(Space1, Space3).BorderWidth(0).Background(p.Surface).TextColor(p.InkMuted).OnClick(h.Actions.OpenConsoleShell)
 			}
 			if h.Actions.ToggleConsole != nil {
+				label := "Expand console"
+				if sh.ConsoleExpanded {
+					label = "Restore console"
+				}
+				ui.Button(c, label).FontSize(TypeControl).Padding(Space1, Space3).BorderWidth(0).
+					Background(p.Surface).TextColor(p.InkMuted).OnClick(func() {
+					sh.ConsoleExpanded = !sh.ConsoleExpanded
+				})
 				ui.Button(c, "✕").Label("Hide console").Tooltip("Hide console (⌘J)").
 					FontSize(TypeControl).BorderWidth(0).Background(p.Surface).TextColor(p.InkMuted).
 					Padding(Space1, Space3).OnClick(h.Actions.ToggleConsole)
