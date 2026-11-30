@@ -6,10 +6,10 @@
 package history
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -39,9 +39,8 @@ type Page struct {
 // Reader reads one page. The app supplies it, backed by `fx sessions --json`.
 type Reader func(ctx context.Context, all bool, limit int, cursor string) (Page, error)
 
-// Request is one search batch: the conditions, where the walk is, and what is
-// already known. It is a value, not a pointer into UI state, so a worker can
-// own it while the panel keeps rendering.
+// Request describes one search batch. Seen and Cursors are read-only while
+// the worker owns the request. A reset discards them rather than mutating them.
 type Request struct {
 	All           bool
 	Query, Cursor string
@@ -57,6 +56,8 @@ type Result struct {
 	Request
 	Entries []Session
 	Problem string
+	seen    map[string]bool
+	cursors map[string]bool
 }
 
 // pageSize is how many source rows one request asks for.
@@ -70,18 +71,13 @@ const maxEntries = 20
 // retry continues instead of starting over.
 func ReadBatch(ctx context.Context, read Reader, request Request) Result {
 	r := Result{Request: request}
-	r.Seen = maps.Clone(request.Seen)
-	if r.Seen == nil {
-		r.Seen = map[string]bool{}
-	}
-	r.Cursors = maps.Clone(request.Cursors)
-	if r.Cursors == nil {
-		r.Cursors = map[string]bool{}
-	}
+	r.seen = make(map[string]bool, pageSize)
+	r.cursors = make(map[string]bool)
 	queue := slices.Clone(request.Pending)
 	r.Pending = nil
 	budget := 1
-	if request.Query != "" {
+	query := strings.ToLower(request.Query)
+	if query != "" {
 		budget = 10
 	}
 	for n := 0; n < budget && len(queue) < maxEntries && !r.Exhausted; n++ {
@@ -90,22 +86,22 @@ func ReadBatch(ctx context.Context, read Reader, request Request) Result {
 			r.Problem = err.Error()
 			break
 		}
-		if page.NextCursor != "" && r.Cursors[page.NextCursor] {
+		if page.NextCursor != "" && (page.NextCursor == r.Cursor || r.Cursors[page.NextCursor] || r.cursors[page.NextCursor]) {
 			r.Problem = "History cursor repeated; refresh or retry."
 			break
 		}
-		r.Cursors[r.Cursor] = true
+		r.cursors[r.Cursor] = true
 		r.Scanned += len(page.Sessions)
 		for _, entry := range page.Sessions {
-			if entry.ID == "" || r.Seen[entry.ID] {
+			if entry.ID == "" || r.Seen[entry.ID] || r.seen[entry.ID] {
 				continue
 			}
-			r.Seen[entry.ID] = true
+			r.seen[entry.ID] = true
 			title := entry.Title
 			if title == "" {
 				title = entry.ID
 			}
-			if !strings.Contains(strings.ToLower(title), strings.ToLower(request.Query)) {
+			if query != "" && !strings.Contains(strings.ToLower(title), query) {
 				continue
 			}
 			queue = append(queue, Session{ID: entry.ID, Title: entry.Title, Workspace: entry.WorkspaceRoot, UpdatedAtMS: entry.UpdatedAtMS, Turns: entry.Turns})
@@ -182,19 +178,33 @@ func (p *Paging) Apply(generation uint64, result Result) bool {
 	p.Busy = false
 	p.Loaded = true
 	p.Revision++
+	previous := len(p.Entries)
 	p.Entries = append(p.Entries, result.Entries...)
-	sort.SliceStable(p.Entries, func(i, j int) bool { return p.Entries[i].UpdatedAtMS > p.Entries[j].UpdatedAtMS })
-	p.Pending, p.Seen, p.Cursors = result.Pending, result.Seen, result.Cursors
+	if !slices.IsSortedFunc(p.Entries[max(0, previous-1):], compareRecency) {
+		slices.SortStableFunc(p.Entries, compareRecency)
+	}
+	if p.Seen == nil {
+		p.Seen = make(map[string]bool, len(result.seen))
+	}
+	if p.Cursors == nil {
+		p.Cursors = make(map[string]bool, len(result.cursors))
+	}
+	maps.Copy(p.Seen, result.seen)
+	maps.Copy(p.Cursors, result.cursors)
+	p.Pending = result.Pending
 	p.Cursor, p.Exhausted, p.Scanned, p.Problem = result.Cursor, result.Exhausted, result.Scanned, result.Problem
 	return true
 }
 
-// Request snapshots the paging state for a worker. The worker never holds a
-// pointer into the panel's state.
+func compareRecency(a, b Session) int { return cmp.Compare(b.UpdatedAtMS, a.UpdatedAtMS) }
+
+// Request borrows read-only state for one worker. Start at most one batch per
+// paging walk at a time and apply its result after it returns. Starting a new
+// walk while an old worker is running requires Reset to detach its indexes.
 func (p *Paging) Request() Request {
 	return Request{
 		All: p.All, Query: p.Query, Cursor: p.Cursor,
-		Pending: slices.Clone(p.Pending), Seen: maps.Clone(p.Seen), Cursors: maps.Clone(p.Cursors),
+		Pending: p.Pending, Seen: p.Seen, Cursors: p.Cursors,
 		Scanned: p.Scanned, Exhausted: p.Exhausted,
 	}
 }

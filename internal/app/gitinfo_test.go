@@ -174,6 +174,9 @@ func TestGitInfoStagedChangeHasCountsAndDiff(t *testing.T) {
 	if ch.Adds == 0 && ch.Dels == 0 {
 		t.Fatalf("staged edit lost numstat: %+v", ch)
 	}
+	if info.totals == nil || info.totals.Adds != ch.Adds || info.totals.Dels != ch.Dels {
+		t.Fatalf("incorrect review totals: %+v", info.totals)
+	}
 	lines, _, _, err := gitFileDiff(context.Background(), dir, "a.txt")
 	if err != nil {
 		t.Fatal(err)
@@ -668,5 +671,24 @@ func TestChangesStageAndCommitDanglingSymlink(t *testing.T) {
 	info, err := gitInfo(ctx, dir)
 	if err != nil || len(info.Changes) != 0 {
 		t.Fatalf("working tree after commit: %+v %v", info, err)
+	}
+}
+
+func TestReviewStampFollowsPublishedSnapshot(t *testing.T) {
+	var w workspaceController
+	w.setGit(&GitInfo{Base: "same", Changes: []chrome.Change{{Path: "a", Adds: 1}}}, nil)
+	w.beginReviewRead("a")
+	for range 2 {
+		if _, listed, stale, _ := w.reviewVerdict("a"); !listed || stale {
+			t.Fatal("unchanged stamp became stale")
+		}
+	}
+	w.publishGit(w.beginGitRead(), &GitInfo{Base: "same", Changes: []chrome.Change{{Path: "a", Adds: 2}}}, nil)
+	if _, listed, stale, _ := w.reviewVerdict("a"); !listed || !stale {
+		t.Fatal("new Git snapshot did not invalidate the stamp")
+	}
+	w.publishGit(w.beginGitRead(), &GitInfo{Base: "same", ListTruncated: true}, nil)
+	if _, listed, _, unconfirmed := w.reviewVerdict("a"); listed || !unconfirmed {
+		t.Fatal("the truncated list confirmed the previously selected path")
 	}
 }

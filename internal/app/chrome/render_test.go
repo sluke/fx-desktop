@@ -854,3 +854,28 @@ func TestPaletteOpensCleanFromEitherEntryPoint(t *testing.T) {
 	// was gone, so its heading coming back is the clean slate showing.
 	mustHave(t, ts, "Project & agent", "View", "Open Folder…")
 }
+
+func TestSetupActionsRespondAfterScrolling(t *testing.T) {
+	primary, docs := 0, 0
+	steps := []Step{{Title: "Resolve release"}, {Title: "Download asset"}, {Title: "Verify checksum"}, {Title: "Extract"}, {Title: "Pick a project"}}
+	ts := ui.NewTester(func(c *ui.Context) {
+		Frame(c, Host{CenterOnly: true, Main: func(c *ui.Context) {
+			CenterSteps(c, "", "Repair the fx CLI", strings.Repeat("The configured executable could not start. ", 12), steps,
+				"Download fx", func() { primary++ }, []struct {
+					Label   string
+					OnClick func()
+				}{{"Documentation", func() { docs++ }}})
+		}})
+	}, 720, 480)
+	ts.Scroll(360, 300, 0, 640)
+	if err := ts.Click("Download fx"); err != nil || primary != 1 {
+		t.Fatalf("download click: count=%d err=%v", primary, err)
+	}
+	if err := ts.Click("Documentation"); err != nil || docs != 1 {
+		t.Fatalf("documentation click: count=%d err=%v", docs, err)
+	}
+	ts.Key(0, ui.KeyEnter)
+	if docs != 2 {
+		t.Fatal("the focused action did not respond to Enter")
+	}
+}

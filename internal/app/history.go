@@ -114,6 +114,11 @@ func (c *Coordinator) openHistory(s *ProjectWindow) {
 	c.loadHistory(s, true)
 }
 
+func (s *ProjectWindow) closeHistory() {
+	s.shell.History.Open = false
+	s.cancelFeature("history")
+}
+
 // historyDeleteGate is the window's one History deletion — a single delete or
 // a clear-all. It lives on the window rather than in chrome.HistoryState
 // because the panel's state is replaced each time the panel opens, while the
@@ -307,7 +312,6 @@ func (c *Coordinator) sessionHistory(s *ProjectWindow) chrome.HistoryHost {
 					s.invalidate()
 					return
 				}
-				s.shell.History.Open = false
 				c.openManagementPage(s, "Sessions")
 				s.shell.Tools.SessionID = id
 				c.runManagement(s, "session-fork")

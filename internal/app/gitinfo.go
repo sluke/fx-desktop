@@ -19,6 +19,7 @@ type GitInfo struct {
 	Branch  string
 	Changes []workspace.Change
 	Base    string
+	totals  *workspace.ChangeTotals
 	// Recreated names paths that are deleted in the index and exist again
 	// in the work tree. Those paths need a diff against their base entry.
 	Recreated   map[string]bool
@@ -169,7 +170,7 @@ func gitInfoWithin(ctx context.Context, dir string, statusBudget, countsBudget i
 	if err != nil {
 		return nil, err
 	}
-	info := &GitInfo{Base: base}
+	info := &GitInfo{Base: base, totals: &workspace.ChangeTotals{}}
 	// -z makes git emit each path as bytes instead of C-quoting it, and
 	// separates the two paths of a rename with its own NUL. Quoted output
 	// would name a file that does not exist (" leading", "quote\"x") and a
@@ -268,6 +269,8 @@ func gitInfoWithin(ctx context.Context, dir string, statusBudget, countsBudget i
 			change.Kind, change.Adds, change.Dels = "A", 0, 0
 		}
 		info.Changes = append(info.Changes, change)
+		info.totals.Adds += change.Adds
+		info.totals.Dels += change.Dels
 	}
 	return info, nil
 }

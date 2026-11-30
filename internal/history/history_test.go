@@ -146,3 +146,34 @@ func TestDeletableAndSessionName(t *testing.T) {
 		t.Fatalf("empty title fell back to %q", got)
 	}
 }
+
+func TestPagingAppliesOnlyCurrentIndexDelta(t *testing.T) {
+	p := Paging{Generation: 1}
+	rd := func(_ context.Context, _ bool, _ int, cursor string) (Page, error) {
+		if cursor == "" {
+			return Page{NextCursor: "next", Sessions: []Record{{ID: "first", UpdatedAtMS: 10}, {ID: "same-age", UpdatedAtMS: 5}}}, nil
+		}
+		return Page{Sessions: []Record{{ID: "first", UpdatedAtMS: 100}, {ID: "older", UpdatedAtMS: 1}, {ID: "equal", UpdatedAtMS: 5}, {ID: "newer", UpdatedAtMS: 20}}}, nil
+	}
+	p.Apply(1, ReadBatch(context.Background(), rd, p.Request()))
+	result := ReadBatch(context.Background(), rd, p.Request())
+	if p.Seen["older"] || p.Cursors["next"] {
+		t.Fatal("worker mutated the live index")
+	}
+	if !p.Apply(1, result) {
+		t.Fatal("result was rejected")
+	}
+	for i, want := range []string{"newer", "first", "same-age", "equal", "older"} {
+		if p.Entries[i].ID != want {
+			t.Fatalf("unexpected order: %+v", p.Entries)
+		}
+	}
+	if !p.Seen["older"] || !p.Cursors["next"] {
+		t.Fatal("index delta was not applied")
+	}
+	p.Generation++
+	p.Reset("new query", true)
+	if p.Apply(1, result) || len(p.Seen) != 0 || len(p.Entries) != 0 {
+		t.Fatal("old result polluted a new search")
+	}
+}

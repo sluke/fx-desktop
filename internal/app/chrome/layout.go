@@ -1519,62 +1519,65 @@ func CenterSteps(c *ui.Context, index, title, subtitle string, steps []Step, pri
 	OnClick func()
 }) {
 	p := palette(c.Theme())
-	// FillWidth capped at contentMaxWidth: a fixed 560 column overflows
-	// its parent in a narrow window, as the first real run showed.
-	ui.Column(c).Fill().Center().Padding(Space16, Space12).Children(func() {
-		ui.Column(c).FillWidth().MaxWidth(contentMaxWidth).Gap(Space6).AlignItems(ui.Start).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(Space4).Children(func() {
-				ui.Row(c).Width(30).Height(30).Center().Radius(RadiusControl).Background(p.Surface).
-					BorderWidth(1).BorderColor(p.Edge).Children(func() {
-					ui.Text(c, brand.Monogram).Font(MonoFont).FontSize(TypeInput).FontWeight(600).TextColor(p.InkStrong)
-				})
-				ui.Text(c, brand.Name).Font(MonoFont).FontSize(DisplayTitle).FontWeight(600).LetterSpacing(-0.6).TextColor(p.InkStrong)
-				ui.Box(c).Grow(1)
-				if index != "" {
-					badge(c, p, index, p.Accent)
-				}
-			})
-			ui.Text(c, title).Font(SansFont).FontSize(DisplayTitle).FontWeight(500).LetterSpacing(-0.6).TextColor(p.InkStrong)
-			if subtitle != "" {
-				ui.Text(c, subtitle).FontSize(TypeTitle).TextColor(p.InkMuted)
-			}
-			if len(steps) > 0 {
-				ui.Column(c).FillWidth().Padding(Space8, Space0, Space0, Space0).Children(func() {
-					hairlineH(c, p)
-					for i, st := range steps {
-						st := st
-						numCol := p.InkMuted
-						switch st.State {
-						case "done":
-							numCol = p.OK
-						case "active":
-							numCol = p.Accent
-						case "failed":
-							numCol = p.Danger
-						}
-						ui.Row(c).FillWidth().Padding(Space5, Space0).AlignItems(ui.Center).Gap(Space7).
-							BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).
-							Children(func() {
-								mono(ui.Text(c, fmt.Sprintf("%02d", i+1))).FontSize(TypeLabel).TextColor(numCol)
-								ui.Text(c, st.Title).FontSize(TypeInput).FontWeight(500).TextColor(p.InkStrong)
-								ui.Box(c).Grow(1)
-								if st.Note != "" {
-									ui.Text(c, st.Note).FontSize(TypeControl).TextColor(p.InkMuted).SingleLine()
-								}
-							})
+	_, height := c.Size()
+	ui.Scroll(c).Fill().Children(func() {
+		// FillWidth capped at contentMaxWidth: a fixed 560 column overflows
+		// its parent in a narrow window, as the first real run showed.
+		ui.Column(c).FillWidth().MinHeight(max(0, height-titleBarHeight-statusBarHeight)).Center().Padding(Space16, Space12).Children(func() {
+			ui.Column(c).FillWidth().MaxWidth(contentMaxWidth).Gap(Space6).AlignItems(ui.Start).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(Space4).Children(func() {
+					ui.Row(c).Width(30).Height(30).Center().Radius(RadiusControl).Background(p.Surface).
+						BorderWidth(1).BorderColor(p.Edge).Children(func() {
+						ui.Text(c, brand.Monogram).Font(MonoFont).FontSize(TypeInput).FontWeight(600).TextColor(p.InkStrong)
+					})
+					ui.Text(c, brand.Name).Font(MonoFont).FontSize(DisplayTitle).FontWeight(600).LetterSpacing(-0.6).TextColor(p.InkStrong)
+					ui.Box(c).Grow(1)
+					if index != "" {
+						badge(c, p, index, p.Accent)
 					}
 				})
-			}
-			if primaryLabel != "" && onPrimary != nil {
-				ui.PrimaryButton(c, primaryLabel).Background(p.Ink).TextColor(p.OnInk).OnClick(onPrimary)
-			}
-			for _, s := range secondary {
-				s := s
-				if s.OnClick == nil {
-					continue
+				ui.Text(c, title).Font(SansFont).FontSize(DisplayTitle).FontWeight(500).LetterSpacing(-0.6).TextColor(p.InkStrong)
+				if subtitle != "" {
+					ui.Text(c, subtitle).FontSize(TypeTitle).TextColor(p.InkMuted)
 				}
-				ui.Button(c, s.Label).Padding(Space3, Space7).Radius(controlRadius).TextColor(p.Ink).OnClick(s.OnClick)
-			}
+				if len(steps) > 0 {
+					ui.Column(c).FillWidth().Padding(Space8, Space0, Space0, Space0).Children(func() {
+						hairlineH(c, p)
+						for i, st := range steps {
+							st := st
+							numCol := p.InkMuted
+							switch st.State {
+							case "done":
+								numCol = p.OK
+							case "active":
+								numCol = p.Accent
+							case "failed":
+								numCol = p.Danger
+							}
+							ui.Row(c).FillWidth().Padding(Space5, Space0).AlignItems(ui.Center).Gap(Space7).
+								BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).
+								Children(func() {
+									mono(ui.Text(c, fmt.Sprintf("%02d", i+1))).FontSize(TypeLabel).TextColor(numCol)
+									ui.Text(c, st.Title).FontSize(TypeInput).FontWeight(500).TextColor(p.InkStrong)
+									ui.Box(c).Grow(1)
+									if st.Note != "" {
+										ui.Text(c, st.Note).FontSize(TypeControl).TextColor(p.InkMuted).SingleLine()
+									}
+								})
+						}
+					})
+				}
+				if primaryLabel != "" && onPrimary != nil {
+					ui.PrimaryButton(c, primaryLabel).Background(p.Ink).TextColor(p.OnInk).OnClick(onPrimary)
+				}
+				for _, s := range secondary {
+					s := s
+					if s.OnClick == nil {
+						continue
+					}
+					ui.Button(c, s.Label).Padding(Space3, Space7).Radius(controlRadius).TextColor(p.Ink).OnClick(s.OnClick)
+				}
+			})
 		})
 	})
 }

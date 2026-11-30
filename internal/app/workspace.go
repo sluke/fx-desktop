@@ -49,6 +49,9 @@ type workspaceController struct {
 	// its diff was asked for. A later read that says something else means
 	// the diff on screen is no longer the file.
 	reviewSeen changeStamp
+	// Reuse the selected path's stamp between frames and reads of one snapshot.
+	reviewStampPath string
+	reviewStamp     changeStamp
 	// files is the right rail's Files tab: the listings it has read and the
 	// folders the user opened.
 	files *fileBrowser
@@ -149,9 +152,15 @@ func (w *workspaceController) state() chrome.WorkspaceState {
 // panel that keeps saying "Reading workspace…" after an answer is lying.
 func (w *workspaceController) setGit(info *GitInfo, err error) {
 	w.mu.Lock()
+	w.setGitLocked(info, err)
+	w.mu.Unlock()
+}
+
+func (w *workspaceController) setGitLocked(info *GitInfo, err error) {
 	w.git = info
 	w.gitErr = err
-	w.mu.Unlock()
+	w.reviewStampPath = ""
+	w.reviewStamp = changeStamp{}
 }
 
 // beginGitRead tickets one working-tree read. Called where the read is asked
@@ -172,8 +181,7 @@ func (w *workspaceController) publishGit(gen uint64, info *GitInfo, err error) b
 	if gen != w.gitGen {
 		return false
 	}
-	w.git = info
-	w.gitErr = err
+	w.setGitLocked(info, err)
 	return true
 }
 
@@ -205,6 +213,17 @@ func stampFor(git *GitInfo, path string) changeStamp {
 	return changeStamp{base: git.Base}
 }
 
+func (w *workspaceController) stampForLocked(path string) changeStamp {
+	if path == "" {
+		return stampFor(w.git, path)
+	}
+	if w.reviewStampPath != path {
+		w.reviewStampPath = path
+		w.reviewStamp = stampFor(w.git, path)
+	}
+	return w.reviewStamp
+}
+
 // beginReviewRead starts one diff selection: it becomes the path on screen
 // immediately, and its generation is what a late reply must still match.
 func (w *workspaceController) beginReviewRead(path string) (uint64, changeStamp) {
@@ -214,7 +233,7 @@ func (w *workspaceController) beginReviewRead(path string) (uint64, changeStamp)
 	w.reviewPath = path
 	w.reviewBusy = true
 	w.reviewNote = ""
-	w.reviewSeen = stampFor(w.git, path)
+	w.reviewSeen = w.stampForLocked(path)
 	return w.reviewGen, w.reviewSeen
 }
 
@@ -239,7 +258,7 @@ func (w *workspaceController) reviewVerdict(path string) (known, listed, stale, 
 	if w.git == nil {
 		return false, false, false, false
 	}
-	now := stampFor(w.git, path)
+	now := w.stampForLocked(path)
 	return true, now.listed, w.reviewPath == path && now != w.reviewSeen, !now.listed && w.git.ListTruncated
 }
 

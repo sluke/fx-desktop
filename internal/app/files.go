@@ -169,6 +169,10 @@ func readFileEntries(ctx context.Context, dir string, byModified bool) ([]fileEn
 	defer f.Close()
 
 	kept := &entryHeap{}
+	var modified func(fs.DirEntry) time.Time
+	if byModified {
+		modified = entryModified(f)
+	}
 	total := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -192,17 +196,15 @@ func readFileEntries(ctx context.Context, dir string, byModified bool) ([]fileEn
 					if err := ctx.Err(); err != nil {
 						return nil, 0, err
 					}
-					if info, err := item.Info(); err == nil {
-						e.modified = info.ModTime()
-					}
+					e.modified = modified(item)
 				}
 				if kept.Len() < maxFileEntries {
 					heap.Push(kept, e)
 					continue
 				}
 				if entryBefore(e, (*kept)[0]) {
-					heap.Pop(kept)
-					heap.Push(kept, e)
+					(*kept)[0] = e
+					heap.Fix(kept, 0)
 				}
 			}
 		}

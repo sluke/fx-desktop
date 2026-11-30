@@ -15,6 +15,11 @@ type Change struct {
 	Dels int
 }
 
+// ChangeTotals is the sum of the available numstat counts in a snapshot.
+type ChangeTotals struct {
+	Adds, Dels int
+}
+
 // Line kinds. They are semantic — a line was added, removed or kept — not
 // colors; the UI maps them.
 const (

@@ -266,6 +266,8 @@ func (s *ProjectWindow) optionalHosts(c *Coordinator) (
 	}
 	if s.shell.History.Open {
 		history = c.sessionHistory(s)
+	} else {
+		s.cancelFeature("history")
 	}
 	return review, files, management, history
 }

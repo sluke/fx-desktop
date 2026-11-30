@@ -180,6 +180,10 @@ type chatSession struct {
 	sessionID  string
 	messages   []conversation.Message
 	byID       map[string]int
+	// finishedThrough separates the last settled prefix from newly appended
+	// rows. A tool update can reopen an older row without rescanning the prefix.
+	finishedThrough int
+	reopenedTools   map[int]struct{}
 	// viewMessages is the transcript the window renders. It is kept in sync
 	// with messages incrementally: copying a session-sized transcript on every
 	// frame is O(messages) allocation just to read one screen of it
@@ -606,18 +610,23 @@ func (c *chatSession) markMessageDirtyLocked(index int) {
 // the exact bytes lets that spare capacity be collected. Keeping the builder
 // itself would pin it for the life of the session (T32).
 func (c *chatSession) finishMessagesLocked() {
-	for i := range c.messages {
-		if c.streams[i] != nil {
-			c.messages[i].Text = strings.Clone(c.messages[i].Text)
-			delete(c.streams, i)
-			c.markMessageDirtyLocked(i)
-		}
-		if c.messages[i].Done {
-			continue
-		}
+	for i := range c.streams {
+		c.messages[i].Text = strings.Clone(c.messages[i].Text)
+		c.markMessageDirtyLocked(i)
+	}
+	clear(c.streams)
+	for i := range c.reopenedTools {
 		c.messages[i].Done = true
 		c.markMessageDirtyLocked(i)
 	}
+	clear(c.reopenedTools)
+	for i := c.finishedThrough; i < len(c.messages); i++ {
+		if !c.messages[i].Done {
+			c.messages[i].Done = true
+			c.markMessageDirtyLocked(i)
+		}
+	}
+	c.finishedThrough = len(c.messages)
 }
 func (c *chatSession) invalidate() {
 	if c.changed != nil {
@@ -1426,6 +1435,16 @@ func (c *chatSession) event(p acp.Packet) {
 			}
 		}
 		m.Done = m.Status == "completed" || m.Status == "failed" || m.Status == "cancelled"
+		if index < c.finishedThrough {
+			if m.Done {
+				delete(c.reopenedTools, index)
+			} else {
+				if c.reopenedTools == nil {
+					c.reopenedTools = make(map[int]struct{})
+				}
+				c.reopenedTools[index] = struct{}{}
+			}
+		}
 		// Only a live announcement and a later completion delimit an
 		// observed interval. A session/load replay can deliver both at once.
 		if c.busy && !ok && u.Kind == "tool_call" && !m.Done {

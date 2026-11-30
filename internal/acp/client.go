@@ -292,12 +292,18 @@ func (c *Client) read(r io.Reader) error {
 			continue
 		}
 		c.mu.Lock()
+		select {
+		case <-c.done:
+			c.mu.Unlock()
+			return ErrClosed
+		default:
+		}
 		ch := c.pending[string(p.ID)]
 		delete(c.pending, string(p.ID))
-		c.mu.Unlock()
 		if ch != nil {
 			ch <- p
 		}
+		c.mu.Unlock()
 	}
 	return scanner.Err()
 }
@@ -309,8 +315,9 @@ func (c *Client) finish(err error) {
 	c.doneOnce.Do(func() {
 		c.mu.Lock()
 		c.err = err
-		c.mu.Unlock()
+		// Publish closure and accepted replies in the same order to waiters.
 		close(c.done)
+		c.mu.Unlock()
 		c.cancel()
 		c.input.Close()
 	})
@@ -399,25 +406,40 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 		return err
 	}
 	payload = append(payload, '\n')
-	if err := c.enqueueWrite(ctx, payload, nil); err != nil {
-		return err
+	err = c.enqueueWrite(ctx, payload, nil)
+	if err == nil {
+		select {
+		case p := <-ch:
+			return decodeReply(p, method, result)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			err = c.Err()
+		}
 	}
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return cancelErr
+	}
+	// The peer may reply and close before the local write acknowledgement.
+	// A reply published before closure still completes this call.
 	select {
 	case p := <-ch:
-		if p.Error != nil {
-			return p.Error
-		}
-		if result != nil {
-			if err := json.Unmarshal(p.Result, result); err != nil {
-				return fmt.Errorf("invalid %s response: %w", method, err)
-			}
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.done:
-		return c.Err()
+		return decodeReply(p, method, result)
+	default:
+		return err
 	}
+}
+
+func decodeReply(p Packet, method string, result any) error {
+	if p.Error != nil {
+		return p.Error
+	}
+	if result != nil {
+		if err := json.Unmarshal(p.Result, result); err != nil {
+			return fmt.Errorf("invalid %s response: %w", method, err)
+		}
+	}
+	return nil
 }
 func (c *Client) Notify(method string, params any) error {
 	return c.write(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})

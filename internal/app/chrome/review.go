@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+
+	"fx-desktop/internal/workspace"
 )
 
 // ReviewData is the working tree as the review drawer shows it: the one
@@ -12,6 +14,7 @@ type ReviewData struct {
 	Open    bool
 	Branch  string
 	Changes []Change
+	Totals  *workspace.ChangeTotals
 	// ListTruncated means the status or line counts hit a read budget.
 	// CountsUnknown means a zero tally is not a real measurement.
 	ListTruncated bool
@@ -107,15 +110,21 @@ func reviewSummary(d ReviewData) string {
 		}
 	}
 	out := itoa(len(d.Changes)) + " changed"
-	adds, dels := 0, 0
-	for _, ch := range d.Changes {
-		adds += ch.Adds
-		dels += ch.Dels
-	}
 	if d.CountsUnknown {
 		out += " · counts unavailable"
-	} else if adds > 0 || dels > 0 {
-		out += " · +" + itoa(adds) + " −" + itoa(dels)
+	} else {
+		var totals workspace.ChangeTotals
+		if d.Totals != nil {
+			totals = *d.Totals
+		} else {
+			for _, ch := range d.Changes {
+				totals.Adds += ch.Adds
+				totals.Dels += ch.Dels
+			}
+		}
+		if totals.Adds > 0 || totals.Dels > 0 {
+			out += " · +" + itoa(totals.Adds) + " −" + itoa(totals.Dels)
+		}
 	}
 	if d.Branch != "" {
 		out += " · " + d.Branch

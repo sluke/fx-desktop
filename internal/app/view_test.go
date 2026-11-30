@@ -186,3 +186,51 @@ func TestPrefsViewEditsACopyUntilSave(t *testing.T) {
 		t.Fatal("editing the draft must not touch the saved prefs")
 	}
 }
+
+func TestWelcomeActionsReachableAtMinimumHeight(t *testing.T) {
+	testutil.IsolateHome(t)
+	c := NewCoordinator()
+	c.welcomeState.shell = chrome.DefaultShell()
+	ts := ui.NewTester(c.welcomeView, 720, 480)
+	ts.Scroll(360, 300, 0, 480)
+	for _, label := range []string{"Download fx", "Documentation"} {
+		rect, ok := ts.Find(label)
+		if !ok || rect.H < 12 || rect.Y < 52 || rect.Y+rect.H > 456 {
+			t.Errorf("%s is clipped after scrolling: %+v", label, rect)
+		}
+	}
+}
+
+func TestHistoryDismissCancelsOnlyRead(t *testing.T) {
+	for _, dismiss := range []struct {
+		name string
+		act  func(*ui.Tester)
+	}{
+		{"button", func(ts *ui.Tester) { _ = ts.Click("Close") }},
+		{"escape", func(ts *ui.Tester) { ts.Key(0, ui.KeyEscape) }},
+		{"backdrop", func(ts *ui.Tester) { ts.ClickAt(15, 350) }},
+	} {
+		t.Run(dismiss.name, func(t *testing.T) {
+			c := &Coordinator{}
+			s := &ProjectWindow{coord: c, shell: chrome.DefaultShell()}
+			s.shell.History.Open = true
+			readCtx, stopRead := s.scope("history")
+			defer stopRead()
+			op, started := s.beginHistoryDelete()
+			if !started {
+				t.Fatal("fixture could not start the deletion gate")
+			}
+			ts := ui.NewTester(func(ctx *ui.Context) {
+				_, _, _, h := s.optionalHosts(c)
+				chrome.Frame(ctx, chrome.Host{Shell: &s.shell, History: h, Actions: chrome.Actions{OpenHistory: func() {}}})
+			}, 1280, 800)
+			dismiss.act(ts)
+			if s.shell.History.Open || readCtx.Err() == nil || !s.historyDelete.busy() {
+				t.Fatalf("open=%v history=%v deleting=%v", s.shell.History.Open, readCtx.Err(), s.historyDelete.busy())
+			}
+			if !s.endHistoryDelete(op) {
+				t.Fatal("the deletion did not retain ownership")
+			}
+		})
+	}
+}

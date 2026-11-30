@@ -1,6 +1,10 @@
-# Fenghuang
+<p align="center">
+  <img src="resources/FH.iconset/icon_256x256.png" width="112" height="112" alt="Fenghuang app icon">
+</p>
 
-[简体中文](README.zh-CN.md)
+<h1 align="center">Fenghuang</h1>
+
+<p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
 Community desktop client for [fx](https://fx.sh/) — a native [MyGo](https://github.com/egoist/mygo) app that connects to the **fx** agent over ACP. Conversations, tool output and permissions are rendered natively; noninteractive fx commands run behind native forms, and the in-window console runs interactive authentication or a full fx terminal session with optional agent profiles and multiple instances.
 

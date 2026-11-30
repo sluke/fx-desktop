@@ -1156,3 +1156,25 @@ func TestToolDurationNeedsALiveStart(t *testing.T) {
 		}
 	}
 }
+
+func TestFinishedTurnSettlesReopenedToolAndLateStream(t *testing.T) {
+	c := &chatSession{byID: make(map[string]int)}
+	tool := c.appendLocked("tool", "tool:call", "")
+	text := c.appendLocked("assistant", "assistant:message", "")
+	c.appendStreamText(text, "first")
+	c.finishMessagesLocked()
+	_ = c.snapshotForView()
+	c.event(acp.Packet{
+		Method: "session/update",
+		Params: json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call","status":"in_progress"}}`),
+	})
+	c.appendStreamText(text, " late")
+	if c.messages[tool].Done || len(c.reopenedTools) != 1 || len(c.streams) != 1 {
+		t.Fatalf("reopened tool or late stream was lost: %+v", c.messages)
+	}
+	c.finishMessagesLocked()
+	got := c.snapshotForView().Messages
+	if !got[tool].Done || !got[text].Done || got[text].Text != "first late" || len(c.reopenedTools) != 0 || len(c.streams) != 0 {
+		t.Fatalf("finish left unsettled state: %+v", got)
+	}
+}

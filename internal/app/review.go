@@ -141,6 +141,8 @@ func (c *Coordinator) sessionReview(s *ProjectWindow) chrome.ReviewData {
 	d.Omitted = s.workspace.reviewMore
 	d.Note = s.workspace.reviewNote
 	d.Busy = s.workspace.reviewBusy
+	// An absent path in a truncated list is still unconfirmed.
+	d.SelectedUnconfirmed = git != nil && d.Selected != "" && git.ListTruncated && !s.workspace.stampForLocked(d.Selected).listed
 	if git != nil && d.Selected != "" && git.Base != s.workspace.reviewSeen.base {
 		// The refresh has published a new base and the app loop is about
 		// to reconcile the selected diff.
@@ -151,12 +153,9 @@ func (c *Coordinator) sessionReview(s *ProjectWindow) chrome.ReviewData {
 	if git != nil {
 		d.Branch = git.Branch
 		d.Changes = git.Changes
+		d.Totals = git.totals
 		d.ListTruncated = git.incomplete()
 		d.CountsUnknown = git.CountsUnknown
-		// The selected file is on screen but the list that would confirm it
-		// was cut before reaching it: say so rather than show its diff as
-		// settled fact.
-		d.SelectedUnconfirmed = d.Selected != "" && git.ListTruncated && !stampFor(git, d.Selected).listed
 	}
 	return d
 }

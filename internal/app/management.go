@@ -45,6 +45,7 @@ func globalArgsFromForm(contextLimits, addDirs, project string) ([]string, error
 }
 
 func (c *Coordinator) openManagement(s *ProjectWindow) {
+	s.closeHistory()
 	s.shell.Tools.Open = true
 	s.shell.Tools.Project = s.project
 	// A mutation that is still running keeps the sheet busy across a close
@@ -142,7 +143,7 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 					return
 				}
 				if target := c.sessionFor(workspace); target != nil && target.chat != nil && target.chat.status().SessionID == id {
-					s.shell.History.Open = false
+					s.closeHistory()
 					s.shell.Tools.Open = false
 					if w := target.winSnapshot(); w != nil && !w.IsDestroyed() {
 						w.Show()
@@ -161,7 +162,7 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 					return
 				}
 				s.shell.Tools.Open = false
-				s.shell.History.Open = false
+				s.closeHistory()
 				c.openProjectWithFlags(workspace, "--resume", id)
 			})
 		},
