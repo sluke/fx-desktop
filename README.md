@@ -44,7 +44,7 @@ The name **Fenghuang** comes from the first and fourth letters of `fx.sh`, count
 
 - Go 1.27.3+
 - MyGo v0.10.0, pinned in `go.mod`; verify with `go tool mygo doctor`
-- Linux: GTK 3 and WebKitGTK 4.1 for the MyGo runtime
+- Linux: GTK 3 for the MyGo runtime
 - Optional: an existing [fx](https://fx.sh/docs/getting-started/installation) install, or use the in-app installer
 
 ## Development
@@ -76,6 +76,14 @@ The packaged app and installer land in `outputs/` (gitignored). On macOS the bun
 ```bash
 go tool mygo build -skip-dmg
 ```
+
+To build distribution packages on macOS, use Python 3 and the system `ar`.
+
+```bash
+python3 scripts/package-release.py outputs/package-release
+```
+
+Use a new or empty output directory. The script builds the universal DMG, smaller DMGs for Apple silicon and Intel Macs, and Linux installers for amd64 and arm64 with XZ-compressed Debian packages.
 
 ## Testing
 

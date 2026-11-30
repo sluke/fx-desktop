@@ -9,5 +9,8 @@
   "macos": {
     "minimumSystemVersion": "13.0",
     "icon": "resources/FH-Dock.icns"
+  },
+  "linux": {
+    "webview": false
   }
 }

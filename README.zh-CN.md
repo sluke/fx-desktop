@@ -44,7 +44,7 @@
 
 - Go 1.27.3 或更高版本。
 - MyGo v0.10.0，已在 `go.mod` 中固定；可运行 `go tool mygo doctor` 检查环境。
-- Linux：MyGo 运行环境需要 GTK 3 和 WebKitGTK 4.1。
+- Linux 运行 MyGo 需要 GTK 3。
 - 可选：预先[安装 fx](https://fx.sh/docs/getting-started/installation)，也可使用应用内安装器。
 
 ## 开发
@@ -76,6 +76,14 @@ go tool mygo build
 ```bash
 go tool mygo build -skip-dmg
 ```
+
+在 macOS 上构建分发包需要 Python 3 和系统的 `ar`。
+
+```bash
+python3 scripts/package-release.py outputs/package-release
+```
+
+输出目录须为空或尚未创建。脚本生成通用 DMG、体积更小的 Apple 芯片和 Intel 专用 DMG，以及 amd64 和 arm64 的 Linux 安装包。其中 DEB 使用 XZ 压缩。
 
 ## 测试
 
