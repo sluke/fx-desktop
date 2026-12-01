@@ -50,8 +50,12 @@ func TestPaletteTextContrast(t *testing.T) {
 func TestAppearanceOverridesAndReturnsToSystem(t *testing.T) {
 	h, _ := testHost()
 	var dark bool
-	var bg ui.Color
-	h.Main = func(c *ui.Context) { dark = c.Theme().Dark; bg = c.Theme().Background; ui.Text(c, "Work surface") }
+	var bg, accent ui.Color
+	h.Main = func(c *ui.Context) {
+		dark = c.Theme().Dark
+		bg, accent = c.Theme().Background, AccentColor(c)
+		ui.Text(c, "Work surface")
+	}
 	h.Appearance = "dark"
 	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
 	if !dark || bg != palette(ui.DarkTheme()).Window {
@@ -63,7 +67,14 @@ func TestAppearanceOverridesAndReturnsToSystem(t *testing.T) {
 	if dark || bg != palette(ui.LightTheme()).Window {
 		t.Fatal("explicit light must override a dark system")
 	}
+	h.Appearance = "emerald"
+	ts.SetDark(false)
+	ts.Frame()
+	if !dark || bg != emeraldPalette.Window || accent != emeraldPalette.Accent {
+		t.Fatal("Emerald must override a light system")
+	}
 	h.Appearance = "system"
+	ts.SetDark(true)
 	ts.Frame()
 	if !dark {
 		t.Fatal("returning to System must follow the OS, not the previous override")
@@ -72,6 +83,32 @@ func TestAppearanceOverridesAndReturnsToSystem(t *testing.T) {
 	ts.Frame()
 	if dark {
 		t.Fatal("System must follow a later OS change")
+	}
+}
+
+func TestEmeraldPaletteContrast(t *testing.T) {
+	p := emeraldPalette
+	for _, surface := range []ui.Color{p.Window, p.Surface, p.SurfaceHi, p.Sunken, p.AccentSoft} {
+		for name, ink := range map[string]ui.Color{
+			"primary": p.Ink, "strong": p.InkStrong, "secondary": p.InkMuted,
+			"accent": p.Accent, "warning": p.Warn, "danger": p.Danger,
+			"success": p.OK, "signature": p.Purple,
+		} {
+			if ratio := contrast(ink, surface); ratio < 4.5 {
+				t.Errorf("%s contrast %.2f against %v", name, ratio, surface)
+			}
+		}
+		if ratio := contrast(p.Edge, surface); ratio < 3 {
+			t.Errorf("control contrast %.2f against %v", ratio, surface)
+		}
+	}
+	for _, pair := range [][2]ui.Color{
+		{p.OnInk, p.Ink}, {p.OnAccent, p.Accent}, {p.OnAccent, p.AccentHover},
+		{p.TermText, p.TermBG}, {p.TermDim, p.TermBG}, {p.TermText, p.SurfaceHi},
+	} {
+		if ratio := contrast(pair[0], pair[1]); ratio < 4.5 {
+			t.Errorf("text contrast %.2f for %v on %v", ratio, pair[0], pair[1])
+		}
 	}
 }
 

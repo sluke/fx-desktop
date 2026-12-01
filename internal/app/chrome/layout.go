@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/brand"
+	"fx-desktop/internal/prefs"
 	"fx-desktop/internal/workspace"
 )
 
@@ -271,7 +272,7 @@ type Actions struct {
 	AskAdvanced func(AskRequest)
 	// CancelAsk stops the Quick ask that is running in this window.
 	CancelAsk func()
-	// SetAppearance persists System/Dark/Light.
+	// SetAppearance persists the selected appearance.
 	SetAppearance func(mode string)
 	// StageAll stages the working tree.
 	StageAll func()
@@ -1506,6 +1507,30 @@ func runCommand(h Host, sh *ShellState, cmd Command) {
 // ui.PrimaryButton, whose fill follows the system accent.
 func PrimaryButton(c *ui.Context, label string, onClick func()) ui.Element {
 	return ui.PrimaryButton(c, label).Background(palette(c.Theme()).Ink).TextColor(palette(c.Theme()).OnInk).OnClick(onClick)
+}
+
+// AppearanceChoices edits the Preferences draft.
+func AppearanceChoices(c *ui.Context, selected *prefs.Appearance) {
+	p := palette(c.Theme())
+	ui.RadioGroup(c, func() {
+		for _, option := range []struct {
+			name  string
+			value prefs.Appearance
+		}{
+			{"System", prefs.AppearanceSystem},
+			{"Dark", prefs.AppearanceDark},
+			{"Light", prefs.AppearanceLight},
+			{"Emerald", prefs.AppearanceEmerald},
+		} {
+			c.Key(option.value)
+			segment := ui.RadioBase(c, selected, option.value).Label(option.name).
+				Height(26).Padding(Space0, ButtonPadX).Radius(RadiusControl).AlignItems(ui.Center).Justify(ui.Center)
+			stateSurface(segment, p, *selected == option.value, segment.Hovered()).Children(func() {
+				ui.Text(c, option.name).FontSize(TypeControl).TextColor(p.Ink).SingleLine()
+			})
+		}
+	}).Row().Gap(Space1).Padding(Space1).Radius(RadiusBubble).
+		Background(p.Sunken).Shrink(0).Label("Theme")
 }
 
 func CenterPage(c *ui.Context, index, title, subtitle string, primaryLabel string, onPrimary func()) {

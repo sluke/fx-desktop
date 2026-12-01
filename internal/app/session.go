@@ -16,6 +16,7 @@ import (
 
 	"fx-desktop/internal/app/chrome"
 	"fx-desktop/internal/app/presenter"
+	"fx-desktop/internal/prefs"
 )
 
 // ProjectWindow is one window of the app. It owns a window handle, a workspace and
@@ -140,6 +141,19 @@ func (s *ProjectWindow) view(ctx *ui.Context) {
 	s.observeDraft()
 	term := s.term
 	c := s.coord
+	appearance := c.prefs.Appearance
+	emerald := appearance == prefs.AppearanceEmerald
+	if !s.appearance.known || s.appearance.emerald != emerald {
+		light, dark := terminalThemes(appearance)
+		if term != nil {
+			term.SetTheme(light, dark)
+		}
+		for _, run := range s.console.runs {
+			if run.term != nil {
+				run.term.SetTheme(light, dark)
+			}
+		}
+	}
 	agent := s.agentState()
 	// The rail is computed here anyway, so the Dock badge and the "someone
 	// needs you" notifications ride on this pass rather than on a poll of
@@ -153,7 +167,7 @@ func (s *ProjectWindow) view(ctx *ui.Context) {
 	chrome.Frame(ctx, chrome.Host{
 		Title:        sessionTitle(s.project),
 		Conversation: s.chat != nil,
-		Appearance:   string(c.prefs.Appearance),
+		Appearance:   string(appearance),
 		Subtitle:     chrome.ProjectSubtitle(s.project),
 		StatusLeft:   s.statusLeft(c.fxVersionSnapshot()),
 		StatusRight:  s.statusRight(),
@@ -230,9 +244,7 @@ func (s *ProjectWindow) view(ctx *ui.Context) {
 	// match the chrome it sits in. It is hoisted out of Main because a
 	// project window's Main is the conversation, while its console drawer
 	// still holds terminals of its own.
-	if s.project != "" {
-		s.syncTerminalAppearance(ctx.Theme().Dark)
-	}
+	s.syncTerminalAppearance(ctx.Theme().Dark, emerald)
 }
 
 // optionalHosts projects the panels Frame draws only when a switch is on.
@@ -276,9 +288,9 @@ func (s *ProjectWindow) optionalHosts(c *Coordinator) (
 // fx asks with CSI ?997 and answers fx's OSC 11 probe with its own colors; the
 // send is deferred to the end of the frame so the terminal sees the colors the
 // frame just applied.
-func (s *ProjectWindow) syncTerminalAppearance(dark bool) {
-	changed, generation := s.appearance.observe(dark)
-	if !changed {
+func (s *ProjectWindow) syncTerminalAppearance(dark, emerald bool) {
+	changed, generation := s.appearance.observe(dark, emerald)
+	if !changed || s.project == "" {
 		return
 	}
 	report := appearanceReport(dark)
@@ -747,7 +759,7 @@ func (c *Coordinator) openCommandSession(title, dir string, args ...string) {
 	// A command session has no workspace, so it opens without the rail; the
 	// user can still bring it up from the title bar if they want context.
 	s.shell.SidebarOpen = false
-	lightTheme, darkTheme := terminalThemes()
+	lightTheme, darkTheme := terminalThemes(c.prefs.Appearance)
 	term, err := terminal.New(terminal.Options{
 		Command:   cmd,
 		Font:      terminal.Font{Family: c.prefs.FontFamily, Size: float32(c.prefs.FontSize)},

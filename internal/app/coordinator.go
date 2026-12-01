@@ -1157,9 +1157,8 @@ func (c *Coordinator) showPreferences() {
 func (c *Coordinator) prefsView(ctx *ui.Context) {
 	p := &c.prefsState.p
 	chrome.Frame(ctx, chrome.Host{
-		// Preview the draft, not the saved value: choosing Dark or Light has
-		// to change the window now. Save still decides what every other
-		// window and the next launch use.
+		// Preview the draft here. Save applies it to the other windows and
+		// the next launch.
 		Appearance: string(p.Appearance),
 		Title:      "Preferences",
 		CenterOnly: true,
@@ -1250,24 +1249,9 @@ func drawPrefs(c *ui.Context, p *prefs.Prefs, onChooseFolder, onSave, onRevert f
 					toggle("Close window to menu bar", "Hide to the tray instead of quitting", &p.CloseToTray, true)
 				})
 				group("Appearance", func() {
-					ui.Row(c).FillWidth().Padding(10, 0).Gap(20).AlignItems(ui.Center).Children(func() {
-						label("Theme", "System, dark or light appearance")
-						ui.RadioGroup(c, func() {
-							for _, option := range []struct {
-								name  string
-								value prefs.Appearance
-							}{
-								{"System", prefs.AppearanceSystem}, {"Dark", prefs.AppearanceDark}, {"Light", prefs.AppearanceLight},
-							} {
-								c.Key(option.value)
-								segment := ui.RadioBase(c, &p.Appearance, option.value).Label(option.name).
-									Height(26).Padding(0, 9).Radius(6).AlignItems(ui.Center).Justify(ui.Center)
-								if p.Appearance == option.value {
-									segment.Background(c.Theme().Background)
-								}
-								segment.Children(func() { ui.Text(c, option.name).FontSize(11).TextColor(ink).SingleLine() })
-							}
-						}).Row().Gap(1).Padding(1).Radius(7).Background(c.Theme().SurfacePressed).Shrink(0).Label("Theme")
+					ui.Row(c).FillWidth().Padding(chrome.Space5, chrome.Space0).Gap(chrome.Space10).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "Theme").FontSize(chrome.TypeInput).TextColor(ink).Grow(1).MinWidth(0)
+						chrome.AppearanceChoices(c, &p.Appearance)
 					})
 				})
 				group("Terminal", func() {

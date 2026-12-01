@@ -7,13 +7,14 @@ import (
 	"fx-desktop/internal/configdir"
 )
 
-// Appearance controls terminal chrome.
+// Appearance controls the app and terminal colors.
 type Appearance string
 
 const (
-	AppearanceSystem Appearance = "system"
-	AppearanceDark   Appearance = "dark"
-	AppearanceLight  Appearance = "light"
+	AppearanceSystem  Appearance = "system"
+	AppearanceDark    Appearance = "dark"
+	AppearanceLight   Appearance = "light"
+	AppearanceEmerald Appearance = "emerald"
 )
 
 // Prefs are user settings persisted on disk.

@@ -2,6 +2,8 @@ package chrome
 
 import (
 	"github.com/egoist/mygo/ui"
+
+	"fx-desktop/internal/prefs"
 )
 
 // A quiet macOS shell: one sidebar, an open work surface, and compact metadata.
@@ -48,10 +50,9 @@ const (
 	MonoFont = "JetBrains Mono, Noto Sans Mono CJK SC, PingFang SC"
 )
 
-// Palette separates navigation from the working surface using near-black
-// neutral surfaces. Chromatic tones are telemetry only: a running process,
-// a clean exit, a saturated context window, a failure. InkMuted remains
-// readable on every surface; InkFaint is decoration only.
+// Palette separates navigation from the working surface and gives feedback
+// consistent signal colors. InkMuted is for secondary text and InkFaint is
+// for decoration.
 type Palette struct {
 	Window      ui.Color // bedrock: window background
 	Surface     ui.Color // raised rails, panels, cards
@@ -63,7 +64,7 @@ type Palette struct {
 	InkFaint    ui.Color // decor only: ghost glyphs, never text
 	Hairline    ui.Color // 1px grouping rules
 	Edge        ui.Color // control borders, >= 3:1
-	Accent      ui.Color // signal cyan: active marks, meters
+	Accent      ui.Color // active marks and meters
 	AccentHover ui.Color // pressed/hover accent fills
 	AccentSoft  ui.Color // tinted wells behind accent content
 	AccentOnBar ui.Color // emphasis text on the status bar fill
@@ -86,7 +87,42 @@ type Palette struct {
 	SheetShadow ui.Color
 }
 
+// Emerald draws its surfaces from the icon's blue and teal background, its
+// active marks from the jade wing, and its attention color from the gold tail.
+var emeraldPalette = Palette{
+	Window:      ui.Hex("#0C2029"),
+	Surface:     ui.Hex("#122C35"),
+	SurfaceHi:   ui.Hex("#1B3D45"),
+	Sunken:      ui.Hex("#0A1921"),
+	Ink:         ui.Hex("#D8EDEB"),
+	InkStrong:   ui.Hex("#F1F8ED"),
+	InkMuted:    ui.Hex("#A1BCBD"),
+	InkFaint:    ui.Hex("#698A8F"),
+	Hairline:    ui.Hex("#27464E"),
+	Edge:        ui.Hex("#63888C"),
+	Accent:      ui.Hex("#68DDC0"),
+	AccentHover: ui.Hex("#92E8D3"),
+	AccentSoft:  ui.Hex("#123A37"),
+	AccentOnBar: ui.Hex("#A1BCBD"),
+	OnAccent:    ui.Hex("#0A1921"),
+	OK:          ui.Hex("#B0E488"),
+	Danger:      ui.Hex("#FFA19B"),
+	Warn:        ui.Hex("#F1D28B"),
+	Purple:      ui.Hex("#C8B7EF"),
+	TermBG:      ui.Hex("#0C2029"),
+	TermText:    ui.Hex("#D8EDEB"),
+	TermDim:     ui.Hex("#A1BCBD"),
+	OnInk:       ui.Hex("#0A1921"),
+	Scrim:       ui.RGBA(4, 13, 18, 0.62),
+	SheetShadow: ui.RGBA(4, 13, 18, 0.50),
+}
+
 func palette(t *ui.Theme) Palette {
+	// MyGo retains the light/dark scheme bit for native widgets. The applied
+	// window color identifies the custom palette even in local theme copies.
+	if t.Dark && t.Background == emeraldPalette.Window {
+		return emeraldPalette
+	}
 	if t.Dark {
 		return Palette{
 			Window:      ui.Hex("#090909"),
@@ -303,7 +339,7 @@ func statBlockValue(c *ui.Context, p Palette, label, value string, grow bool, vc
 func ApplyTheme(c *ui.Context, appearance string) {
 	dark := c.Theme().Dark
 	switch appearance {
-	case "dark", "Dark":
+	case "dark", "Dark", string(prefs.AppearanceEmerald):
 		dark = true
 	case "light", "Light":
 		dark = false
@@ -314,13 +350,19 @@ func ApplyTheme(c *ui.Context, appearance string) {
 	}
 	t := *base
 	p := palette(base)
+	if appearance == string(prefs.AppearanceEmerald) {
+		p = emeraldPalette
+		t.Accent, t.AccentText = p.Accent, p.OnAccent
+		t.Focus, t.Warning = p.Accent, p.Warn
+	} else {
+		t.Accent, t.AccentText = p.Ink, p.OnInk
+		t.Focus = p.Edge
+	}
 	t.Background, t.Surface = p.Window, p.Surface
 	t.SurfaceHover, t.SurfacePressed = p.SurfaceHi, p.Sunken
 	t.Border, t.Text, t.TextMuted = p.Edge, p.Ink, p.InkMuted
-	// Native controls keep the monochrome action tone; the cyan signal is
-	// drawn by the shell's own marks, not by every button at once.
-	t.Accent, t.AccentHover, t.AccentPressed, t.AccentText = p.Ink, p.AccentHover, p.AccentHover, p.OnInk
-	t.Selection, t.Focus = p.SurfaceHi, p.Edge
+	t.AccentHover, t.AccentPressed = p.AccentHover, p.AccentHover
+	t.Selection = p.SurfaceHi
 	t.Inverse, t.InverseText, t.Success, t.Danger = p.Ink, p.OnInk, p.OK, p.Danger
 	t.Radius, t.FontSize = RadiusControl, TypeTitle
 	// Body, controls, sidebar navigation and prose share the design's
@@ -330,11 +372,25 @@ func ApplyTheme(c *ui.Context, appearance string) {
 }
 
 // TerminalColors allows the host to match the embedded terminal to this shell.
-func TerminalColors(dark bool) (background, foreground, selection ui.Color) {
+func TerminalColors(dark bool, appearance prefs.Appearance) (background, foreground, selection ui.Color) {
+	if appearance == prefs.AppearanceEmerald {
+		return emeraldPalette.TermBG, emeraldPalette.TermText, emeraldPalette.SurfaceHi
+	}
 	t := ui.LightTheme()
 	if dark {
 		t = ui.DarkTheme()
 	}
 	p := palette(t)
 	return p.TermBG, p.TermText, p.SurfaceHi
+}
+
+// EmeraldTerminalANSI is the terminal's standard and bright color ramps.
+func EmeraldTerminalANSI() [16]ui.Color {
+	p := emeraldPalette
+	return [16]ui.Color{
+		p.Sunken, ui.Hex("#E88984"), ui.Hex("#8ACB70"), ui.Hex("#DEC072"),
+		ui.Hex("#84BCEC"), ui.Hex("#B6A0DA"), ui.Hex("#51C4BD"), p.InkMuted,
+		ui.Hex("#7F9BA2"), p.Danger, p.OK, p.Warn,
+		ui.Hex("#ADD8FC"), p.Purple, p.Accent, p.InkStrong,
+	}
 }

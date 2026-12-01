@@ -38,7 +38,7 @@ The name **Fenghuang** comes from the first and fourth letters of `fx.sh`, count
 - **fx management** — install or upgrade fx, run `fx doctor`, open the fx state directory
 - **Preferences** — default project folder, theme, terminal font, tray and update behavior
 - **System integration** — menu-bar tray, close-to-tray, single instance and `fenghuang://` deep links
-- **Themes** — System, Light and Dark, previewed live and applied everywhere when saved
+- **Themes** — System, Light, Dark, and the icon-inspired Emerald. Preview live in Preferences and save to apply everywhere.
 
 ## Requirements
 

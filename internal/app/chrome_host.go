@@ -242,6 +242,8 @@ func (c *Coordinator) setAppearance(mode string) {
 		c.prefs.Appearance = prefs.AppearanceDark
 	case "Light":
 		c.prefs.Appearance = prefs.AppearanceLight
+	case "Emerald":
+		c.prefs.Appearance = prefs.AppearanceEmerald
 	default:
 		return
 	}

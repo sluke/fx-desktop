@@ -162,7 +162,7 @@ func (c *Coordinator) startConsoleRun(s *ProjectWindow, title string, args ...st
 }
 
 func (c *Coordinator) startConsoleTerminal(s *ProjectWindow, run *consoleRun, cmd []string) (*consoleRun, error) {
-	light, dark := terminalThemes()
+	light, dark := terminalThemes(c.prefs.Appearance)
 	term, err := terminal.New(terminal.Options{
 		Command:   cmd,
 		Font:      terminal.Font{Family: c.prefs.FontFamily, Size: float32(c.prefs.FontSize)},

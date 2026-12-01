@@ -51,9 +51,9 @@ func TestPrefsUseFlatGroupsAndCompactControls(t *testing.T) {
 				// Tester includes off-screen content geometry, so this also
 				// checks the theme at the minimum window without fake scrolling.
 				system, _ := ts.Find("System")
-				for _, label := range []string{"Dark", "Light"} {
+				for _, label := range []string{"Dark", "Light", "Emerald"} {
 					r, ok := ts.Find(label)
-					if !ok || r.Y != system.Y || r.X <= system.X {
+					if !ok || r.Y != system.Y || r.X <= system.X || r.X+r.W > float32(size[0]) {
 						t.Fatalf("theme choices are not horizontal: %s %+v vs %+v", label, r, system)
 					}
 				}
@@ -86,6 +86,11 @@ func TestPrefsThemeRadioPreviewsImmediately(t *testing.T) {
 	}
 	ts.Frame()
 	check("dark preview", dark)
+	if err := ts.Click("Emerald"); err != nil {
+		t.Fatal(err)
+	}
+	ts.Frame()
+	check("Emerald preview", ui.Hex("#0C2029"))
 	if c.prefs.Appearance != prefs.AppearanceLight {
 		t.Fatal("preview wrote the saved preferences")
 	}
@@ -139,7 +144,7 @@ func TestPrefsCompactThemeAndFieldsKeepSaveRevertSemantics(t *testing.T) {
 	if c.prefsState.p != c.prefs {
 		t.Fatal("Revert did not restore all draft values")
 	}
-	if err := ts.Click("Dark"); err != nil {
+	if err := ts.Click("Emerald"); err != nil {
 		t.Fatal(err)
 	}
 	if err := ts.Click("Project folder path"); err != nil {
@@ -150,7 +155,7 @@ func TestPrefsCompactThemeAndFieldsKeepSaveRevertSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := prefs.Load()
-	if err != nil || saved.Appearance != prefs.AppearanceDark || saved.DefaultProjectDir != path || c.prefs != saved {
+	if err != nil || saved.Appearance != prefs.AppearanceEmerald || saved.DefaultProjectDir != path || c.prefs != saved {
 		t.Fatalf("Save did not preserve settings: %+v, %v", saved, err)
 	}
 }
