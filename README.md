@@ -12,6 +12,27 @@ Fenghuang is maintained independently of Vercel Labs.
 
 **Platforms:** macOS and Linux. The official fx 0.0.18 macOS binary requires macOS 15 or later.
 
+![Fenghuang workspace with a conversation, session history, and the file tree in the Emerald theme](readme-assets/workspace.png)
+
+<details>
+<summary>Changes, Workspace tools, and Console</summary>
+
+### Changes
+
+![Git changes panel showing a file list, an inline diff, and commit controls](readme-assets/changes.png)
+
+### Workspace tools
+
+![Workspace tools showing configured MCP servers and the selected server’s tools](readme-assets/workspace-tools.png)
+
+### Console
+
+![Embedded console showing command output below the conversation](readme-assets/console.png)
+
+</details>
+
+Screenshots show a sample workspace.
+
 ## The name
 
 The name **Fenghuang** comes from the first and fourth letters of `fx.sh`, counting only letters. **F** and **H** form **FH**, the initials of *Feng* and *Huang*.

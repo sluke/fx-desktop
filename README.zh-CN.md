@@ -12,6 +12,27 @@
 
 **支持平台：**macOS 和 Linux。官方 fx 0.0.18 macOS 二进制要求 macOS 15 或更高版本。
 
+![翠羽主题下的翠凤凰工作区，包含对话、会话历史和文件树](readme-assets/workspace.png)
+
+<details>
+<summary>变更面板、工作区工具和内置终端</summary>
+
+### 变更面板
+
+![Git 变更面板中的文件列表、行级差异和提交控件](readme-assets/changes.png)
+
+### 工作区工具
+
+![工作区工具中的 MCP 服务器列表及所选服务器的工具详情](readme-assets/workspace-tools.png)
+
+### 内置终端
+
+![对话下方的内置终端显示命令输出](readme-assets/console.png)
+
+</details>
+
+截图使用示例工作区。
+
 ## 名称由来
 
 **Fenghuang** 源自 `fx.sh` 的第一个和第四个字母。略过圆点，取 **F** 和 **H**，分别对应 *Feng*（凤）和 *Huang*（凰），合为简称 **FH**。
