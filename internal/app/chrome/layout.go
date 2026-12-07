@@ -460,6 +460,7 @@ func renderFrame(h Host, p Palette) {
 }
 
 func mountFrame(snapshot func() Host, colors func() Palette, background style.Color) {
+	ctx := ui.Current()
 	sh := ui.Untrack(snapshot).Shell
 	if sh == nil {
 		def := DefaultShell()
@@ -493,7 +494,10 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 		ui.Show(func() bool {
 			return !showConsole() || !sh.ConsoleExpanded
 		}, func() {
-			ui.Dynamic(func() { frameBody(read(), colors(), sh) })
+			frameBodyFrom(read, colors, sh, func() bool {
+				read()
+				return ctx.Theme().Dark
+			})
 		})
 		ui.Show(showConsole, func() { consoleDrawerFrom(read, colors, sh) })
 		ui.Dynamic(func() { statusBar(read(), colors()) })
@@ -517,23 +521,45 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 	})
 }
 
-func frameBody(h Host, p Palette, sh *ShellState) {
+func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, dark func() bool) {
+	ui.DynamicOn(func() frameLayoutKey {
+		h := read()
+		return frameLayoutKey{
+			centerOnly: h.CenterOnly, sidebarOpen: sh.SidebarOpen, reviewOpen: sh.ReviewOpen,
+			dark: dark(),
+		}
+	}, func(frameLayoutKey) {
+		frameBody(read, colors(), sh)
+	})
+}
+
+type frameLayoutKey struct {
+	centerOnly  bool
+	sidebarOpen bool
+	reviewOpen  bool
+	dark        bool
+}
+
+func frameBody(host func() Host, p Palette, sh *ShellState) {
 	c := ui.Current()
+	h := host()
 	if h.CenterOnly {
 		ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 			// A start screen is exactly where a signed-out user lands,
 			// so fx's own sign-in guidance belongs at the top of it —
 			// above the page, not buried in a menu.
-			if h.Auth.NeedsSignIn() {
+			ui.Show(func() bool { return host().Auth.NeedsSignIn() }, func() {
+				h := host()
 				ui.Row().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(Space9, Space12, Space0, Space12), style.Justify(style.Center)).
 					Children(func() { AuthNoticeCard(h.Auth, h.Actions.SignIn) })
-			}
-			mainPanel(h, p)
+			})
+			mainPanel(host, p)
 		})
 	} else {
 		ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
 
 			window := c.Size().Get().Width
+			h = host()
 			// The rail, the conversation, the drawer and the inspector
 			// share one window, and each clamp keeps mainMinWide for
 			// the conversation. Each therefore has to know what the
@@ -547,9 +573,9 @@ func frameBody(h Host, p Palette, sh *ShellState) {
 			inspector := inspectorWidth(window, h, sh)
 			if sh.SidebarOpen {
 				sh.SidebarWidth = clampSidebarWidth(sh.SidebarWidth, window-drawer-inspector)
-				sidebarSplit(h, p, sh).Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill))
+				sidebarSplit(host, p, sh).Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill))
 			} else {
-				ui.Box().Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() { mainPanel(h, p) })
+				ui.Box().Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() { mainPanel(host, p) })
 			}
 			// The drawer sits beside the work rather than over it: the
 			// change under review stays readable while the agent keeps
@@ -559,10 +585,11 @@ func frameBody(h Host, p Palette, sh *ShellState) {
 				if sh.SidebarOpen {
 					rail = sh.SidebarWidth
 				}
-				reviewDrawer(h, sh, p, clampReviewWidth(window-rail))
+				width := clampReviewWidth(window - rail)
+				ui.Dynamic(func() { reviewDrawer(host(), sh, p, width) })
 			}
 			if inspector > 0 {
-				inspectorPanel(h, sh, p, inspector)
+				ui.Dynamic(func() { inspectorPanel(host(), sh, p, inspector) })
 			}
 		})
 	}
@@ -571,7 +598,7 @@ func frameBody(h Host, p Palette, sh *ShellState) {
 // sidebarSplit keeps MyGo's native splitter input and accessibility. Split
 // captures its theme when constructed; only its divider gets Hairline, while
 // the panes and the rest of the frame keep Edge for accessible control borders.
-func sidebarSplit(h Host, p Palette, sh *ShellState) ui.Element {
+func sidebarSplit(host func() Host, p Palette, sh *ShellState) ui.Element {
 	base := ui.Current().Theme()
 	divider := *base
 	divider.Border = p.Hairline
@@ -579,11 +606,11 @@ func sidebarSplit(h Host, p Palette, sh *ShellState) ui.Element {
 	return ui.Themed(&divider).Children(func() {
 		ui.Split(width, func() {
 			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-				sidebarPanel(h, p)
+				ui.Dynamic(func() { sidebarPanel(host(), p) })
 			})
 		}, func() {
 			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-				mainPanel(h, p)
+				mainPanel(host, p)
 			})
 		}).Style(style.Width(style.Fill), style.Height(style.Fill))
 	})
@@ -720,30 +747,41 @@ func navigationButton(p Palette, icon *ui.SVG, label, hint string, active bool, 
 }
 
 // mainPanel gives the terminal the full work surface between two compact context rows.
-func mainPanel(h Host, p Palette) {
+func mainPanel(host func() Host, p Palette) {
+	h := host()
 
 	ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.Background(p.Window)).Children(func() {
 		if h.CenterOnly || h.Conversation {
 			ui.Box().Style(style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinHeight(0)).Children(func() {
-				if h.Main != nil {
-					h.Main()
+				if h.Conversation {
+					if host().Main != nil {
+						host().Main()
+					}
+					return
 				}
+				ui.Dynamic(func() {
+					if host().Main != nil {
+						host().Main()
+					}
+				})
 			})
 			return
 		}
-		sessionBar(h, p)
+		sessionBar(host(), p)
 
 		ui.Box().Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Padding(terminalInset, Space10), style.Background(p.TermBG)).Children(func() {
-			if h.Main != nil {
-				h.Main()
-			} else {
+			ui.Dynamic(func() {
+				if host().Main != nil {
+					host().Main()
+				} else {
 
-				ui.Text("No session").Style(style.TextColor(p.InkMuted))
-			}
+					ui.Text("No session").Style(style.TextColor(p.InkMuted))
+				}
+			})
 		})
-		if h.Agent.Status != "" {
-			agentBar(h.Agent, p)
-		}
+		ui.Show(func() bool { return host().Agent.Status != "" }, func() {
+			ui.Dynamic(func() { agentBar(host().Agent, p) })
+		})
 	})
 }
 

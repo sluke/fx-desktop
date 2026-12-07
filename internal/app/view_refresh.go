@@ -13,6 +13,14 @@ type viewKey struct {
 	dark     bool
 }
 
+// shellKey is the window chrome that should remount its scaffold. Data
+// revisions publish through revision alone and repaint through bindings.
+type shellKey struct {
+	size ui.Size
+	bar  ui.TitleBar
+	dark bool
+}
+
 // viewRefresh publishes application snapshots on the native window's loop.
 type viewRefresh struct {
 	mounted atomic.Pointer[mountedView]
@@ -39,6 +47,19 @@ func (r *viewRefresh) bind() func() viewKey {
 	return func() viewKey {
 		return viewKey{mount.revision.Get(), size.Get(), bar.Get(), ctx.Theme().Dark}
 	}
+}
+
+// bindShell registers the mounted revision and returns a key for the native
+// scaffold alone. Call revision to follow application data publishes.
+func (r *viewRefresh) bindShell() (shell func() shellKey, revision func() uint64) {
+	ctx := ui.Current()
+	mount := &mountedView{context: ctx, revision: ui.NewSignal(uint64(0))}
+	r.mounted.Store(mount)
+	ui.OnCleanup(func() { r.mounted.CompareAndSwap(mount, nil) })
+	size, bar := ctx.Size(), ctx.TitleBar()
+	return func() shellKey {
+			return shellKey{size.Get(), bar.Get(), ctx.Theme().Dark}
+		}, mount.revision.Get
 }
 
 func (r *viewRefresh) publish() {

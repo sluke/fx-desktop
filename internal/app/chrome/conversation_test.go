@@ -11,13 +11,15 @@ import (
 // The workspace publishes new conversation snapshots on the UI loop.
 func testPublishedConversation(state *ConversationState, h *ConversationHost, width, height float32) (*ui.Tester, func()) {
 	revision := ui.NewSignal(uint64(0))
-	snapshot := *h
+	host := func() ConversationHost {
+		revision.Get()
+		return *h
+	}
 	tester := ui.NewTester(func() {
-		ui.DynamicOn(revision.Get, func(uint64) { Conversation(state, snapshot) })
+		ConversationFrom(state, func() uint64 { return 1 }, revision.Get, host)
 	}, width, height)
 	tester.Frame()
 	return tester, func() {
-		snapshot = *h
 		revision.Update(func(value uint64) uint64 { return value + 1 })
 		tester.Frame()
 		tester.Frame()

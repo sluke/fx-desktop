@@ -185,9 +185,25 @@ type ConversationHost struct {
 	Changed func()
 }
 
+// ConversationFrom mounts one composer and transcript per session key.
+// Volatile host fields publish through revision without rebuilding inputs.
+func ConversationFrom(state *ConversationState, key func() uint64, revision func() uint64, host func() ConversationHost) {
+	ui.DynamicOn(key, func(uint64) {
+		conversationBody(state, revision, host)
+	})
+}
+
 // Conversation uses a centered reading column, restrained user bubbles and an
 // anchored composer. Native lists keep long conversations and user scrolling stable.
 func Conversation(state *ConversationState, h ConversationHost) {
+	ConversationFrom(state, func() uint64 { return 0 }, func() uint64 { return 0 }, func() ConversationHost { return h })
+}
+
+func conversationBody(state *ConversationState, revision func() uint64, host func() ConversationHost) {
+	current := func() ConversationHost {
+		revision()
+		return host()
+	}
 	c := ui.Current()
 	p := palette(c.Theme())
 
@@ -199,11 +215,11 @@ func Conversation(state *ConversationState, h ConversationHost) {
 	state.Markdown.Theme = &markdown.Theme{Font: MonoFont, CodeFont: MonoFont, FontSize: 14, LineHeight: 1.6, CodeBlockRadius: 6, CodeBlockBorder: p.Hairline, CodeBlockBackground: p.Surface, CodeBackground: p.SurfaceHi, Rule: p.Hairline}
 	state.Markdown.Reveal = &markdown.Reveal{Unit: markdown.AtOnce, Fade: -time.Millisecond}
 	if state.ConfigOpen != "" {
-		if _, ok := findConfig(h.Configs, state.ConfigOpen); !ok {
+		if _, ok := findConfig(current().Configs, state.ConfigOpen); !ok {
 			closeConfig(state)
 		}
 	}
-	if len(h.Configs) == 0 {
+	if len(current().Configs) == 0 {
 		state.ConfigListOpen = false
 	}
 	configRevision := ui.NewSignal(uint64(0))
@@ -218,6 +234,7 @@ func Conversation(state *ConversationState, h ConversationHost) {
 	attachmentsCleared := ui.NewSignal(false)
 	send := func(text string) bool {
 		text = strings.TrimSpace(text)
+		h := current()
 		if (text == "" && len(state.Attachments) == 0) || !h.Ready || h.ConfigChanging || h.Send == nil {
 			return false
 		}
@@ -247,53 +264,62 @@ func Conversation(state *ConversationState, h ConversationHost) {
 		// floated over the composer: a permission request is the one thing
 		// that must never scroll out of view, and the transcript below it
 		// keeps its own scroll position while the user decides (§4.2).
-		if permission := h.Permission; permission != nil {
+		ui.Show(func() bool {
+			return current().Permission != nil
+		}, func() {
+			h := current()
 			ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space8, Space12, Space0, Space12), style.NoShrink(true)).Children(func() {
 				ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth)).Children(func() {
-					permissionCard(h, p, permission)
+					permissionCard(h, p, h.Permission)
 				})
 			})
-		}
-		if len(h.Messages) == 0 {
-			ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Align(style.Center), style.Justify(style.Center), style.Padding(Space12)).Children(func() {
-				ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Align(style.Center), style.Gap(Space5)).Children(func() {
-					ui.Row().Style(style.Align(style.Center), style.Gap(Space4)).Children(func() {
-						signalDot(p.Accent, 6)
+		})
+		ui.DynamicOn(func() bool {
+			return len(current().Messages) > 0
+		}, func(hasTranscript bool) {
+			if !hasTranscript {
+				h := current()
+				ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Align(style.Center), style.Justify(style.Center), style.Padding(Space12)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Align(style.Center), style.Gap(Space5)).Children(func() {
+						ui.Row().Style(style.Align(style.Center), style.Gap(Space4)).Children(func() {
+							signalDot(p.Accent, 6)
 
-						mono(ui.Text("AGENT WORKSPACE")).Style(style.FontSize(TypeBadge), style.FontWeight(600), style.LetterSpacing(1.2), style.TextColor(p.InkMuted))
-					})
-					// The empty state is conversation content, not window
-					// chrome: it stays on the workhorse face so this prompt
-					// and the first message read in one voice. Geist is for
-					// top-level headers, modal titles and navigation.
-
-					ui.Text("What are we working on?").Style(style.Font(MonoFont), style.FontSize(DisplayLead), style.FontWeight(500), style.LetterSpacing(-.6), style.TextColor(p.InkStrong), style.TextAlign(style.Center))
-					// The composer below is the affordance: a lede sentence
-					// explaining "ask a question" would only restate it.
-					if h.Project != "" {
-
-						ui.Row().Style(style.Align(style.Center), style.Gap(Space3), style.Padding(Space1, Space4), style.Radius(RadiusChip), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
-
-							mono(ui.Text(h.Project)).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+							mono(ui.Text("AGENT WORKSPACE")).Style(style.FontSize(TypeBadge), style.FontWeight(600), style.LetterSpacing(1.2), style.TextColor(p.InkMuted))
 						})
-					}
-				})
-			})
-		} else {
 
-			state.List = ui.List(h.Messages, func(message ChatMessage) uint64 { return message.ID }, func(m ChatMessage, _ ui.ListRow) {
+						ui.Text("What are we working on?").Style(style.Font(MonoFont), style.FontSize(DisplayLead), style.FontWeight(500), style.LetterSpacing(-.6), style.TextColor(p.InkStrong), style.TextAlign(style.Center))
+						if h.Project != "" {
+
+							ui.Row().Style(style.Align(style.Center), style.Gap(Space3), style.Padding(Space1, Space4), style.Radius(RadiusChip), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
+
+								mono(ui.Text(h.Project)).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+							})
+						}
+					})
+				})
+				return
+			}
+			messages := func() []ChatMessage {
+				revision()
+				msgs := host().Messages
+				if state.List != nil && state.List.Valid() && !state.List.AtEnd() {
+					state.List.HoldPlace()
+				}
+				return msgs
+			}
+			state.List = ui.List(messages, func(message ChatMessage) uint64 { return message.ID }, func(m ChatMessage, _ ui.ListRow) {
 				ui.Column().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
 					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space5)).Children(func() { conversationMessage(state, m, p) })
 				})
 			}).FollowEnd()
 			state.List.Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(Space16, Space12, Space10, Space12), style.Gap(Space12))
-		}
+		})
 		// Between submit and the first streamed token there is nothing in
 		// the transcript to show for the turn. Say so where the reply will
 		// land instead of leaving silence; it disappears once a message or
 		// tool call starts moving.
 
-		if thinkingPending(h) {
+		ui.Show(func() bool { return thinkingPending(current()) }, func() {
 			// The thinking row stands in for the reply that is coming: it
 			// sits in the reading column, on the same left edge as every
 			// other line of the transcript, and carries the same author
@@ -309,10 +335,11 @@ func Conversation(state *ConversationState, h ConversationHost) {
 					})
 				})
 			})
-		}
+		})
 		ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space4, Space12, Space4, Space12), style.Gap(Space4), style.NoShrink(true)).Children(func() {
 			ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space4)).Children(func() {
-				if len(h.Notices) > 0 {
+				ui.Show(func() bool { return len(current().Notices) > 0 }, func() {
+					h := current()
 					noticesOpen := bindFormValue(&state.NoticesOpen)
 
 					ui.Button(fmt.Sprintf("Session notices (%d)", len(h.Notices))).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted), style.BorderWidth(0), style.Background(p.Window), style.Padding(Space2, Space0)).OnClick(func() { noticesOpen.Set(!noticesOpen.Peek()) })
@@ -328,22 +355,35 @@ func Conversation(state *ConversationState, h ConversationHost) {
 							})
 						})
 					})
-				}
-				if h.Auth.NeedsSignIn() {
+				})
+				ui.Show(func() bool { return current().Auth.NeedsSignIn() }, func() {
+					h := current()
 					ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center)).Children(func() {
 						AuthNoticeCard(h.Auth, h.SignIn)
 					})
-				}
-				if h.Problem != "" {
-
+				})
+				ui.Show(func() bool { return current().Problem != "" }, func() {
+					h := current()
 					ui.Column().Style(style.Width(style.Fill), style.Padding(Space5, Space7), style.Gap(Space2), style.Radius(RadiusSheet), style.Background(p.Surface)).Children(func() {
 
 						ui.Text("fx needs attention").Style(style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.Danger))
 
 						ui.Text(h.Problem).Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted)).Selectable()
 					})
-				}
-				ui.DynamicOn(configRevision.Get, func(uint64) {
+				})
+				ui.DynamicOn(func() struct {
+					data uint64
+					cfg  uint64
+				} {
+					return struct {
+						data uint64
+						cfg  uint64
+					}{revision(), configRevision.Get()}
+				}, func(struct {
+					data uint64
+					cfg  uint64
+				}) {
+					h := current()
 					if state.AdvancedOpen || state.ConfigListOpen || state.ConfigOpen != "" {
 						ui.Shortcut(0, ui.KeyEscape, func() {
 							state.AdvancedOpen = false
@@ -365,6 +405,7 @@ func Conversation(state *ConversationState, h ConversationHost) {
 				// never be sent must not look like it landed.
 
 				composer := ui.Column().Style(style.Width(style.Fill), style.Padding(Space5, Space6, Space4, Space6), style.Gap(Space3), style.Radius(RadiusBubble), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline))
+				h := current()
 				if h.CanAttach && h.AttachFiles != nil {
 					dragOver := ui.NewSignal(false)
 					composer.OnFileDrop(h.AttachFiles).OnFileDragOver(dragOver.Set)
@@ -376,11 +417,11 @@ func Conversation(state *ConversationState, h ConversationHost) {
 					}))
 				}
 				composer.Children(func() {
-					if h.CanAttach {
+					ui.Show(func() bool { return current().CanAttach }, func() {
 						ui.Show(func() bool { return !attachmentsCleared.Get() }, func() {
-							attachmentsRow(state, h, p)
+							attachmentsRow(state, current(), p)
 						})
-					}
+					})
 					var field *ui.TextAreaElement
 					mentionRevision := ui.NewSignal(uint64(0))
 					refreshMentions := func() {
@@ -396,13 +437,13 @@ func Conversation(state *ConversationState, h ConversationHost) {
 							}
 							field.SetTextSelection(caret, caret)
 							if readCaret {
-								followMention(state, h, field)
+								followMention(state, current(), field)
 							}
 							refreshMentions()
 						})
 					}
 					accept := func(file MentionFile) {
-						acceptMention(state, h, file)
+						acceptMention(state, current(), file)
 						syncMention(false)
 					}
 					ui.Row().Style(style.Width(style.Fill), style.Align(style.Start), style.Gap(Space4)).Children(func() {
@@ -414,7 +455,7 @@ func Conversation(state *ConversationState, h ConversationHost) {
 
 						field = ui.TextAreaBase(draft).Placeholder("Ask fx anything about this project…").Lines(1, 5).
 							OnTextKey(func(k ui.TextKey) bool {
-								if mentionKey(state, h, k, accept) {
+								if mentionKey(state, current(), k, accept) {
 									refreshMentions()
 									return true
 								}
@@ -422,7 +463,7 @@ func Conversation(state *ConversationState, h ConversationHost) {
 								case ui.KeyLeft, ui.KeyRight, ui.KeyHome, ui.KeyEnd:
 									c.Post(func() {
 										if field.Valid() {
-											followMention(state, h, field)
+											followMention(state, current(), field)
 											refreshMentions()
 										}
 									})
@@ -439,10 +480,10 @@ func Conversation(state *ConversationState, h ConversationHost) {
 						ui.Watch(draft.Get, func(value, _ string) {
 							if state.Draft != value {
 								state.Draft = value
-								if h.DraftEdited != nil {
-									h.DraftEdited()
+								if edited := current().DraftEdited; edited != nil {
+									edited()
 								}
-								followMention(state, h, field)
+								followMention(state, current(), field)
 								refreshMentions()
 							}
 						})
@@ -451,22 +492,36 @@ func Conversation(state *ConversationState, h ConversationHost) {
 						// beside the field, not explained in a sentence
 						// underneath it. Both buttons are absent when fx
 						// cannot take that kind of content.
-						if h.CanMention {
-							composerAttachmentButton(p, "Mention a file", "Mention a file (@)", func() { startMention(state, h); syncMention(true) }).Children(func() {
+						ui.Show(func() bool { return current().CanMention }, func() {
+							composerAttachmentButton(p, "Mention a file", "Mention a file (@)", func() { startMention(state, current()); syncMention(true) }).Children(func() {
 
 								mono(ui.Text("@")).Style(style.FontSize(IconLarge), style.TextColor(p.InkMuted))
 							})
-						}
-						if h.CanAttach && h.PickImage != nil {
-							composerAttachmentButton(p, "Attach image", "Attach image…", h.PickImage).
+						})
+						ui.Show(func() bool {
+							h := current()
+							return h.CanAttach && h.PickImage != nil
+						}, func() {
+							composerAttachmentButton(p, "Attach image", "Attach image…", current().PickImage).
 								Children(func() {
 
 									ui.Icon(IconImage).Style(style.FontSize(IconLarge), style.TextColor(p.InkMuted))
 								})
-						}
+						})
 					})
-					ui.DynamicOn(mentionRevision.Get, func(uint64) {
-						mentionPicker(state, h, p, accept)
+					ui.DynamicOn(func() struct {
+						data uint64
+						men  uint64
+					} {
+						return struct {
+							data uint64
+							men  uint64
+						}{revision(), mentionRevision.Get()}
+					}, func(struct {
+						data uint64
+						men  uint64
+					}) {
+						mentionPicker(state, current(), p, accept)
 					})
 
 					if state.AttachError != "" {
@@ -483,7 +538,20 @@ func Conversation(state *ConversationState, h ConversationHost) {
 					row := ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(composerRowGap))
 					rowSize := row.Size()
 					row.Children(func() {
-						ui.DynamicOn(func() float32 { return rowSize.Get().Width }, func(rowWidth float32) {
+						ui.DynamicOn(func() struct {
+							rev   uint64
+							width float32
+						} {
+							return struct {
+								rev   uint64
+								width float32
+							}{revision(), rowSize.Get().Width}
+						}, func(key struct {
+							rev   uint64
+							width float32
+						}) {
+							rowWidth := key.width
+							h := current()
 							fit := fitComposerRow(h, state, rowWidth, width)
 							configStrip(state, h, p, fit.Options)
 							ui.Box().Style(style.Grow(1))
@@ -502,7 +570,7 @@ func Conversation(state *ConversationState, h ConversationHost) {
 								// 16pt-padded circle, so the two buttons are
 								// the same size and centre the same way.
 
-								ui.Button("").Label("Stop response").Tooltip("Stop response (⌘.)").Style(style.Padding(Space4), style.Radius(RadiusPill), style.BorderWidth(0), style.Background(p.Ink), style.TextColor(p.OnInk)).Disabled(h.Stopping).OnClick(h.Stop).
+								ui.Button("").Label("Stop response").Tooltip("Stop response (⌘.)").Style(style.Padding(Space4), style.Radius(RadiusPill), style.BorderWidth(0), style.Background(p.Ink), style.TextColor(p.OnInk)).Disabled(func() bool { return current().Stopping }).OnClick(func() { current().Stop() }).
 									Children(func() {
 
 										ui.Icon(IconStop).Style(style.FontSize(IconXL), style.TextColor(p.OnInk))
@@ -514,6 +582,7 @@ func Conversation(state *ConversationState, h ConversationHost) {
 
 							ui.Button("").Label("Send message").Tooltip(sendTooltip(h, state)).Style(style.Padding(Space4), style.Radius(RadiusPill), style.BorderWidth(0), style.Background(p.Ink), style.TextColor(p.OnInk)).
 								Disabled(func() bool {
+									h := current()
 									return !h.Ready || h.ConfigChanging || h.Preparing || h.Busy && len(state.Attachments) > 0 ||
 										strings.TrimSpace(draft.Get()) == "" && len(state.Attachments) == 0
 								}).OnClick(func() { dismissMention(state); send(state.Draft) }).

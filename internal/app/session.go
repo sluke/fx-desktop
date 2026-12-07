@@ -65,6 +65,8 @@ type ProjectWindow struct {
 	draftSeen       string
 	preparing       *submitRequest
 	conversationKey uint64
+	// dataRevision follows view publishes for conversation projections.
+	dataRevision func() uint64
 	coord           *Coordinator
 	appearance      terminalAppearance
 	// win is assigned by the app loop and read by terminal callbacks that
@@ -137,16 +139,49 @@ type ProjectWindow struct {
 }
 
 func (s *ProjectWindow) mountView() {
-	key := s.viewRefresh.bind()
-	snapshot := ui.NewMemoFunc(func() chrome.Host {
-		key()
-		return ui.Untrack(s.windowHost)
-	}, nil)
-	chrome.FrameFrom(snapshot.Get)
+	shell, revision := s.viewRefresh.bindShell()
+	s.dataRevision = revision
+	ui.DynamicOn(shell, func(shellKey) {
+		snapshot := ui.NewMemoFunc(func() chrome.Host {
+			revision()
+			return ui.Untrack(s.windowHost)
+		}, nil)
+		chrome.FrameFrom(snapshot.Get)
+	})
 }
 
 func (s *ProjectWindow) view() {
 	chrome.Frame(s.windowHost())
+}
+
+func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
+	c := s.coord
+	snapshot := s.chat.snapshotForView()
+	mentionFiles, mentionLoading, mentionProblem, mentionEpoch := c.sessionMentionFiles(s)
+	return chrome.ConversationHost{
+		Project: filepath.Base(s.project), Model: snapshot.Model, Problem: snapshot.Problem, Messages: snapshot.Messages, Notices: snapshot.Notices,
+		Ready: snapshot.Ready, Busy: snapshot.Busy, Stopping: snapshot.Stopping, ConfigChanging: snapshot.ConfigChanging, Permission: snapshot.Permission,
+		CanSteer: snapshot.Steering, Queued: snapshot.Queued,
+		Recovery: snapshot.Recovery, Thought: snapshot.Thought,
+		Configs: snapshot.Configs, Modes: snapshot.Modes, Mode: snapshot.Mode,
+		Effort: snapshot.Effort, Fast: snapshot.Fast, Ultra: snapshot.Ultra, AdvancedProblem: snapshot.AdvancedProblem,
+		SetAdvanced:     s.chat.setAdvanced,
+		SwitchWorkspace: func() { c.pickFolder(s.winSnapshot()) },
+		Auth:            s.authNotice(), SignIn: func() { mygo.App.WhenReady(func() { c.signIn(s) }) },
+		CanAttach:       snapshot.Images,
+		AttachFiles:     func(paths []string) { c.attachImageFiles(s, paths) },
+		PickImage:       func() { c.pickImage(s) },
+		RemoveAttachment: func(id uint64) { c.removeAttachment(s, id) },
+		MentionFiles: mentionFiles, MentionLoading: mentionLoading, MentionProblem: mentionProblem,
+		MentionEpoch: mentionEpoch, MentionRoot: s.project,
+		CanMention:   snapshot.Files,
+		OpenMentions: func() { c.openMentions(s) },
+		Preparing:    s.preparingSubmit(),
+		Send:         s.sendDraft,
+		DraftEdited:  s.draftEdited,
+		Stop:         s.chat.stopTurn, ChoosePermission: s.chat.choosePermission, SetConfig: s.chat.setConfig,
+		Changed:      s.invalidate,
+	}
 }
 
 func (s *ProjectWindow) windowHost() chrome.Host {
@@ -210,46 +245,11 @@ func (s *ProjectWindow) windowHost() chrome.Host {
 		History:    history,
 		Main: func() {
 			if s.chat != nil {
-				snapshot := s.chat.snapshotForView()
-				mentionFiles, mentionLoading, mentionProblem, mentionEpoch := s.coord.sessionMentionFiles(s)
-
-				chrome.Conversation(&s.chatUI, chrome.ConversationHost{
-					Project: filepath.Base(s.project), Model: snapshot.Model, Problem: snapshot.Problem, Messages: snapshot.Messages, Notices: snapshot.Notices,
-					Ready: snapshot.Ready, Busy: snapshot.Busy, Stopping: snapshot.Stopping, ConfigChanging: snapshot.ConfigChanging, Permission: snapshot.Permission,
-					CanSteer: snapshot.Steering, Queued: snapshot.Queued,
-					Recovery: snapshot.Recovery, Thought: snapshot.Thought,
-					Configs: snapshot.Configs, Modes: snapshot.Modes, Mode: snapshot.Mode,
-					Effort: snapshot.Effort, Fast: snapshot.Fast, Ultra: snapshot.Ultra, AdvancedProblem: snapshot.AdvancedProblem,
-					SetAdvanced:     s.chat.setAdvanced,
-					SwitchWorkspace: func() { s.coord.pickFolder(s.winSnapshot()) },
-					Auth:            s.authNotice(), SignIn: func() { mygo.App.WhenReady(func() { s.coord.signIn(s) }) },
-					// Images ride the same send path as text, so a failure
-					// that refuses one refuses the message it was meant for.
-					CanAttach:        snapshot.Images,
-					AttachFiles:      func(paths []string) { s.coord.attachImageFiles(s, paths) },
-					PickImage:        func() { s.coord.pickImage(s) },
-					RemoveAttachment: func(id uint64) { s.coord.removeAttachment(s, id) },
-					// The @ picker reads the project's own files, so the app
-					// holds them; the picker asks for them when it opens.
-					MentionFiles: mentionFiles, MentionLoading: mentionLoading, MentionProblem: mentionProblem,
-					MentionEpoch: mentionEpoch, MentionRoot: s.project,
-					CanMention:   snapshot.Files,
-					OpenMentions: func() { s.coord.openMentions(s) },
-					// Submitting never does file I/O on this thread: the draft
-					// is handed to a preparation step whose result comes back
-					// through dispatch, checked against the draft and
-					// conversation generations (§4.2).
-					Preparing: s.preparingSubmit(),
-					Send:      s.sendDraft,
-					// An edit is an event, not a difference the next frame
-					// happens to notice: the draft's revision follows the
-					// control's own changes (§B5, N2).
-					DraftEdited: s.draftEdited,
-					Stop:        s.chat.stopTurn, ChoosePermission: s.chat.choosePermission, SetConfig: s.chat.setConfig,
-					// The copy-feedback revert fires from a timer goroutine;
-					// Invalidate is documented goroutine-safe.
-					Changed: s.invalidate,
-				})
+				rev := s.dataRevision
+				if rev == nil {
+					rev = func() uint64 { return 0 }
+				}
+				chrome.ConversationFrom(&s.chatUI, func() uint64 { return s.conversationKey }, rev, s.conversationHost)
 				return
 			}
 			terminal.View(term).Style(sizing.Width(sizing.Fill), sizing.Height(sizing.Fill)).AutoFocus()
