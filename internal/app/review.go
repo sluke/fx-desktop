@@ -12,6 +12,11 @@ import (
 // screen now, so the rail stops raising them. The timestamp is what makes
 // that stick — a change written after this moment is new again, and the green
 // dot comes back on its own.
+func (c *Coordinator) toggleInspector(s *ProjectWindow) {
+	s.shell.InspectorOpen = !s.shell.InspectorOpen
+	s.invalidate()
+}
+
 func (c *Coordinator) toggleReview(s *ProjectWindow) {
 	s.shell.ReviewOpen = !s.shell.ReviewOpen
 	if !s.shell.ReviewOpen {

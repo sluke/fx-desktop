@@ -7,8 +7,10 @@ package workspace
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // File is one file the @ picker can offer. Path is what a mention writes into
@@ -72,8 +74,8 @@ func TrimMention(path string) string { return strings.TrimRight(path, ".,;:!?") 
 
 // FormatMention writes a path the way MentionPaths reads it back. A name made
 // of ordinary path characters stays `@main.go`. A name that contains a space,
-// punctuation, a quote or a backslash is quoted, with `\\` and `\"` as the
-// only escapes. The trailing space ends the mention so the sentence can go on.
+// punctuation, a quote or a backslash is quoted. Inside the quotes,
+// invalid UTF-8 bytes are escaped as \xHH. The trailing space ends the token.
 // This is the GUI's own contract for round-tripping a path through a draft; it
 // does not claim the fx TUI accepts the same spelling.
 func FormatMention(path string) string {
@@ -82,18 +84,43 @@ func FormatMention(path string) string {
 	}
 	var b strings.Builder
 	b.WriteString(`@"`)
-	for _, r := range path {
-		if r == '\\' || r == '"' {
-			b.WriteRune('\\')
-		}
-		b.WriteRune(r)
-	}
+	writeMentionPath(&b, path)
 	b.WriteString(`" `)
 	return b.String()
 }
 
+// MentionLabel makes a filename safe to show and search in the picker while
+// File.Path retains the original bytes for insertion and file I/O.
+func MentionLabel(path string) string {
+	if utf8.ValidString(path) {
+		return path
+	}
+	var b strings.Builder
+	writeMentionPath(&b, path)
+	return b.String()
+}
+
+func writeMentionPath(b *strings.Builder, path string) {
+	const hex = "0123456789abcdef"
+	for len(path) > 0 {
+		r, size := utf8.DecodeRuneInString(path)
+		switch {
+		case r == utf8.RuneError && size == 1:
+			b.WriteString("\\x")
+			b.WriteByte(hex[path[0]>>4])
+			b.WriteByte(hex[path[0]&15])
+		case r == '\\' || r == '"':
+			b.WriteByte('\\')
+			b.WriteString(path[:size])
+		default:
+			b.WriteString(path[:size])
+		}
+		path = path[size:]
+	}
+}
+
 func mentionNeedsQuotes(path string) bool {
-	if TrimMention(path) != path {
+	if !utf8.ValidString(path) || TrimMention(path) != path {
 		return true
 	}
 	for _, r := range path {
@@ -232,6 +259,14 @@ func unescapeMention(runes []rune) string {
 	for i := 0; i < len(runes); i++ {
 		if runes[i] == '\\' && i+1 < len(runes) {
 			i++
+			if runes[i] == 'x' && i+2 < len(runes) {
+				value, err := strconv.ParseUint(string(runes[i+1:i+3]), 16, 8)
+				if err == nil && value >= utf8.RuneSelf {
+					b.WriteByte(byte(value))
+					i += 2
+					continue
+				}
+			}
 			b.WriteRune(runes[i])
 			continue
 		}

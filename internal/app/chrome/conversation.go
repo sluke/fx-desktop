@@ -231,7 +231,21 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 	})
 
 	draft := ui.NewSignal(state.Draft)
-	attachmentsCleared := ui.NewSignal(false)
+	attachRev := ui.NewSignal(uint64(0))
+	ui.Watch(func() string {
+		revision()
+		return state.Draft
+	}, func(model, _ string) {
+		if draft.Peek() != model {
+			draft.Set(model)
+		}
+	})
+	ui.Watch(func() int {
+		revision()
+		return len(state.Attachments)
+	}, func(_, _ int) {
+		attachRev.Update(func(v uint64) uint64 { return v + 1 })
+	})
 	send := func(text string) bool {
 		text = strings.TrimSpace(text)
 		h := current()
@@ -250,7 +264,7 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 			draft.Set("")
 			state.Attachments = nil
 			state.AttachError = ""
-			attachmentsCleared.Set(true)
+			attachRev.Update(func(v uint64) uint64 { return v + 1 })
 			if state.List != nil {
 				state.List.ScrollToEnd()
 			}
@@ -265,12 +279,18 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 		// that must never scroll out of view, and the transcript below it
 		// keeps its own scroll position while the user decides (§4.2).
 		ui.Show(func() bool {
+			revision()
 			return current().Permission != nil
 		}, func() {
-			h := current()
-			ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space8, Space12, Space0, Space12), style.NoShrink(true)).Children(func() {
-				ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth)).Children(func() {
-					permissionCard(h, p, h.Permission)
+			ui.DynamicOn(func() string {
+				revision()
+				return current().Permission.ID
+			}, func(string) {
+				h := current()
+				ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space8, Space12, Space0, Space12), style.NoShrink(true)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth)).Children(func() {
+						permissionCard(h, p, h.Permission)
+					})
 				})
 			})
 		})
@@ -338,37 +358,62 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 		})
 		ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space4, Space12, Space4, Space12), style.Gap(Space4), style.NoShrink(true)).Children(func() {
 			ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space4)).Children(func() {
-				ui.Show(func() bool { return len(current().Notices) > 0 }, func() {
-					h := current()
-					noticesOpen := bindFormValue(&state.NoticesOpen)
+				ui.Show(func() bool {
+					revision()
+					return len(current().Notices) > 0
+				}, func() {
+					ui.DynamicOn(func() string {
+						revision()
+						return strings.Join(current().Notices, "\x1e")
+					}, func(string) {
+						h := current()
+						noticesOpen := bindFormValue(&state.NoticesOpen)
 
-					ui.Button(fmt.Sprintf("Session notices (%d)", len(h.Notices))).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted), style.BorderWidth(0), style.Background(p.Window), style.Padding(Space2, Space0)).OnClick(func() { noticesOpen.Set(!noticesOpen.Peek()) })
+						ui.Button(fmt.Sprintf("Session notices (%d)", len(h.Notices))).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted), style.BorderWidth(0), style.Background(p.Window), style.Padding(Space2, Space0)).OnClick(func() { noticesOpen.Set(!noticesOpen.Peek()) })
 
-					ui.Show(noticesOpen.Get, func() {
-						ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(100)).Children(func() {
+						ui.Show(noticesOpen.Get, func() {
+							ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(100)).Children(func() {
 
-							ui.Column().Style(style.Width(style.Fill), style.Gap(Space4), style.Padding(Space5, Space6), style.Background(p.Surface)).Children(func() {
-								for _, notice := range h.Notices {
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space4), style.Padding(Space5, Space6), style.Background(p.Surface)).Children(func() {
+									for _, notice := range h.Notices {
 
-									ui.Text(notice).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted)).Selectable()
-								}
+										ui.Text(notice).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted)).Selectable()
+									}
+								})
 							})
 						})
 					})
 				})
-				ui.Show(func() bool { return current().Auth.NeedsSignIn() }, func() {
-					h := current()
-					ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center)).Children(func() {
-						AuthNoticeCard(h.Auth, h.SignIn)
+				ui.Show(func() bool {
+					revision()
+					return current().Auth.NeedsSignIn()
+				}, func() {
+					ui.DynamicOn(func() string {
+						revision()
+						a := current().Auth
+						return a.Help + "\x1e" + a.Auth + "\x1e" + strings.Join(a.Providers, "\x1e")
+					}, func(string) {
+						h := current()
+						ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center)).Children(func() {
+							AuthNoticeCard(h.Auth, h.SignIn)
+						})
 					})
 				})
-				ui.Show(func() bool { return current().Problem != "" }, func() {
-					h := current()
-					ui.Column().Style(style.Width(style.Fill), style.Padding(Space5, Space7), style.Gap(Space2), style.Radius(RadiusSheet), style.Background(p.Surface)).Children(func() {
+				ui.Show(func() bool {
+					revision()
+					return current().Problem != ""
+				}, func() {
+					ui.DynamicOn(func() string {
+						revision()
+						return current().Problem
+					}, func(string) {
+						h := current()
+						ui.Column().Style(style.Width(style.Fill), style.Padding(Space5, Space7), style.Gap(Space2), style.Radius(RadiusSheet), style.Background(p.Surface)).Children(func() {
 
-						ui.Text("fx needs attention").Style(style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.Danger))
+							ui.Text("fx needs attention").Style(style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.Danger))
 
-						ui.Text(h.Problem).Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted)).Selectable()
+							ui.Text(h.Problem).Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted)).Selectable()
+						})
 					})
 				})
 				ui.DynamicOn(func() struct {
@@ -405,22 +450,48 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 				// never be sent must not look like it landed.
 
 				composer := ui.Column().Style(style.Width(style.Fill), style.Padding(Space5, Space6, Space4, Space6), style.Gap(Space3), style.Radius(RadiusBubble), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline))
-				h := current()
-				if h.CanAttach && h.AttachFiles != nil {
-					dragOver := ui.NewSignal(false)
-					composer.OnFileDrop(h.AttachFiles).OnFileDragOver(dragOver.Set)
-					composer.Style(style.BorderColor(func() style.Color {
-						if dragOver.Get() {
-							return p.Accent
+				dragOver := ui.NewSignal(false)
+				composer.Style(style.BorderColor(func() style.Color {
+					if dragOver.Get() {
+						return p.Accent
+					}
+					return p.Hairline
+				}))
+				ui.Watch(func() bool {
+					h := current()
+					return h.CanAttach && h.AttachFiles != nil
+				}, func(enabled, _ bool) {
+					if !enabled {
+						composer.OnFileDrop(nil).OnFileDragOver(nil)
+						dragOver.Set(false)
+						return
+					}
+					composer.OnFileDragOver(dragOver.Set).OnFileDrop(func(paths []string) {
+						h := current()
+						if h.CanAttach && h.AttachFiles != nil {
+							h.AttachFiles(paths)
 						}
-						return p.Hairline
-					}))
-				}
+					})
+				})
 				composer.Children(func() {
-					ui.Show(func() bool { return current().CanAttach }, func() {
-						ui.Show(func() bool { return !attachmentsCleared.Get() }, func() {
-							attachmentsRow(state, current(), p)
-						})
+					ui.DynamicOn(func() struct {
+						tick uint64
+						n    int
+					} {
+						attachRev.Get()
+						return struct {
+							tick uint64
+							n    int
+						}{attachRev.Peek(), len(state.Attachments)}
+					}, func(key struct {
+						tick uint64
+						n    int
+					}) {
+						n := key.n
+						if n == 0 || !current().CanAttach {
+							return
+						}
+						attachmentsRow(state, current(), p)
 					})
 					var field *ui.TextAreaElement
 					mentionRevision := ui.NewSignal(uint64(0))

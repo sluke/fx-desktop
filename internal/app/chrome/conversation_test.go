@@ -26,6 +26,33 @@ func testPublishedConversation(state *ConversationState, h *ConversationHost, wi
 	}
 }
 
+func TestConversationFileDropFollowsImageCapability(t *testing.T) {
+	state := ConversationState{}
+	var paths []string
+	host := ConversationHost{AttachFiles: func(files []string) { paths = append(paths, files...) }}
+	tester, publish := testPublishedConversation(&state, &host, 800, 600)
+	drop := func() bool {
+		field, ok := tester.Find("Message fx")
+		if !ok {
+			t.Fatal("composer is missing")
+		}
+		return tester.DropFiles(ui.Point{X: field.X + field.W/2, Y: field.Y + field.H/2}, "sample.png")
+	}
+	if drop() {
+		t.Fatal("accepted a drop before image capability arrived")
+	}
+	host.CanAttach = true
+	publish()
+	if !drop() || len(paths) != 1 || paths[0] != "sample.png" {
+		t.Fatalf("enabled composer did not deliver the file: %v", paths)
+	}
+	host.CanAttach = false
+	publish()
+	if drop() || len(paths) != 1 {
+		t.Fatalf("disabled composer still takes drops: %v", paths)
+	}
+}
+
 func TestConversationEnterSendAndShiftEnter(t *testing.T) {
 	state := ConversationState{}
 	var sent []string

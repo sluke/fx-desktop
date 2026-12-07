@@ -109,10 +109,10 @@ func ListFiles(ctx context.Context, dir string) ([]workspace.File, error) {
 		if path == "" {
 			continue
 		}
-		name := filepath.Base(path)
+		name := workspace.MentionLabel(filepath.Base(path))
 		files = append(files, workspace.File{
-			Path: path, Name: name, Dir: workspace.MentionDir(path),
-			LowerName: strings.ToLower(name), LowerPath: strings.ToLower(path),
+			Path: path, Name: name, Dir: workspace.MentionLabel(workspace.MentionDir(path)),
+			LowerName: strings.ToLower(name), LowerPath: strings.ToLower(workspace.MentionLabel(path)),
 		})
 	}
 	return files, nil

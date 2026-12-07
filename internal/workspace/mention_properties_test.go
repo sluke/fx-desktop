@@ -12,12 +12,18 @@ func FuzzMentionRoundTrip(f *testing.F) {
 	f.Add("名称，带标点。", "it's\\quoted\"")
 	f.Add("a.", "a")
 	f.Add(" @file ", " @file ")
+	f.Add("bad\xff name", "bad� name")
+	f.Add("\x80\xff", "\\x80\\xff")
+	f.Add("prefix/\xe2\x98", "prefix/☃")
 	f.Fuzz(func(t *testing.T, first, second string) {
 		for _, path := range []string{first, second} {
-			if path == "" || len(path) > 1024 || !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 {
+			if path == "" || len(path) > 1024 || strings.IndexByte(path, 0) >= 0 {
 				t.Skip()
 			}
 			formatted := FormatMention(path)
+			if !utf8.ValidString(formatted) {
+				t.Fatalf("formatted mention is invalid UTF-8: %q", formatted)
+			}
 			token := strings.TrimSuffix(formatted, " ")
 			caret := utf8.RuneCountInString(token)
 			query, start, end, ok := MentionAt(formatted, caret)

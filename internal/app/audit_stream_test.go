@@ -103,9 +103,22 @@ func TestAuditIdlePreservesInteraction(t *testing.T) {
 }
 
 func BenchmarkAuditMountedChatStream(b *testing.B) {
+	benchmarkAuditMountedChatStream(b, true)
+}
+
+func BenchmarkAuditMountedChatStreamSidebarClosed(b *testing.B) {
+	benchmarkAuditMountedChatStream(b, false)
+}
+
+func benchmarkAuditMountedChatStream(b *testing.B, sidebarOpen bool) {
 	for _, rows := range []int{100, 1000, 10000} {
-		b.Run(fmt.Sprint(rows), func(b *testing.B) {
+		name := fmt.Sprint(rows)
+		if !sidebarOpen {
+			name += "_sidebarClosed"
+		}
+		b.Run(name, func(b *testing.B) {
 			s, ts := auditMountedChat(b, rows)
+			s.shell.SidebarOpen = sidebarOpen
 			b.ReportAllocs()
 			for i := 0; b.Loop(); i++ {
 				text := "Audit stream A"

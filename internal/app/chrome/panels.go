@@ -1,7 +1,9 @@
 package chrome
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -339,6 +341,37 @@ func savedSection(h Host, p Palette) {
 
 		ui.Button("View all…").Label("View all session history").Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted), s.Padding(Space3, panelPad)).OnClick(h.Actions.OpenHistory)
 	}
+}
+
+// sidebarDynamicKey fingerprints everything the session rail renders. Pure
+// transcript publishes leave it unchanged so the rail is not rebuilt.
+func sidebarDynamicKey(h Host) string {
+	var b strings.Builder
+	b.WriteString(h.Active)
+	b.WriteByte('|')
+	for _, sum := range h.Sessions {
+		fmt.Fprintf(&b, "%s\x1e%s\x1e%s\x1e%s\x1e%d\x1e%t\x1f",
+			sum.ID, sum.Status, sum.Title, sum.Branch, sum.Changes, sum.Unread)
+	}
+	d := h.Data
+	fmt.Fprintf(&b, "|%s\x1e%s\x1e%d\x1e%t\x1e%t\x1e%t\x1e%s\x1e",
+		d.ProjectPath, d.FxVersion, d.Workspace, d.ChangesIncomplete, d.Welcome, d.WelcomeBusy, d.WelcomeText)
+	for _, ch := range d.Changes {
+		fmt.Fprintf(&b, "%s\x1e%s\x1e%d\x1e%d\x1f", ch.Path, ch.Kind, ch.Adds, ch.Dels)
+	}
+	b.WriteByte('|')
+	for _, sv := range d.Saved {
+		fmt.Fprintf(&b, "%s\x1e%s\x1e%d\x1e%s\x1e%t\x1f", sv.ID, sv.Title, sv.Turns, sv.When, sv.Active)
+	}
+	if h.Shell != nil {
+		fmt.Fprintf(&b, "|%t\x1e%t\x1e%t\x1e%t\x1e%t",
+			h.Shell.ReviewOpen, h.Shell.History.Open, h.Shell.Tools.Open, h.Shell.ConsoleOpen, h.Shell.HistoryCollapsed)
+	}
+	fmt.Fprintf(&b, "|%d", len(h.Console.Runs))
+	if d.Welcome {
+		fmt.Fprintf(&b, "\x1e%t", d.OnInstall != nil)
+	}
+	return b.String()
 }
 
 // railFoot is gone: the rail's own Settings button is the one entry for

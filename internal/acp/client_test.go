@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"sync"
 	"testing"
 	"time"
@@ -12,20 +11,9 @@ import (
 
 func pipeClient(t *testing.T, onEvent func(Packet)) (*Client, *json.Decoder, *json.Encoder) {
 	t.Helper()
-	serverRead, clientWrite := io.Pipe()
-	clientRead, serverWrite := io.Pipe()
-	c := &Client{input: clientWrite, done: make(chan struct{}), exited: make(chan struct{}), pending: make(map[string]chan Packet), cancel: func() { clientRead.Close(); serverRead.Close() }, onEvent: onEvent}
-	c.startWritePump()
-	go func() {
-		// Mirror the real pump: the protocol side is closed when reading ends.
-		err := c.read(clientRead)
-		if err == nil {
-			err = ErrClosed
-		}
-		c.finish(err)
-	}()
-	t.Cleanup(func() { c.Close(); serverWrite.Close() })
-	return c, json.NewDecoder(serverRead), json.NewEncoder(serverWrite)
+	c, dec, enc, stop := NewPipe(onEvent)
+	t.Cleanup(stop)
+	return c, dec, enc
 }
 func TestClientRoutesStreamingUpdatesAndPermissionWhilePromptPending(t *testing.T) {
 	events := make(chan Packet, 3)

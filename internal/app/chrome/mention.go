@@ -90,7 +90,7 @@ func rankMentionFiles(files []MentionFile, query string, limit int) []MentionFil
 	if limit <= 0 {
 		return nil
 	}
-	q := strings.ToLower(strings.TrimSpace(query))
+	q := strings.ToLower(workspace.MentionLabel(strings.TrimSpace(query)))
 	if q == "" {
 		return append([]MentionFile(nil), files[:min(limit, len(files))]...)
 	}
@@ -102,7 +102,7 @@ func rankMentionFiles(files []MentionFile, query string, limit int) []MentionFil
 			name = strings.ToLower(file.Name)
 		}
 		if path == "" {
-			path = strings.ToLower(file.Path)
+			path = strings.ToLower(workspace.MentionLabel(file.Path))
 		}
 		// One index per string answers both "starts with" and "contains".
 		nameAt, pathAt := strings.Index(name, q), strings.Index(path, q)

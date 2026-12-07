@@ -197,6 +197,7 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 	a.OpenFileInEditor = func(path string) { c.openFileInTextEditor(s, path) }
 	a.ToggleFileSort = func() { c.reloadFiles(s, true) }
 	a.RefreshFiles = func() { c.refreshFiles(s) }
+	a.ToggleInspector = func() { c.toggleInspector(s) }
 	// The console belongs to a project window: it is where the runs that
 	// need the workspace (fx doctor, fx pr, fx login) report back (§4.7).
 	a.OpenConsoleShell = nativeAction(func() { c.openConsoleShell(s) })

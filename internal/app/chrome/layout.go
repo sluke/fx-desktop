@@ -302,6 +302,9 @@ type Actions struct {
 	OpenFileInEditor func(path string)
 	ToggleFileSort   func()
 	RefreshFiles     func()
+	// ToggleInspector shows or hides the right-hand files panel. When set
+	// the title-bar control calls it so the window publishes the layout.
+	ToggleInspector func()
 }
 
 // WorkspaceState is what the GUI knows about the project's git. The four
@@ -497,7 +500,7 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 			frameBodyFrom(read, colors, sh, func() bool {
 				read()
 				return ctx.Theme().Dark
-			})
+			}, redraw.Get)
 		})
 		ui.Show(showConsole, func() { consoleDrawerFrom(read, colors, sh) })
 		ui.Dynamic(func() { statusBar(read(), colors()) })
@@ -521,12 +524,16 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 	})
 }
 
-func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, dark func() bool) {
+func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, dark func() bool, shellRedraw func() uint64) {
+	ctx := ui.Current()
 	ui.DynamicOn(func() frameLayoutKey {
+		shellRedraw()
 		h := read()
+		window := ctx.Size().Get().Width
 		return frameLayoutKey{
 			centerOnly: h.CenterOnly, sidebarOpen: sh.SidebarOpen, reviewOpen: sh.ReviewOpen,
-			dark: dark(),
+			dark:            dark(),
+			inspectorVisible: inspectorWidth(window, h, sh) > 0,
 		}
 	}, func(frameLayoutKey) {
 		frameBody(read, colors(), sh)
@@ -534,10 +541,11 @@ func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, dark
 }
 
 type frameLayoutKey struct {
-	centerOnly  bool
-	sidebarOpen bool
-	reviewOpen  bool
-	dark        bool
+	centerOnly       bool
+	sidebarOpen      bool
+	reviewOpen       bool
+	dark             bool
+	inspectorVisible bool
 }
 
 func frameBody(host func() Host, p Palette, sh *ShellState) {
@@ -606,7 +614,9 @@ func sidebarSplit(host func() Host, p Palette, sh *ShellState) ui.Element {
 	return ui.Themed(&divider).Children(func() {
 		ui.Split(width, func() {
 			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-				ui.Dynamic(func() { sidebarPanel(host(), p) })
+				ui.DynamicOn(func() string { return sidebarDynamicKey(host()) }, func(string) {
+					sidebarPanel(host(), p)
+				})
 			})
 		}, func() {
 			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
@@ -676,7 +686,14 @@ func titleBar(h Host, p Palette, sh *ShellState) {
 
 					btn := ui.Button("").Label("Toggle Files").Tooltip("Toggle Files").
 						Style(style.Padding(Space3), style.Radius(controlRadius), style.BorderWidth(0), style.Background(p.Window)).
-						OnClick(func() { sh.InspectorOpen = !sh.InspectorOpen; sh.requestRefresh() })
+						OnClick(func() {
+							if h.Actions.ToggleInspector != nil {
+								h.Actions.ToggleInspector()
+								return
+							}
+							sh.InspectorOpen = !sh.InspectorOpen
+							sh.requestRefresh()
+						})
 					if active {
 
 						btn.Style(style.Background(p.Surface))
