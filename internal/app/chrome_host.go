@@ -298,7 +298,7 @@ func (c *Coordinator) toggleSidebar(w *mygo.Window) {
 		return
 	}
 	sh.SidebarOpen = !sh.SidebarOpen
-	invalidateWin(w)
+	c.invalidateWin(w)
 }
 
 func (c *Coordinator) openPalette(w *mygo.Window) {
@@ -310,12 +310,27 @@ func (c *Coordinator) openPalette(w *mygo.Window) {
 	// typed last time: the palette is a launcher, not a sticky search box.
 	// The rule lives in chrome so that the magnifier obeys it too.
 	chrome.OpenPalette(sh)
-	invalidateWin(w)
+	c.invalidateWin(w)
 }
 
-func invalidateWin(w *mygo.Window) {
-	if w != nil && !w.IsDestroyed() {
-		w.Invalidate()
+func (c *Coordinator) invalidateWin(w *mygo.Window) {
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	switch w {
+	case c.pickerWin:
+		c.pickerRefresh.publish()
+	case c.welcomeWin:
+		c.welcomeRefresh.publish()
+	case c.prefsWin:
+		c.prefsRefresh.publish()
+	default:
+		for _, session := range c.sessionsSnapshot() {
+			if session.winSnapshot() == w {
+				session.invalidate()
+				return
+			}
+		}
 	}
 }
 

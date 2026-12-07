@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/prefs"
@@ -17,13 +18,13 @@ func TestPrefsUseFlatGroupsAndCompactControls(t *testing.T) {
 				testutil.IsolateHome(t)
 				c := NewCoordinator()
 				c.prefs.Appearance = prefs.AppearanceLight
-				want := ui.Hex("#FFFFFF")
+				want := s.Hex("#FFFFFF")
 				if dark {
 					c.prefs.Appearance = prefs.AppearanceDark
-					want = ui.Hex("#090909")
+					want = s.Hex("#090909")
 				}
 				c.prefsState.p = c.prefs
-				ts := ui.NewTester(c.prefsView, size[0], size[1])
+				ts := ui.NewTester(c.prefsView, float32(size[0]), float32(size[1]))
 				ts.Frame()
 				heading, ok := ts.Find("General")
 				if !ok {
@@ -69,11 +70,11 @@ func TestPrefsThemeRadioPreviewsImmediately(t *testing.T) {
 	c := NewCoordinator()
 	c.prefs.Appearance = prefs.AppearanceLight
 	c.prefsState.p = c.prefs
-	ts := ui.NewTester(c.prefsView, 520, 560)
+	ts := ui.NewTester(c.prefsView, float32(520), float32(560))
 	ts.SetDark(false)
 	ts.Frame()
-	light, dark := ui.Hex("#FFFFFF"), ui.Hex("#090909")
-	check := func(name string, want ui.Color) {
+	light, dark := s.Hex("#FFFFFF"), s.Hex("#090909")
+	check := func(name string, want s.Color) {
 		t.Helper()
 		got := ts.Image().RGBAAt(8, 300)
 		if got.R != want.R || got.G != want.G || got.B != want.B {
@@ -90,7 +91,7 @@ func TestPrefsThemeRadioPreviewsImmediately(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts.Frame()
-	check("Emerald preview", ui.Hex("#0C2029"))
+	check("Emerald preview", s.Hex("#0C2029"))
 	if c.prefs.Appearance != prefs.AppearanceLight {
 		t.Fatal("preview wrote the saved preferences")
 	}
@@ -118,7 +119,7 @@ func TestPrefsCompactThemeAndFieldsKeepSaveRevertSemantics(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
 	c.prefsState.p = c.prefs
-	ts := ui.NewTester(c.prefsView, 520, 560)
+	ts := ui.NewTester(c.prefsView, float32(520), float32(560))
 	path := "/a long project path/with spaces"
 	if err := ts.Click("Project folder path"); err != nil {
 		t.Fatal(err)

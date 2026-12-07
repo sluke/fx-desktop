@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
+	sizing "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/app/chrome"
@@ -24,6 +25,7 @@ import (
 // generation, so a late result from an older workspace, conversation or
 // history query can never be published as if it were current (§4.4).
 type ProjectWindow struct {
+	viewRefresh viewRefresh
 	// toolsJob is true while a Workspace tools mutation (an fx command that
 	// changes something) is running. It is read and written on the app loop.
 	// The sheet's Busy flag alone is not enough: it is also set by reads,
@@ -134,10 +136,24 @@ type ProjectWindow struct {
 	stop chan struct{}
 }
 
-func (s *ProjectWindow) view(ctx *ui.Context) {
+func (s *ProjectWindow) mountView() {
+	key := s.viewRefresh.bind()
+	snapshot := ui.NewMemoFunc(func() chrome.Host {
+		key()
+		return ui.Untrack(s.windowHost)
+	}, nil)
+	chrome.FrameFrom(snapshot.Get)
+}
+
+func (s *ProjectWindow) view() {
+	chrome.Frame(s.windowHost())
+}
+
+func (s *ProjectWindow) windowHost() chrome.Host {
 	// Every pass sees the draft the composer will render, so an edit since
 	// the last frame is counted even if the user submits before it repaints
 	// (§B5).
+	ctx := ui.Current()
 	s.observeDraft()
 	term := s.term
 	c := s.coord
@@ -164,7 +180,7 @@ func (s *ProjectWindow) view(ctx *ui.Context) {
 	// a closed panel by its switch, and a hidden panel reads none of its Host
 	// data, so building all of them every frame was pure waste (§4.2).
 	review, files, management, history := s.optionalHosts(c)
-	chrome.Frame(ctx, chrome.Host{
+	host := chrome.Host{
 		Title:        sessionTitle(s.project),
 		Conversation: s.chat != nil,
 		Appearance:   string(appearance),
@@ -192,12 +208,12 @@ func (s *ProjectWindow) view(ctx *ui.Context) {
 		Files:      files,
 		Management: management,
 		History:    history,
-		Main: func(c *ui.Context) {
+		Main: func() {
 			if s.chat != nil {
 				snapshot := s.chat.snapshotForView()
 				mentionFiles, mentionLoading, mentionProblem, mentionEpoch := s.coord.sessionMentionFiles(s)
-				c.Key(s.conversationKey)
-				chrome.Conversation(c, &s.chatUI, chrome.ConversationHost{
+
+				chrome.Conversation(&s.chatUI, chrome.ConversationHost{
 					Project: filepath.Base(s.project), Model: snapshot.Model, Problem: snapshot.Problem, Messages: snapshot.Messages, Notices: snapshot.Notices,
 					Ready: snapshot.Ready, Busy: snapshot.Busy, Stopping: snapshot.Stopping, ConfigChanging: snapshot.ConfigChanging, Permission: snapshot.Permission,
 					CanSteer: snapshot.Steering, Queued: snapshot.Queued,
@@ -236,15 +252,16 @@ func (s *ProjectWindow) view(ctx *ui.Context) {
 				})
 				return
 			}
-			terminal.View(c, term).Fill().AutoFocus()
+			terminal.View(term).Style(sizing.Width(sizing.Fill), sizing.Height(sizing.Fill)).AutoFocus()
 		},
-	})
+	}
 	// Every terminal this window shows — the window's own, and each console
 	// run's — is told whether the window is dark: fx reads that report to
 	// match the chrome it sits in. It is hoisted out of Main because a
 	// project window's Main is the conversation, while its console drawer
 	// still holds terminals of its own.
 	s.syncTerminalAppearance(ctx.Theme().Dark, emerald)
+	return host
 }
 
 // optionalHosts projects the panels Frame draws only when a switch is on.
@@ -354,9 +371,7 @@ func (s *ProjectWindow) winSnapshot() *mygo.Window {
 }
 
 func (s *ProjectWindow) invalidate() {
-	if w := s.winSnapshot(); w != nil && !w.IsDestroyed() {
-		w.Invalidate()
-	}
+	s.viewRefresh.publish()
 }
 
 // agentState reports what fx itself reports: model and permission mode from
@@ -692,7 +707,7 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 		TitleBarStyle:        mygo.TitleBarHidden,
 		TitleBarHeight:       chrome.TitleBarHeight,
 		TrafficLightPosition: windowTrafficLights(),
-		Content:              ui.View(s.view),
+		Content:              ui.View(s.mountView),
 	}))
 	if w := s.winSnapshot(); w != nil {
 		w.SetRepresentedFile(project)
@@ -801,7 +816,7 @@ func (c *Coordinator) openCommandSession(title, dir string, args ...string) {
 		TitleBarStyle:        mygo.TitleBarHidden,
 		TitleBarHeight:       chrome.TitleBarHeight,
 		TrafficLightPosition: windowTrafficLights(),
-		Content:              ui.View(s.view),
+		Content:              ui.View(s.mountView),
 	}))
 	if w := s.winSnapshot(); w != nil {
 		w.OnClosed(func() {

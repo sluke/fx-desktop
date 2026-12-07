@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -13,7 +14,7 @@ func TestFrameSidebarHasOneHairline(t *testing.T) {
 		for _, scale := range []float32{1, 2} {
 			t.Run(fmt.Sprintf("dark=%v/scale=%v", dark, scale), func(t *testing.T) {
 				h, sh := testHost()
-				ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+				ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 				ts.SetDark(dark)
 				ts.SetScale(scale)
 				ts.Frame()
@@ -48,7 +49,7 @@ func TestFrameTitleBarReservesBothSystemButtonRegions(t *testing.T) {
 	for _, bar := range []ui.TitleBar{{Height: 52, Left: 69}, {Height: 52, Right: 150}, {Height: 52, Left: 69, Right: 150}} {
 		for _, width := range []int{720, 1280} {
 			h, _ := testHost()
-			ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, width, 800)
+			ts := ui.NewTester(func() { Frame(h) }, float32(width), float32(800))
 			ts.SetTitleBar(bar)
 			for _, label := range []string{"Toggle Sidebar", "Commands"} {
 				r, ok := ts.Find(label)
@@ -62,14 +63,15 @@ func TestFrameTitleBarReservesBothSystemButtonRegions(t *testing.T) {
 
 func TestFrameSplitterKeepsNativeInputAndPaneTheme(t *testing.T) {
 	h, sh := testHost()
-	var border, accent, afterBorder ui.Color
-	h.Main = func(c *ui.Context) {
-		border, accent = c.Theme().Border, c.Theme().Accent
-		ui.Text(c, "main")
+	var border, accent, afterBorder s.Color
+	h.Main = func() {
+		theme := ui.Current().Theme()
+		border, accent = theme.Border, theme.Accent
+		ui.Text("main")
 	}
-	ts := ui.NewTester(func(c *ui.Context) {
-		Frame(c, h)
-		afterBorder = c.Theme().Border
+	ts := ui.NewTester(func() {
+		Frame(h)
+		afterBorder = ui.Current().Theme().Border
 	}, 1280, 800)
 	p := palette(ui.LightTheme())
 	if border != p.Edge || accent != p.Ink || afterBorder != p.Edge {
@@ -80,17 +82,17 @@ func TestFrameSplitterKeepsNativeInputAndPaneTheme(t *testing.T) {
 		t.Fatal("native divider missing")
 	}
 	x, y := div.X+div.W/2, float32(400)
-	ts.Move(x, y)
-	if ts.Cursor() != ui.CursorResizeEW {
+	ts.MoveTo(ui.Point{X: x, Y: y})
+	if ts.Cursor() != s.CursorResizeEW {
 		t.Fatal("divider lost resize cursor")
 	}
 	if got := ts.Image().RGBAAt(int(div.X), int(y)); got.R != p.Ink.R || got.G != p.Ink.G || got.B != p.Ink.B {
 		t.Fatalf("hovered divider lost its active feedback: %v", got)
 	}
 	before := sh.SidebarWidth
-	ts.Press(x, y)
-	ts.Move(x+40, y)
-	ts.Release(x+40, y)
+	ts.Press(ui.Point{X: x, Y: y}, 0)
+	ts.MoveTo(ui.Point{X: x + 40, Y: y})
+	ts.Release(ui.Point{X: x + 40, Y: y})
 	if sh.SidebarWidth != before+40 {
 		t.Fatalf("drag width=%v, want %v", sh.SidebarWidth, before+40)
 	}

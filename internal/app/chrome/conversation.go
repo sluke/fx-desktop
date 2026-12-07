@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
@@ -43,7 +43,7 @@ type DiffLine = workspace.DiffLine
 type ConversationState struct {
 	NoticesOpen bool
 	Draft       string
-	List        ui.ListState
+	List        *ui.ListElement[ChatMessage, uint64]
 	Markdown    markdown.Options
 	Expanded    map[uint64]bool
 	// DiffFolded records diffs the user collapsed. A diff shows by default,
@@ -58,6 +58,7 @@ type ConversationState struct {
 	ConfigOpen     string
 	ConfigQuery    string
 	ConfigListOpen bool
+	configRevision *ui.Signal[uint64]
 	// AdvancedOpen edits the model-dependent effort, fast and Ultra settings
 	// that fx accepts through session/set_config_option but does not list in
 	// session/new. The drafts are copied from the host when the panel opens.
@@ -65,7 +66,7 @@ type ConversationState struct {
 	AdvancedEffort string
 	AdvancedFast   bool
 	AdvancedUltra  bool
-	Input          ui.Handle
+	Input          ui.Element
 	// Attachments are the images waiting to ride the next prompt, and
 	// AttachError explains why the last one was refused ("" = no refusal).
 	Attachments []Attachment
@@ -100,8 +101,7 @@ type ConversationState struct {
 	// copied tracks which replies show their transient "Copied" feedback.
 	// The click runs on the UI thread; the revert runs on a timer
 	// goroutine, so access is guarded.
-	copyMu sync.Mutex
-	copied map[uint64]bool
+
 }
 type ConversationHost struct {
 	Notices []string
@@ -185,54 +185,37 @@ type ConversationHost struct {
 	Changed func()
 }
 
-// setCopied records the transient state and schedules the revert. It
-// returns whether the state changed, so the caller can skip redundant
-// repaints.
-func (s *ConversationState) setCopied(id uint64, on bool, changed func()) {
-	s.copyMu.Lock()
-	if s.copied == nil {
-		s.copied = make(map[uint64]bool)
-	}
-	if s.copied[id] == on {
-		s.copyMu.Unlock()
-		return
-	}
-	s.copied[id] = on
-	s.copyMu.Unlock()
-	if changed != nil {
-		changed()
-	}
-}
-
-func (s *ConversationState) isCopied(id uint64) bool {
-	s.copyMu.Lock()
-	defer s.copyMu.Unlock()
-	return s.copied[id]
-}
-
 // Conversation uses a centered reading column, restrained user bubbles and an
 // anchored composer. Native lists keep long conversations and user scrolling stable.
-func Conversation(c *ui.Context, state *ConversationState, h ConversationHost) {
+func Conversation(state *ConversationState, h ConversationHost) {
+	c := ui.Current()
 	p := palette(c.Theme())
-	width, _ := c.Size()
+
+	width := c.Size().Get().Width
 	contentWidth := float32(740)
-	state.List.FollowEnd = true
-	state.List.Key = func(i int) any {
-		if i < len(h.Messages) {
-			return h.Messages[i].ID
-		}
-		return i
-	}
 	if state.Expanded == nil {
 		state.Expanded = make(map[uint64]bool)
 	}
 	state.Markdown.Theme = &markdown.Theme{Font: MonoFont, CodeFont: MonoFont, FontSize: 14, LineHeight: 1.6, CodeBlockRadius: 6, CodeBlockBorder: p.Hairline, CodeBlockBackground: p.Surface, CodeBackground: p.SurfaceHi, Rule: p.Hairline}
 	state.Markdown.Reveal = &markdown.Reveal{Unit: markdown.AtOnce, Fade: -time.Millisecond}
-	if (state.ConfigListOpen || state.ConfigOpen != "" || state.AdvancedOpen) && c.Shortcut(0, ui.KeyEscape) {
-		closeConfig(state)
-		state.AdvancedOpen = false
-		state.Input.Focus(c)
+	if state.ConfigOpen != "" {
+		if _, ok := findConfig(h.Configs, state.ConfigOpen); !ok {
+			closeConfig(state)
+		}
 	}
+	if len(h.Configs) == 0 {
+		state.ConfigListOpen = false
+	}
+	configRevision := ui.NewSignal(uint64(0))
+	state.configRevision = configRevision
+	ui.OnCleanup(func() {
+		if state.configRevision == configRevision {
+			state.configRevision = nil
+		}
+	})
+
+	draft := ui.NewSignal(state.Draft)
+	attachmentsCleared := ui.NewSignal(false)
 	send := func(text string) bool {
 		text = strings.TrimSpace(text)
 		if (text == "" && len(state.Attachments) == 0) || !h.Ready || h.ConfigChanging || h.Send == nil {
@@ -247,136 +230,202 @@ func Conversation(c *ui.Context, state *ConversationState, h ConversationHost) {
 		}
 		if h.Send(text, state.Attachments) {
 			state.Draft = ""
+			draft.Set("")
 			state.Attachments = nil
 			state.AttachError = ""
-			state.List.ScrollToEnd()
-			state.Input.Focus(c)
+			attachmentsCleared.Set(true)
+			if state.List != nil {
+				state.List.ScrollToEnd()
+			}
+			state.Input.Focus()
 			return true
 		}
 		return false
 	}
-	ui.Column(c).Fill().MinWidth(0).Children(func() {
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0)).Children(func() {
 		// The approval card is pinned above the transcript rather than
 		// floated over the composer: a permission request is the one thing
 		// that must never scroll out of view, and the transcript below it
 		// keeps its own scroll position while the user decides (§4.2).
 		if permission := h.Permission; permission != nil {
-			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(Space8, Space12, Space0, Space12).Shrink(0).Children(func() {
-				ui.Column(c).FillWidth().MaxWidth(contentWidth).Children(func() {
-					permissionCard(c, h, p, permission)
+			ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space8, Space12, Space0, Space12), style.NoShrink(true)).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth)).Children(func() {
+					permissionCard(h, p, permission)
 				})
 			})
 		}
 		if len(h.Messages) == 0 {
-			ui.Column(c).Grow(1).FillWidth().MinHeight(0).Center().Padding(Space12).Children(func() {
-				ui.Column(c).FillWidth().MaxWidth(contentWidth).AlignItems(ui.Center).Gap(Space5).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(Space4).Children(func() {
-						signalDot(c, p.Accent, 6)
-						mono(ui.Text(c, "AGENT WORKSPACE")).FontSize(TypeBadge).FontWeight(600).LetterSpacing(1.2).TextColor(p.InkMuted)
+			ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Align(style.Center), style.Justify(style.Center), style.Padding(Space12)).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Align(style.Center), style.Gap(Space5)).Children(func() {
+					ui.Row().Style(style.Align(style.Center), style.Gap(Space4)).Children(func() {
+						signalDot(p.Accent, 6)
+
+						mono(ui.Text("AGENT WORKSPACE")).Style(style.FontSize(TypeBadge), style.FontWeight(600), style.LetterSpacing(1.2), style.TextColor(p.InkMuted))
 					})
 					// The empty state is conversation content, not window
 					// chrome: it stays on the workhorse face so this prompt
 					// and the first message read in one voice. Geist is for
 					// top-level headers, modal titles and navigation.
-					ui.Text(c, "What are we working on?").Font(MonoFont).FontSize(DisplayLead).FontWeight(500).LetterSpacing(-.6).TextColor(p.InkStrong).TextAlign(ui.Center)
+
+					ui.Text("What are we working on?").Style(style.Font(MonoFont), style.FontSize(DisplayLead), style.FontWeight(500), style.LetterSpacing(-.6), style.TextColor(p.InkStrong), style.TextAlign(style.Center))
 					// The composer below is the affordance: a lede sentence
 					// explaining "ask a question" would only restate it.
 					if h.Project != "" {
-						ui.Row(c).AlignItems(ui.Center).Gap(Space3).Padding(Space1, Space4).Radius(RadiusChip).
-							Background(p.Surface).BorderWidth(1).BorderColor(p.Hairline).Children(func() {
-							mono(ui.Text(c, h.Project)).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
+
+						ui.Row().Style(style.Align(style.Center), style.Gap(Space3), style.Padding(Space1, Space4), style.Radius(RadiusChip), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
+
+							mono(ui.Text(h.Project)).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
 						})
 					}
 				})
 			})
 		} else {
-			ui.List(c, &state.List, len(h.Messages), func(i int) {
-				m := h.Messages[i]
-				ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					ui.Column(c).FillWidth().MaxWidth(contentWidth).Gap(Space5).Children(func() { conversationMessage(c, state, m, p, h.Changed) })
+
+			state.List = ui.List(h.Messages, func(message ChatMessage) uint64 { return message.ID }, func(m ChatMessage, _ ui.ListRow) {
+				ui.Column().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space5)).Children(func() { conversationMessage(state, m, p) })
 				})
-			}).Grow(1).MinHeight(0).FillWidth().Padding(Space16, Space12, Space10, Space12).Gap(Space12)
+			}).FollowEnd()
+			state.List.Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(Space16, Space12, Space10, Space12), style.Gap(Space12))
 		}
 		// Between submit and the first streamed token there is nothing in
 		// the transcript to show for the turn. Say so where the reply will
 		// land instead of leaving silence; it disappears once a message or
 		// tool call starts moving.
+
 		if thinkingPending(h) {
 			// The thinking row stands in for the reply that is coming: it
 			// sits in the reading column, on the same left edge as every
 			// other line of the transcript, and carries the same author
 			// mark the message it precedes will carry.
-			ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(Space3, Space12, Space3, Space12).Shrink(0).Children(func() {
-				ui.Column(c).FillWidth().MaxWidth(contentWidth).Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(Space3).Children(func() {
-						signalDot(c, p.Accent, 6)
-						strongText(c, "fx", p.InkStrong)
-						ui.Box(c).Width(3).Shrink(0)
-						ui.Text(c, "Thinking…").FontSize(TypeInput).TextColor(p.InkMuted)
+			ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space3, Space12, Space3, Space12), style.NoShrink(true)).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth)).Children(func() {
+					ui.Row().Style(style.Align(style.Center), style.Gap(Space3)).Children(func() {
+						signalDot(p.Accent, 6)
+						strongText("fx", p.InkStrong)
+						ui.Box().Style(style.Width(3), style.NoShrink(true))
+
+						ui.Text("Thinking…").Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted))
 					})
 				})
 			})
 		}
-		ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(Space4, Space12, Space4, Space12).Gap(Space4).Shrink(0).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(contentWidth).Gap(Space4).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space4, Space12, Space4, Space12), style.Gap(Space4), style.NoShrink(true)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space4)).Children(func() {
 				if len(h.Notices) > 0 {
-					ui.Button(c, fmt.Sprintf("Session notices (%d)", len(h.Notices))).FontSize(TypeControl).TextColor(p.InkMuted).BorderWidth(0).Background(p.Window).Padding(Space2, Space0).OnClick(func() { state.NoticesOpen = !state.NoticesOpen })
-					if state.NoticesOpen {
-						ui.Scroll(c).FillWidth().MaxHeight(100).Children(func() {
-							ui.Column(c).FillWidth().Gap(Space4).Padding(Space5, Space6).Background(p.Surface).Children(func() {
+					noticesOpen := bindFormValue(&state.NoticesOpen)
+
+					ui.Button(fmt.Sprintf("Session notices (%d)", len(h.Notices))).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted), style.BorderWidth(0), style.Background(p.Window), style.Padding(Space2, Space0)).OnClick(func() { noticesOpen.Set(!noticesOpen.Peek()) })
+
+					ui.Show(noticesOpen.Get, func() {
+						ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(100)).Children(func() {
+
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space4), style.Padding(Space5, Space6), style.Background(p.Surface)).Children(func() {
 								for _, notice := range h.Notices {
-									ui.Text(c, notice).FontSize(TypeControl).TextColor(p.InkMuted).Selectable()
+
+									ui.Text(notice).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted)).Selectable()
 								}
 							})
 						})
-					}
+					})
 				}
 				if h.Auth.NeedsSignIn() {
-					ui.Row(c).FillWidth().Justify(ui.Center).Children(func() {
-						AuthNoticeCard(c, h.Auth, h.SignIn)
+					ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center)).Children(func() {
+						AuthNoticeCard(h.Auth, h.SignIn)
 					})
 				}
 				if h.Problem != "" {
-					ui.Column(c).FillWidth().Padding(Space5, Space7).Gap(Space2).Radius(RadiusSheet).Background(p.Surface).Children(func() {
-						ui.Text(c, "fx needs attention").FontSize(TypeInput).FontWeight(500).TextColor(p.Danger)
-						ui.Text(c, h.Problem).FontSize(TypeInput).TextColor(p.InkMuted).Selectable()
+
+					ui.Column().Style(style.Width(style.Fill), style.Padding(Space5, Space7), style.Gap(Space2), style.Radius(RadiusSheet), style.Background(p.Surface)).Children(func() {
+
+						ui.Text("fx needs attention").Style(style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.Danger))
+
+						ui.Text(h.Problem).Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted)).Selectable()
 					})
 				}
-				if state.AdvancedOpen {
-					advancedSettings(c, state, h, p)
-				} else if state.ConfigListOpen {
-					configOverview(c, state, h, p)
-				} else if state.ConfigOpen != "" {
-					configDropdown(c, state, h, p)
-				}
+				ui.DynamicOn(configRevision.Get, func(uint64) {
+					if state.AdvancedOpen || state.ConfigListOpen || state.ConfigOpen != "" {
+						ui.Shortcut(0, ui.KeyEscape, func() {
+							state.AdvancedOpen = false
+							closeConfig(state)
+							state.Input.Focus()
+						})
+					}
+					if state.AdvancedOpen {
+						advancedSettings(state, h, p)
+					} else if state.ConfigListOpen {
+						configOverview(state, h, p)
+					} else if state.ConfigOpen != "" {
+						configDropdown(state, h, p)
+					}
+				})
 				// The composer is the drop target: a file dropped on the
 				// message being written belongs to that message. It only
 				// takes files when fx can take images — a drop that can
 				// never be sent must not look like it landed.
-				composer := ui.Column(c).FillWidth().Padding(Space5, Space6, Space4, Space6).Gap(Space3).Radius(RadiusBubble).Background(p.Surface).BorderWidth(1).BorderColor(p.Hairline)
-				if h.CanAttach {
-					if paths := composer.DroppedFiles(); len(paths) > 0 && h.AttachFiles != nil {
-						h.AttachFiles(paths)
-					}
-					if composer.FileDragOver() {
-						composer.BorderColor(p.Accent)
-					}
+
+				composer := ui.Column().Style(style.Width(style.Fill), style.Padding(Space5, Space6, Space4, Space6), style.Gap(Space3), style.Radius(RadiusBubble), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline))
+				if h.CanAttach && h.AttachFiles != nil {
+					dragOver := ui.NewSignal(false)
+					composer.OnFileDrop(h.AttachFiles).OnFileDragOver(dragOver.Set)
+					composer.Style(style.BorderColor(func() style.Color {
+						if dragOver.Get() {
+							return p.Accent
+						}
+						return p.Hairline
+					}))
 				}
 				composer.Children(func() {
 					if h.CanAttach {
-						attachmentsRow(c, state, h, p)
+						ui.Show(func() bool { return !attachmentsCleared.Get() }, func() {
+							attachmentsRow(state, h, p)
+						})
 					}
-					var field ui.Element
-					ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(Space4).Children(func() {
-						mono(ui.Text(c, "❯")).FontSize(TypeTitle).TextColor(p.Accent).Padding(Space2, Space0, Space0, Space1).Shrink(0)
+					var field *ui.TextAreaElement
+					mentionRevision := ui.NewSignal(uint64(0))
+					refreshMentions := func() {
+						mentionRevision.Update(func(version uint64) uint64 { return version + 1 })
+					}
+					syncMention := func(readCaret bool) {
+						draft.Set(state.Draft)
+						caret := state.MentionCaretAt
+						state.MentionCaretPending = false
+						c.Post(func() {
+							if field == nil || !field.Valid() {
+								return
+							}
+							field.SetTextSelection(caret, caret)
+							if readCaret {
+								followMention(state, h, field)
+							}
+							refreshMentions()
+						})
+					}
+					accept := func(file MentionFile) {
+						acceptMention(state, h, file)
+						syncMention(false)
+					}
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Start), style.Gap(Space4)).Children(func() {
+
+						mono(ui.Text("❯")).Style(style.FontSize(TypeTitle), style.TextColor(p.Accent), style.Padding(Space2, Space0, Space0, Space1), style.NoShrink(true))
 						// The prompt and the options under it are one strip:
 						// they share a size so the composer reads as one
 						// block instead of a headline over a caption.
-						field = ui.TextAreaBase(c, &state.Draft).Label("Message fx").Placeholder("Ask fx anything about this project…").Lines(1, 5).MinHeight(32).Grow(1).MinWidth(0).
-							Bind(&state.Input).AutoFocus().Background(p.Surface).BorderWidth(0).FontSize(configLabelSize).Padding(Space2, Space1).
+
+						field = ui.TextAreaBase(draft).Placeholder("Ask fx anything about this project…").Lines(1, 5).
 							OnTextKey(func(k ui.TextKey) bool {
-								if mentionKey(state, h, k) {
+								if mentionKey(state, h, k, accept) {
+									refreshMentions()
 									return true
+								}
+								switch k.Key {
+								case ui.KeyLeft, ui.KeyRight, ui.KeyHome, ui.KeyEnd:
+									c.Post(func() {
+										if field.Valid() {
+											followMention(state, h, field)
+											refreshMentions()
+										}
+									})
 								}
 								if k.Key == ui.KeyEnter && k.Mods == 0 {
 									dismissMention(state)
@@ -386,43 +435,43 @@ func Conversation(c *ui.Context, state *ConversationState, h ConversationHost) {
 									return true
 								}
 								return false
-							}).
-							// The control reports the edits it applies — typed,
-							// pasted, undone — between frames. The draft's
-							// identity follows those events, not the draws
-							// (§B5, N2).
-							OnChange(func() {
+							})
+						ui.Watch(draft.Get, func(value, _ string) {
+							if state.Draft != value {
+								state.Draft = value
 								if h.DraftEdited != nil {
 									h.DraftEdited()
 								}
-							})
+								followMention(state, h, field)
+								refreshMentions()
+							}
+						})
+						field.Label("Message fx").Style(style.MinHeight(32), style.Grow(1), style.MinWidth(0), style.Background(p.Surface), style.BorderWidth(0), style.FontSize(configLabelSize), style.Padding(Space2, Space1)).Ref(&state.Input).AutoFocus()
 						// What a message can carry is shown by the controls
 						// beside the field, not explained in a sentence
 						// underneath it. Both buttons are absent when fx
 						// cannot take that kind of content.
 						if h.CanMention {
-							composerAttachmentButton(c, p, "Mention a file", "Mention a file (@)", func() { startMention(state, h) }).Children(func() {
-								mono(ui.Text(c, "@")).FontSize(IconLarge).TextColor(p.InkMuted)
+							composerAttachmentButton(p, "Mention a file", "Mention a file (@)", func() { startMention(state, h); syncMention(true) }).Children(func() {
+
+								mono(ui.Text("@")).Style(style.FontSize(IconLarge), style.TextColor(p.InkMuted))
 							})
 						}
 						if h.CanAttach && h.PickImage != nil {
-							composerAttachmentButton(c, p, "Attach image", "Attach image…", h.PickImage).
-								Children(func() { ui.Icon(c, IconImage).FontSize(IconLarge).TextColor(p.InkMuted) })
+							composerAttachmentButton(p, "Attach image", "Attach image…", h.PickImage).
+								Children(func() {
+
+									ui.Icon(IconImage).Style(style.FontSize(IconLarge), style.TextColor(p.InkMuted))
+								})
 						}
 					})
-					// Taking a mention leaves the caret to be put back: the
-					// pass that builds the field is the only one that can move
-					// it, and the accept happens outside that pass.
-					if state.MentionCaretPending {
-						field.SetTextSelection(state.MentionCaretAt, state.MentionCaretAt)
-						state.MentionCaretPending = false
-					}
-					// The mention is read from the field just built, while its
-					// caret can be read at all.
-					followMention(state, h, field)
-					mentionPicker(c, state, h, p)
+					ui.DynamicOn(mentionRevision.Get, func(uint64) {
+						mentionPicker(state, h, p, accept)
+					})
+
 					if state.AttachError != "" {
-						ui.Text(c, state.AttachError).FontSize(TypeControl).TextColor(p.Warn).Wrap()
+
+						ui.Text(state.AttachError).Style(style.FontSize(TypeControl), style.TextColor(p.Warn))
 					}
 					// What fits on the row is measured from the widths of the
 					// things that go on it — the workspace switch, each of fx's
@@ -431,34 +480,48 @@ func Conversation(c *ui.Context, state *ConversationState, h ConversationHost) {
 					// to fit: an item that does not fit is left out, because a
 					// segmented control squeezed by a few points drew "Cod"
 					// for "Code" (§4.4).
-					row := ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(composerRowGap)
-					rowWidth := row.Bounds().W
+					row := ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(composerRowGap))
+					rowSize := row.Size()
 					row.Children(func() {
-						fit := fitComposerRow(c, h, state, rowWidth, width)
-						configStrip(c, state, h, p, fit.Options)
-						ui.Box(c).Grow(1)
-						if fit.Status {
-							// Shrink(0): the status is shown whole or left out
-							// whole. Squeezed by a few pixels it ellipsised to
-							// "Rea…", which reads as a bug, not a status.
-							ui.Text(c, composerStatus(h, state)).FontSize(composerStatusSize).TextColor(p.InkMuted).SingleLine().Shrink(0)
-						}
-						if h.Busy {
-							// The stop square is drawn, not typed: a text
-							// glyph sits on the baseline and never lines up
-							// with the arrow beside it. Same 16pt icon in a
-							// 16pt-padded circle, so the two buttons are
-							// the same size and centre the same way.
-							ui.Button(c, "").Label("Stop response").Tooltip("Stop response (⌘.)").Padding(Space4).Radius(RadiusPill).BorderWidth(0).Background(p.Ink).TextColor(p.OnInk).Disabled(h.Stopping).OnClick(h.Stop).
-								Children(func() { ui.Icon(c, IconStop).FontSize(IconXL).TextColor(p.OnInk) })
-						}
-						if !showComposerSend(h, state) {
-							return
-						}
-						ui.Button(c, "").Label("Send message").Tooltip(sendTooltip(h, state)).Padding(Space4).Radius(RadiusPill).BorderWidth(0).Background(p.Ink).TextColor(p.OnInk).
-							Disabled(!h.Ready || h.ConfigChanging || h.Preparing || h.Busy && len(state.Attachments) > 0 ||
-								strings.TrimSpace(state.Draft) == "" && len(state.Attachments) == 0).OnClick(func() { dismissMention(state); send(state.Draft) }).
-							Children(func() { ui.Icon(c, IconArrowUp).FontSize(IconXL).TextColor(p.OnInk) })
+						ui.DynamicOn(func() float32 { return rowSize.Get().Width }, func(rowWidth float32) {
+							fit := fitComposerRow(h, state, rowWidth, width)
+							configStrip(state, h, p, fit.Options)
+							ui.Box().Style(style.Grow(1))
+
+							if fit.Status {
+								// Shrink(0): the status is shown whole or left out
+								// whole. Squeezed by a few pixels it ellipsised to
+								// "Rea…", which reads as a bug, not a status.
+
+								ui.Text(composerStatus(h, state)).Style(style.FontSize(composerStatusSize), style.TextColor(p.InkMuted), style.SingleLine(true), style.NoShrink(true))
+							}
+							if h.Busy {
+								// The stop square is drawn, not typed: a text
+								// glyph sits on the baseline and never lines up
+								// with the arrow beside it. Same 16pt icon in a
+								// 16pt-padded circle, so the two buttons are
+								// the same size and centre the same way.
+
+								ui.Button("").Label("Stop response").Tooltip("Stop response (⌘.)").Style(style.Padding(Space4), style.Radius(RadiusPill), style.BorderWidth(0), style.Background(p.Ink), style.TextColor(p.OnInk)).Disabled(h.Stopping).OnClick(h.Stop).
+									Children(func() {
+
+										ui.Icon(IconStop).Style(style.FontSize(IconXL), style.TextColor(p.OnInk))
+									})
+							}
+							if !showComposerSend(h, state) {
+								return
+							}
+
+							ui.Button("").Label("Send message").Tooltip(sendTooltip(h, state)).Style(style.Padding(Space4), style.Radius(RadiusPill), style.BorderWidth(0), style.Background(p.Ink), style.TextColor(p.OnInk)).
+								Disabled(func() bool {
+									return !h.Ready || h.ConfigChanging || h.Preparing || h.Busy && len(state.Attachments) > 0 ||
+										strings.TrimSpace(draft.Get()) == "" && len(state.Attachments) == 0
+								}).OnClick(func() { dismissMention(state); send(state.Draft) }).
+								Children(func() {
+
+									ui.Icon(IconArrowUp).Style(style.FontSize(IconXL), style.TextColor(p.OnInk))
+								})
+						})
 					})
 				})
 				// No caption under the composer: the field, its two
@@ -468,11 +531,12 @@ func Conversation(c *ui.Context, state *ConversationState, h ConversationHost) {
 	})
 }
 
-func composerAttachmentButton(c *ui.Context, p Palette, label, tip string, click func()) ui.Element {
-	button := ui.ButtonBase(c).Label(label).Tooltip(tip).OnClick(click).
-		Size(workspaceButtonWidth, workspaceButtonWidth).Shrink(0).Padding(Space0).Radius(controlRadius).
-		AlignItems(ui.Center).Justify(ui.Center).BorderWidth(0).Background(p.Surface)
-	return stateSurface(button, p, false, button.Hovered())
+func composerAttachmentButton(p Palette, label, tip string, click func()) ui.Element {
+
+	button := ui.ButtonBase().Label(label).Tooltip(tip).OnClick(click).
+		Style(style.Width(workspaceButtonWidth), style.Height(workspaceButtonWidth), style.NoShrink(true), style.Padding(Space0), style.Radius(controlRadius), style.Align(style.Center), style.Justify(style.Center), style.BorderWidth(0), style.Background(p.Surface))
+
+	return stateSurface(button, p, false)
 }
 
 func showComposerSend(h ConversationHost, state *ConversationState) bool {
@@ -512,7 +576,7 @@ type composerFit struct {
 //
 // room is the row's own box from the frame before; 0 means nothing has been
 // measured yet, and the pane stands in for that one frame.
-func fitComposerRow(c *ui.Context, h ConversationHost, state *ConversationState, room, pane float32) composerFit {
+func fitComposerRow(h ConversationHost, state *ConversationState, room, pane float32) composerFit {
 	labels := configStripLabels(h.Configs)
 	status := composerStatus(h, state)
 	fit := composerFit{Options: len(labels)}
@@ -528,11 +592,12 @@ func fitComposerRow(c *ui.Context, h ConversationHost, state *ConversationState,
 		if entry > 0 {
 			entry += configStripGap
 		}
-		entry += configButtonWidth(c, permissionButtonLabel(mode))
+		entry += configButtonWidth(permissionButtonLabel(mode))
 	}
 	statusWidth := float32(0)
 	if status != "" {
-		statusWidth, _ = c.MeasureText(0, ui.Span{Text: status, Size: composerStatusSize})
+
+		statusWidth = ui.ShapeText(status, style.Of(style.Font(MonoFont), style.FontSize(composerStatusSize)), 0).Width
 	}
 	// base is the room the row keeps beside the strip: one gutter between each
 	// of its children, plus the controls that end it. The status leaving takes
@@ -557,7 +622,7 @@ func fitComposerRow(c *ui.Context, h ConversationHost, state *ConversationState,
 	}
 	avail := room - base(fit.Status)
 	for i, label := range labels {
-		w := configButtonWidth(c, label)
+		w := configButtonWidth(label)
 		// The gutter between items belongs to the item that follows one.
 		if used > 0 {
 			w += configStripGap
@@ -699,47 +764,51 @@ func toolPayload(text string, limit int) (string, int) {
 // component under the bar that opens it, so the call reads as one block
 // instead of a log dump spilled across the page. A JSON payload is data with
 // structure and takes the data grid; anything else stays verbatim.
-func toolOutput(c *ui.Context, state *ConversationState, m ChatMessage, p Palette) {
+func toolOutput(state *ConversationState, m ChatMessage, p Palette) {
 	if m.Shell != nil {
-		shellOutput(c, m, p)
+		shellOutput(m, p)
 		return
 	}
 	text := m.Text
 	if text == "" {
 		text = "No additional output."
 	}
-	ui.Column(c).FillWidth().Radius(RadiusChip).Background(p.Sunken).BorderWidth(1).BorderColor(p.Hairline).Children(func() {
+
+	ui.Column().Style(style.Width(style.Fill), style.Radius(RadiusChip), style.Background(p.Sunken), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
+
 		if lines, ok := payloadLines(state, m); ok {
 			lines, omitted := capJSONLines(lines, maxToolOutputLines)
-			ui.Scroll(c).FillWidth().MaxHeight(260).Children(func() {
-				jsonText(c, lines, p).FillWidth().Padding(Space5, Space5)
+			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(260)).Children(func() {
+				jsonText(lines, p).Style(style.Width(style.Fill), style.Padding(Space5, Space5))
 			})
 			if omitted > 0 {
-				payloadFooter(c, omitted, p)
+				payloadFooter(omitted, p)
 			}
 			return
 		}
-		textPayload(c, text, p)
+		textPayload(text, p)
 	})
 }
 
 // textPayload is a tool payload that stays verbatim: a framed block capped at
 // the transcript's line budget, with a hairline foot saying what it left out.
-func textPayload(c *ui.Context, text string, p Palette) {
+func textPayload(text string, p Palette) {
 	payload, omitted := toolPayload(text, maxToolOutputLines)
-	ui.Scroll(c).FillWidth().MaxHeight(260).Children(func() {
-		ui.Text(c, payload).Font(MonoFont).FontSize(jsonSize).TextColor(p.InkMuted).Selectable().FillWidth().Padding(Space5, Space5)
+	ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(260)).Children(func() {
+
+		ui.Text(payload).Style(style.Font(MonoFont), style.FontSize(jsonSize), style.TextColor(p.InkMuted), style.Width(style.Fill), style.Padding(Space5, Space5)).Selectable()
 	})
 	if omitted > 0 {
-		payloadFooter(c, omitted, p)
+		payloadFooter(omitted, p)
 	}
 }
 
 // payloadFooter reports a payload's cut, below a hairline so the note does not
 // run into the last line it kept.
-func payloadFooter(c *ui.Context, omitted int, p Palette) {
-	hairlineH(c, p)
-	mono(ui.Text(c, "… "+itoa(omitted)+" more lines")).FontSize(TypeLabel).TextColor(p.InkFaint).Padding(Space3, Space5, Space4, Space5)
+func payloadFooter(omitted int, p Palette) {
+	hairlineH(p)
+
+	mono(ui.Text("… "+itoa(omitted)+" more lines")).Style(style.FontSize(TypeLabel), style.TextColor(p.InkFaint), style.Padding(Space3, Space5, Space4, Space5))
 }
 
 // shellOutput is the expanded payload of a shell call. fx's ACP result is a
@@ -748,34 +817,38 @@ func payloadFooter(c *ui.Context, omitted int, p Palette) {
 // the block shows the call itself: the command that ran, and the output when
 // the envelope was complete enough to carry one. Only a result that lost
 // something gets a note, under a hairline, so a routine call stays quiet.
-func shellOutput(c *ui.Context, m ChatMessage, p Palette) {
-	ui.Column(c).FillWidth().Radius(RadiusChip).Background(p.Sunken).BorderWidth(1).BorderColor(p.Hairline).Children(func() {
+func shellOutput(m ChatMessage, p Palette) {
+
+	ui.Column().Style(style.Width(style.Fill), style.Radius(RadiusChip), style.Background(p.Sunken), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
 		if m.Command != "" {
-			ui.Scroll(c).FillWidth().MaxHeight(200).Children(func() {
-				ui.RichText(c,
-					ui.Span{Text: "$ ", Color: p.InkMuted},
-					ui.Span{Text: m.Command, Color: p.Ink},
-				).Font(MonoFont).FontSize(jsonSize).Selectable().FillWidth().Padding(Space5, Space5)
+			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(200)).Children(func() {
+				ui.RichText(func() {
+					ui.Text("$ ").Style(style.TextColor(p.InkMuted))
+					ui.Text(m.Command).Style(style.TextColor(p.Ink))
+				}).Style(style.Font(MonoFont), style.FontSize(jsonSize), style.Width(style.Fill), style.Padding(Space5, Space5)).Selectable()
 			})
 		}
 		if m.Text != "" {
 			if m.Command != "" {
-				hairlineH(c, p)
+				hairlineH(p)
 			}
-			textPayload(c, m.Text, p)
+			textPayload(m.Text, p)
 		}
 		if m.Command == "" && m.Text == "" {
-			ui.Text(c, "No additional output.").Font(MonoFont).FontSize(jsonSize).TextColor(p.InkMuted).
-				FillWidth().Padding(Space5, Space5)
+
+			ui.Text("No additional output.").Style(style.Font(MonoFont), style.FontSize(jsonSize), style.TextColor(p.InkMuted), style.Width(style.Fill), style.Padding(Space5, Space5))
 		}
+
 		if notes := shellNotes(m.Shell, p); len(notes) > 0 {
-			hairlineH(c, p)
-			ui.Row(c).AlignItems(ui.Center).Gap(Space3).Padding(Space3, Space5, Space4, Space5).Children(func() {
+			hairlineH(p)
+			ui.Row().Style(style.Align(style.Center), style.Gap(Space3), style.Padding(Space3, Space5, Space4, Space5)).Children(func() {
 				for i, note := range notes {
 					if i > 0 {
-						mono(ui.Text(c, "·")).FontSize(TypeLabel).TextColor(p.InkMuted)
+
+						mono(ui.Text("·")).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
 					}
-					mono(ui.Text(c, note.text)).FontSize(TypeLabel).TextColor(note.col)
+
+					mono(ui.Text(note.text)).Style(style.FontSize(TypeLabel), style.TextColor(note.col))
 				}
 			})
 		}
@@ -784,7 +857,7 @@ func shellOutput(c *ui.Context, m ChatMessage, p Palette) {
 
 type shellNote struct {
 	text string
-	col  ui.Color
+	col  style.Color
 }
 
 // shellNotes is the shell block's footer vocabulary: only facts that change
@@ -816,46 +889,55 @@ func shellNotes(r *ShellResult, p Palette) []shellNote {
 // diffBlock renders one changed file as classified lines. It shows by
 // default — a change is what the user came to see — and the header folds it
 // away (§4.2).
-func diffBlock(c *ui.Context, state *ConversationState, m ChatMessage, p Palette) {
+func diffBlock(state *ConversationState, m ChatMessage, p Palette) {
 	d := m.Diff
 	added, removed, exact := diffCounts(d)
-	folded := state.DiffFolded[m.ID]
-	ui.Column(c).FillWidth().Radius(RadiusControl).Background(p.Surface).BorderWidth(1).BorderColor(p.Hairline).Children(func() {
-		ui.ButtonBase(c).Label(diffLabel(d, added, removed)).FillWidth().Padding(Space3, panelPad).
+	folded := ui.NewSignal(state.DiffFolded[m.ID])
+
+	ui.Column().Style(style.Width(style.Fill), style.Radius(RadiusControl), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
+		ui.ButtonBase().Label(diffLabel(d, added, removed)).Style(style.Width(style.Fill), style.Padding(Space3, panelPad)).
 			OnClick(func() {
 				if state.DiffFolded == nil {
 					state.DiffFolded = map[uint64]bool{}
 				}
-				state.DiffFolded[m.ID] = !folded
+				state.DiffFolded[m.ID] = !folded.Peek()
+				folded.Set(state.DiffFolded[m.ID])
 			}).Children(func() {
-			ui.Icon(c, IconChevron).FontSize(IconCompact).TextColor(p.InkMuted)
-			ui.Text(c, d.Path).Font(MonoFont).FontSize(TypeControl).TextColor(p.InkStrong).SingleLine()
-			ui.Box(c).Grow(1)
+
+			ui.Icon(IconChevron).Style(style.FontSize(IconCompact), style.TextColor(p.InkMuted))
+
+			ui.Text(d.Path).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(p.InkStrong), style.SingleLine(true))
+			ui.Box().Style(style.Grow(1))
 			// The counts are readouts and the hint is an action: squashed
 			// together they read as one token ("+1-1Hide"), so they keep the
 			// row's own gutter between them. The minus is the app's own
 			// (U+2212, as the rail and the review drawer draw it).
-			ui.Row(c).Gap(Space3).AlignItems(ui.Center).Children(func() {
+			ui.Row().Style(style.Gap(Space3), style.Align(style.Center)).Children(func() {
+
 				if !exact {
 					// No exact count exists, so the header says what it is
 					// instead of showing a number the reader would trust.
-					ui.Text(c, "preview").FontSize(TypeLabel).TextColor(p.InkMuted).Shrink(0)
+
+					ui.Text("preview").Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.NoShrink(true))
 				} else {
-					ui.Text(c, "+"+itoa(added)).FontSize(TypeLabel).TextColor(p.OK).Shrink(0)
-					ui.Text(c, "−"+itoa(removed)).FontSize(TypeLabel).TextColor(p.Danger).Shrink(0)
+
+					ui.Text("+"+itoa(added)).Style(style.FontSize(TypeLabel), style.TextColor(p.OK), style.NoShrink(true))
+
+					ui.Text("−"+itoa(removed)).Style(style.FontSize(TypeLabel), style.TextColor(p.Danger), style.NoShrink(true))
 					if d.Truncated {
-						ui.Text(c, "partial").FontSize(TypeLabel).TextColor(p.Warn).Shrink(0)
+
+						ui.Text("partial").Style(style.FontSize(TypeLabel), style.TextColor(p.Warn), style.NoShrink(true))
 					}
 				}
-				ui.Text(c, diffFoldHint(folded)).FontSize(TypeLabel).TextColor(p.InkMuted).Shrink(0)
+
+				ui.Text(func() string { return diffFoldHint(folded.Get()) }).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.NoShrink(true))
 			})
 		})
-		if folded {
-			return
-		}
-		ui.Scroll(c).FillWidth().MaxHeight(320).Children(func() {
-			ui.Column(c).FillWidth().Padding(Space0, Space0, Space3, Space0).Children(func() {
-				diffLines(c, d.Lines, p, maxDiffRenderLines, d.ComparisonSkipped)
+		ui.Show(func() bool { return !folded.Get() }, func() {
+			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(320)).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Padding(Space0, Space0, Space3, Space0)).Children(func() {
+					diffLines(d.Lines, p, maxDiffRenderLines, d.ComparisonSkipped)
+				})
 			})
 		})
 	})
@@ -898,7 +980,7 @@ func diffLabel(d *DiffInfo, added, removed int) string {
 // monospace body, and an empty line that still gets a body so the diff keeps
 // its spacing instead of collapsing. preview means the lines were not
 // classified against the other side, so they keep the neutral mark.
-func diffLines(c *ui.Context, lines []DiffLine, p Palette, max int, preview bool) {
+func diffLines(lines []DiffLine, p Palette, max int, preview bool) {
 	shown := 0
 	for _, line := range lines {
 		if max > 0 && shown >= max {
@@ -916,24 +998,30 @@ func diffLines(c *ui.Context, lines []DiffLine, p Palette, max int, preview bool
 		case DiffDel:
 			mark, col = "-", p.Danger
 		}
-		row := ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(Space3).Padding(Space0, panelPad)
+		row := ui.Row().Style(style.Width(style.Fill), style.Align(style.Start), style.Gap(Space3), style.Padding(Space0, panelPad))
 		switch kind {
 		case DiffAdd:
-			row.Background(p.OK.Alpha(0.09))
+
+			row.Style(style.Background(p.OK.Alpha(0.09)))
 		case DiffDel:
-			row.Background(p.Danger.Alpha(0.10))
+
+			row.Style(style.Background(p.Danger.Alpha(0.10)))
 		}
 		row.Children(func() {
-			ui.Text(c, mark).Font(MonoFont).FontSize(TypeControl).TextColor(col).Shrink(0)
+
+			ui.Text(mark).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.NoShrink(true))
 			if line.Text == "" {
-				ui.Text(c, " ").Font(MonoFont).FontSize(TypeControl).TextColor(col).FillWidth()
+
+				ui.Text(" ").Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.Width(style.Fill))
 				return
 			}
-			ui.Text(c, line.Text).Font(MonoFont).FontSize(TypeControl).TextColor(col).FillWidth()
+
+			ui.Text(line.Text).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.Width(style.Fill))
 		})
 	}
 	if omitted := len(lines) - shown; omitted > 0 {
-		ui.Text(c, fmt.Sprintf("… %d more lines", omitted)).FontSize(TypeLabel).TextColor(p.InkMuted).Padding(Space2, panelPad)
+
+		ui.Textf("… %d more lines", omitted).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Padding(Space2, panelPad))
 	}
 }
 
@@ -946,30 +1034,36 @@ func diffFoldHint(folded bool) string {
 
 // permissionCard is the sticky approval block: what fx wants to do, the
 // affected surface, and the scope buttons (once / session / deny).
-func permissionCard(c *ui.Context, h ConversationHost, p Palette, permission *ChatPermission) {
-	ui.Column(c).FillWidth().Padding(Space6, Space7).Gap(Space4).Radius(RadiusControl).Background(p.Surface).BorderWidth(1).BorderColor(p.Warn).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(Space3).Children(func() {
-			signalDot(c, p.Warn, 6)
-			mono(ui.Text(c, "Approval required")).FontSize(TypeLabel).FontWeight(600).LetterSpacing(0.4).TextColor(p.Warn)
+func permissionCard(h ConversationHost, p Palette, permission *ChatPermission) {
+
+	ui.Column().Style(style.Width(style.Fill), style.Padding(Space6, Space7), style.Gap(Space4), style.Radius(RadiusControl), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Warn)).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(Space3)).Children(func() {
+			signalDot(p.Warn, 6)
+
+			mono(ui.Text("Approval required")).Style(style.FontSize(TypeLabel), style.FontWeight(600), style.LetterSpacing(0.4), style.TextColor(p.Warn))
 		})
-		ui.Text(c, permission.Title).FontSize(TypeTitle).TextColor(p.Ink)
+
+		ui.Text(permission.Title).Style(style.FontSize(TypeTitle), style.TextColor(p.Ink))
+
 		if permission.Detail != "" {
-			ui.Scroll(c).FillWidth().MaxHeight(100).Children(func() {
+			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(100)).Children(func() {
 				// The detail is fx's raw input for the call: usually JSON.
 				// It reads as the same data grid the transcript uses, so an
 				// approval and the tool row it belongs to speak one language.
 				if lines, ok := formatJSON(permission.Detail); ok {
 					lines, _ = capJSONLines(lines, 40)
-					jsonText(c, lines, p).FillWidth()
+					jsonText(lines, p).Style(style.Width(style.Fill))
 					return
 				}
-				ui.Text(c, permission.Detail).FontSize(TypeControl).TextColor(p.InkMuted).Selectable()
+
+				ui.Text(permission.Detail).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted)).Selectable()
 			})
 		}
-		ui.Row(c).FillWidth().Gap(Space4).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Gap(Space4)).Children(func() {
+
 			for _, option := range permission.Options {
 				option := option
-				ui.Button(c, option.Name).FontSize(TypeControl).Padding(Space3, Space5).Disabled(h.Stopping).OnClick(func() {
+				ui.Button(option.Name).Style(style.FontSize(TypeControl), style.Padding(Space3, Space5)).Disabled(h.Stopping).OnClick(func() {
 					if h.ChoosePermission != nil {
 						h.ChoosePermission(permission.ID, option.ID)
 					}
@@ -995,23 +1089,27 @@ func thinkingPending(h ConversationHost) bool {
 	return true
 }
 
-func conversationMessage(c *ui.Context, state *ConversationState, m ChatMessage, p Palette, changed func()) {
+func conversationMessage(state *ConversationState, m ChatMessage, p Palette) {
+	c := ui.Current()
 	switch m.Role {
 	case "user":
-		ui.Column(c).FillWidth().AlignItems(ui.End).Gap(Space3).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Align(style.End), style.Gap(Space3)).Children(func() {
 			// What was sent with the words, so a message written to go with a
 			// screenshot still reads as that message weeks later.
 			for _, name := range m.Images {
-				ui.Row(c).MaxWidth(600).Padding(Space3, Space6).Radius(RadiusPill).Background(p.SurfaceHi).
-					AlignItems(ui.Center).Gap(Space3).Children(func() {
-					ui.Icon(c, IconImage).FontSize(IconSmall).TextColor(p.InkMuted)
-					ui.Text(c, name).FontSize(TypeInput).TextColor(p.InkMuted).SingleLine()
+
+				ui.Row().Style(style.MaxWidth(600), style.Padding(Space3, Space6), style.Radius(RadiusPill), style.Background(p.SurfaceHi), style.Align(style.Center), style.Gap(Space3)).Children(func() {
+
+					ui.Icon(IconImage).Style(style.FontSize(IconSmall), style.TextColor(p.InkMuted))
+
+					ui.Text(name).Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted), style.SingleLine(true))
 				})
 			}
-			ui.Text(c, m.Text).Selectable().FontSize(ContentBody).TextColor(p.Ink).MaxWidth(600).Padding(Space5, Space7).Radius(RadiusBubble).Background(p.SurfaceHi)
+
+			ui.Text(m.Text).Selectable().Style(style.FontSize(ContentBody), style.TextColor(p.Ink), style.MaxWidth(600), style.Padding(Space5, Space7), style.Radius(RadiusBubble), style.Background(p.SurfaceHi))
 		})
 	case "tool":
-		expanded := state.Expanded[m.ID]
+		expanded := ui.NewSignal(state.Expanded[m.ID])
 		label := m.Title
 		if label == "" {
 			label = "Tool activity"
@@ -1048,21 +1146,30 @@ func conversationMessage(c *ui.Context, state *ConversationState, m ChatMessage,
 				}
 			}
 		}
-		ui.Column(c).FillWidth().Gap(Space3).Children(func() {
-			ui.ButtonBase(c).Label(fmt.Sprintf("%s — %s", label, toolStateLabel(m.Status))).FillWidth().Padding(Space3, Space5).Gap(Space4).Radius(RadiusChip).
-				Background(p.Sunken).BorderWidth(1).BorderColor(p.Hairline).OnClick(func() { state.Expanded[m.ID] = !expanded }).Children(func() {
+		ui.Column().Style(style.Width(style.Fill), style.Gap(Space3)).Children(func() {
+
+			ui.ButtonBase().Label(fmt.Sprintf("%s — %s", label, toolStateLabel(m.Status))).Style(style.Width(style.Fill), style.Padding(Space3, Space5), style.Gap(Space4), style.Radius(RadiusChip), style.Background(p.Sunken), style.BorderWidth(1), style.BorderColor(p.Hairline)).OnClick(func() {
+				state.Expanded[m.ID] = !expanded.Peek()
+				expanded.Set(state.Expanded[m.ID])
+			}).Children(func() {
 				// The chevron is the disclosure: it has to say which way the
 				// payload is folded.
-				chevron := ui.Icon(c, IconChevron).FontSize(IconCompact).TextColor(p.InkFaint)
-				if expanded {
-					chevron.Rotate(90)
-				}
-				mono(ui.Text(c, "❯")).FontSize(TypeLabel).TextColor(p.Accent)
-				ui.Text(c, label).FontSize(TypeInput).TextColor(p.Ink).SingleLine()
-				ui.Box(c).Grow(1)
-				signalDot(c, stateCol, 5)
+
+				ui.Icon(IconChevron).Style(style.FontSize(IconCompact), style.TextColor(p.InkFaint), style.Rotate(func() float32 {
+					if expanded.Get() {
+						return 90
+					}
+					return 0
+				}))
+
+				mono(ui.Text("❯")).Style(style.FontSize(TypeLabel), style.TextColor(p.Accent))
+
+				ui.Text(label).Style(style.FontSize(TypeInput), style.TextColor(p.Ink), style.SingleLine(true))
+				ui.Box().Style(style.Grow(1))
+				signalDot(stateCol, 5)
 				if stateText != "" {
-					mono(ui.Text(c, stateText)).FontSize(TypeBadge).TextColor(stateCol)
+
+					mono(ui.Text(stateText)).Style(style.FontSize(TypeBadge), style.TextColor(stateCol))
 				}
 				if m.Diff != nil {
 					add, del, exact := diffCounts(m.Diff)
@@ -1073,43 +1180,48 @@ func conversationMessage(c *ui.Context, state *ConversationState, m ChatMessage,
 							summary += " partial"
 						}
 					}
-					mono(ui.Text(c, summary)).FontSize(TypeBadge).TextColor(p.InkFaint)
+
+					mono(ui.Text(summary)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkFaint))
 				}
 			})
 			// The diff is the exception to "tool output starts collapsed":
 			// the change is what the user came to review, so it renders by
 			// default and only the raw output waits behind the toggle.
 			if m.Diff != nil {
-				diffBlock(c, state, m, p)
+				diffBlock(state, m, p)
 			}
-			if expanded {
-				toolOutput(c, state, m, p)
-			}
+			ui.Show(expanded.Get, func() { toolOutput(state, m, p) })
 		})
 	case "notice":
-		ui.Text(c, m.Text).FontSize(TypeInput).TextColor(p.InkMuted).Selectable()
+
+		ui.Text(m.Text).Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted)).Selectable()
 	default:
-		ui.Row(c).AlignItems(ui.Center).Gap(Space3).Children(func() {
-			signalDot(c, p.Accent, 6)
-			strongText(c, "fx", p.InkStrong)
+		ui.Row().Style(style.Align(style.Center), style.Gap(Space3)).Children(func() {
+			signalDot(p.Accent, 6)
+			strongText("fx", p.InkStrong)
 		})
 		if m.Done {
-			markdown.View(c, m.Text, &state.Markdown).FillWidth()
+			markdown.View(m.Text, &state.Markdown).Style(style.Width(style.Fill))
 		} else {
-			markdown.Stream(c, m.Text, &state.Markdown).FillWidth()
+			markdown.Stream(m.Text, m.Done, &state.Markdown).Style(style.Width(style.Fill))
 		}
 		if m.Done && m.Text != "" {
-			services := c.Services()
-			copied := state.isCopied(m.ID)
-			label := "Copy response"
-			if copied {
-				label = "Copied"
+
+			copied := ui.NewSignal(false)
+			label := func() string {
+				if copied.Get() {
+					return "Copied"
+				}
+				return "Copy response"
 			}
-			ui.Row(c).FillWidth().Children(func() {
-				ui.Button(c, label).Label(label).FontSize(TypeLabel).BorderWidth(0).Background(p.Window).TextColor(p.InkMuted).Padding(Space2, Space0).OnClick(func() {
-					services.WriteClipboard(m.Text)
-					state.setCopied(m.ID, true, changed)
-					time.AfterFunc(copyFeedbackDuration, func() { state.setCopied(m.ID, false, changed) })
+			ui.Row().Style(style.Width(style.Fill)).Children(func() {
+				cancel := func() {}
+				ui.OnCleanup(func() { cancel() })
+				ui.Button(label).Label(label).Style(style.FontSize(TypeLabel), style.BorderWidth(0), style.Background(p.Window), style.TextColor(p.InkMuted), style.Padding(Space2, Space0)).OnClick(func() {
+					c.Clipboard().SetText(m.Text)
+					copied.Set(true)
+					cancel()
+					cancel = c.After(copyFeedbackDuration, func() { copied.Set(false) })
 				})
 			})
 		}

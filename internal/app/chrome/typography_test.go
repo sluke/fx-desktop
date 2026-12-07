@@ -4,6 +4,7 @@ import (
 	"image"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -11,15 +12,18 @@ import (
 // the ink width of each line: the first is the element under test, the
 // second the workhorse face, the third the display face. Comparing the
 // rendered ink is the only way to see which face an element really used.
-func inkWidths(t *testing.T, label string, first func(c *ui.Context)) []int {
+func inkWidths(t *testing.T, label string, first func()) []int {
 	t.Helper()
-	ts := ui.NewTester(func(c *ui.Context) {
-		ApplyTheme(c, "light")
+	ts := ui.NewTester(func() {
+		c := ui.Current()
+		ApplyTheme("light")
 		p := palette(c.Theme())
-		ui.Column(c).Children(func() {
-			first(c)
-			ui.Text(c, label).Font(MonoFont).FontSize(13).FontWeight(600).TextColor(p.InkStrong)
-			ui.Text(c, label).Font(SansFont).FontSize(13).FontWeight(600).TextColor(p.InkStrong)
+		ui.Column().Children(func() {
+			first()
+
+			ui.Text(label).Style(s.Font(MonoFont), s.FontSize(13), s.FontWeight(600), s.TextColor(p.InkStrong))
+
+			ui.Text(label).Style(s.Font(SansFont), s.FontSize(13), s.FontWeight(600), s.TextColor(p.InkStrong))
 		})
 	}, 600, 200)
 	ts.SetDark(false)
@@ -78,8 +82,9 @@ func inkWidths(t *testing.T, label string, first func(c *ui.Context)) []int {
 // face is there to prevent.
 func TestSheetTitleKeepsTheBodyFace(t *testing.T) {
 	label := "Workspace tools"
-	got := inkWidths(t, label, func(c *ui.Context) {
-		sheetTitle(c, label, palette(c.Theme()).InkStrong)
+	got := inkWidths(t, label, func() {
+		c := ui.Current()
+		sheetTitle(label, palette(c.Theme()).InkStrong)
 	})
 	wantWorkhorseFace(t, "sheet title", got)
 }
@@ -87,8 +92,9 @@ func TestSheetTitleKeepsTheBodyFace(t *testing.T) {
 // The toolbar belongs to the workbench, not to the display headings.
 func TestWindowTitleKeepsTheBodyFace(t *testing.T) {
 	label := "fx — VC"
-	got := inkWidths(t, label, func(c *ui.Context) {
-		windowTitle(c, label, palette(c.Theme()).InkStrong)
+	got := inkWidths(t, label, func() {
+		c := ui.Current()
+		windowTitle(label, palette(c.Theme()).InkStrong)
 	})
 	wantWorkhorseFace(t, "window title", got)
 }
@@ -101,7 +107,7 @@ func TestProviderChoicesShareOneSize(t *testing.T) {
 	h.Appearance = "light"
 	h.Actions.ManageWorkspace = noop
 	sh.Tools = ManagementState{Open: true, Page: "Account"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.SetDark(false)
 	ts.Frame()
 	var size float32
@@ -188,7 +194,7 @@ func TestTextAreasFollowTheInputTypeScale(t *testing.T) {
 			h.Appearance = "light"
 			h.Actions.ManageWorkspace = noop
 			sh.Tools = ManagementState{Open: true, Page: tc.page, Transport: "http"}
-			ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 800, 1100)
+			ts := ui.NewTester(func() { Frame(h) }, float32(800), float32(1100))
 			ts.SetDark(false)
 			ts.Frame()
 			cap, ok := ts.Find(tc.caption)
@@ -200,10 +206,10 @@ func TestTextAreasFollowTheInputTypeScale(t *testing.T) {
 			// The reference renders in its own frame: the sheet draws a
 			// scrim over the window behind it, and that veil darkens the
 			// page underneath enough to pollute an ink scan.
-			ref := ui.NewTester(func(c *ui.Context) {
-				ApplyTheme(c, "light")
-				ui.Column(c).Padding(20).Children(func() {
-					ui.TextArea(c, new(string)).Label("ref-area").Placeholder(tc.line).Lines(1, 3).FillWidth().FontSize(12)
+			ref := ui.NewTester(func() {
+				ApplyTheme("light")
+				ui.Column().Style(s.Padding(20)).Children(func() {
+					ui.TextArea(ui.NewSignal("")).Placeholder(tc.line).Lines(1, 3).Label("ref-area").Style(s.Width(s.Fill), s.FontSize(12))
 				})
 			}, 800, 200)
 			ref.SetDark(false)

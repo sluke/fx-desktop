@@ -3,6 +3,7 @@ package chrome
 import (
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/workspace"
@@ -220,7 +221,7 @@ func acceptMention(state *ConversationState, h ConversationHost, file MentionFil
 // while it is open. It reports whether the key was the picker's, so Enter
 // inserts the file it offers instead of sending a message that names one
 // halfway.
-func mentionKey(state *ConversationState, h ConversationHost, k ui.TextKey) bool {
+func mentionKey(state *ConversationState, h ConversationHost, k ui.TextKey, accept func(MentionFile)) bool {
 	if !state.MentionOpen || k.Mods != 0 {
 		return false
 	}
@@ -242,10 +243,7 @@ func mentionKey(state *ConversationState, h ConversationHost, k ui.TextKey) bool
 		if !ok {
 			return false
 		}
-		acceptMention(state, h, file)
-		// The editor still holds the draft as it was: hand it the completed
-		// text, which is what the bound value now says too.
-		k.SetText(state.Draft)
+		accept(file)
 		return true
 	}
 	return false
@@ -254,7 +252,7 @@ func mentionKey(state *ConversationState, h ConversationHost, k ui.TextKey) bool
 // followMention keeps the picker on the mention the field's caret is in. The
 // caret can only be read while its own pass builds the field, so this runs
 // there, right after the field is built and its text published.
-func followMention(state *ConversationState, h ConversationHost, field ui.Element) {
+func followMention(state *ConversationState, h ConversationHost, field *ui.TextAreaElement) {
 	query, start, end, ok := mentionAtCaret(state, textCaret(field))
 	if !ok || !h.CanMention {
 		// Leaving the mention forgets a dismissal: it was about that token.
@@ -284,7 +282,7 @@ func followMention(state *ConversationState, h ConversationHost, field ui.Elemen
 
 // textCaret is where the caret sits in a text input, in runes. The second
 // offset is the caret; the first is the other end of a selection.
-func textCaret(field ui.Element) int {
+func textCaret(field *ui.TextAreaElement) int {
 	_, end := field.TextSelection()
 	return end
 }
@@ -293,7 +291,7 @@ func textCaret(field ui.Element) int {
 // It opens inside the composer, under the field it completes: the mention is
 // read from that field's caret, and a caret is only readable during the pass
 // that builds the field.
-func mentionPicker(c *ui.Context, state *ConversationState, h ConversationHost, p Palette) {
+func mentionPicker(state *ConversationState, h ConversationHost, p Palette, accept func(MentionFile)) {
 	if !state.MentionOpen {
 		return
 	}
@@ -303,34 +301,44 @@ func mentionPicker(c *ui.Context, state *ConversationState, h ConversationHost, 
 		active = min(max(state.MentionActive, 0), len(rows)-1)
 	}
 	state.MentionActive = active
-	ui.Column(c).FillWidth().Radius(RadiusControl).Background(p.Surface).BorderWidth(1).BorderColor(p.Hairline).Clip().
+
+	ui.Column().Style(s.Width(s.Fill), s.Radius(RadiusControl), s.Background(p.Surface), s.BorderWidth(1), s.BorderColor(p.Hairline), s.Overflow(s.Clip)).
 		Children(func() {
-			ui.Row(c).FillWidth().Padding(Space4, Space5).AlignItems(ui.Center).Gap(Space4).Children(func() {
-				mono(ui.Text(c, "Files")).FontSize(TypeLabel).FontWeight(500).TextColor(p.InkStrong).SingleLine()
-				ui.Box(c).Grow(1)
+			ui.Row().Style(s.Width(s.Fill), s.Padding(Space4, Space5), s.Align(s.Center), s.Gap(Space4)).Children(func() {
+
+				mono(ui.Text("Files")).Style(s.FontSize(TypeLabel), s.FontWeight(500), s.TextColor(p.InkStrong), s.SingleLine(true))
+				ui.Box().Style(s.Grow(1))
+
 				switch {
 				case h.MentionLoading:
-					ui.Text(c, "Reading this project…").FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
+
+					ui.Text("Reading this project…").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true))
 				case h.MentionProblem != "":
-					ui.Text(c, h.MentionProblem).FontSize(TypeLabel).TextColor(p.Warn).SingleLine()
+
+					ui.Text(h.MentionProblem).Style(s.FontSize(TypeLabel), s.TextColor(p.Warn), s.SingleLine(true))
 				case len(rows) > 0:
 					// A count is data, not a keyboard legend: the marked
 					// row below shows what Enter would take.
-					mono(ui.Text(c, itoa(len(rows))+" files")).FontSize(TypeBadge).TextColor(p.InkFaint).SingleLine()
+
+					mono(ui.Text(itoa(len(rows))+" files")).Style(s.FontSize(TypeBadge), s.TextColor(p.InkFaint), s.SingleLine(true))
 				}
 			})
-			ui.Scroll(c).FillWidth().MaxHeight(220).Children(func() {
+			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(220)).Children(func() {
+
 				switch {
 				case len(rows) > 0:
 					for i, file := range rows {
-						mentionRow(c, state, h, p, file, i == active)
+						mentionRow(p, file, i == active, accept)
 					}
 				case h.MentionLoading:
-					ui.Text(c, "Reading this project…").FontSize(TypeInput).TextColor(p.InkMuted).Padding(Space6, Space5)
+
+					ui.Text("Reading this project…").Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted), s.Padding(Space6, Space5))
 				case h.MentionProblem != "":
-					ui.Text(c, h.MentionProblem).FontSize(TypeInput).TextColor(p.InkMuted).Padding(Space6, Space5)
+
+					ui.Text(h.MentionProblem).Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted), s.Padding(Space6, Space5))
 				default:
-					ui.Text(c, "No file matches").FontSize(TypeInput).TextColor(p.InkMuted).Padding(Space6, Space5)
+
+					ui.Text("No file matches").Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted), s.Padding(Space6, Space5))
 				}
 			})
 		})
@@ -338,22 +346,27 @@ func mentionPicker(c *ui.Context, state *ConversationState, h ConversationHost, 
 
 // mentionRow is one file. What the message will say is the path, so the row
 // shows the name it is found by first and the folder it lives in second.
-func mentionRow(c *ui.Context, state *ConversationState, h ConversationHost, p Palette, file MentionFile, active bool) {
-	row := ui.Row(c).Key("mention:"+file.Path).FillWidth().Padding(Space2, Space5).AlignItems(ui.Center).Gap(Space4).
-		OnClick(func() { acceptMention(state, h, file) })
+func mentionRow(p Palette, file MentionFile, active bool, accept func(MentionFile)) {
+	row := ui.Row().Key("mention:"+file.Path).Style(s.Width(s.Fill), s.Padding(Space2, Space5), s.Align(s.Center), s.Gap(Space4)).
+		OnClick(func() { accept(file) })
 	// Only the highlighted mention is lifted; this picker has no hover state.
 	// It still shares the sidebar's one selection surface (T50).
-	stateSurface(row, p, active, false)
+	if active {
+		row.Style(s.Background(p.SurfaceHi))
+	}
 	row.Children(func() {
-		ui.Text(c, file.Name).FontSize(TypeInput).TextColor(p.Ink).SingleLine()
+
+		ui.Text(file.Name).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.SingleLine(true))
 		if file.Dir != "" {
-			ui.Text(c, file.Dir).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
+
+			ui.Text(file.Dir).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true))
 		}
-		ui.Box(c).Grow(1)
+		ui.Box().Style(s.Grow(1))
 		if active {
 			// The return mark sits on the row Enter would take, so the
 			// highlighted row explains the key without a footer sentence.
-			ui.Icon(c, IconReturn).Label("Insert selected file").FontSize(IconCompact).TextColor(p.Accent)
+
+			ui.Icon(IconReturn).Label("Insert selected file").Style(s.FontSize(IconCompact), s.TextColor(p.Accent))
 		}
 	})
 }

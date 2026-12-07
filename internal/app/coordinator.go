@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/app/chrome"
@@ -30,7 +31,8 @@ import (
 // mygo.App.WhenReady. Fields reachable from both sides are guarded by mu;
 // a window's own fields are guarded by its own mutex.
 type Coordinator struct {
-	mu sync.Mutex
+	pickerRefresh, welcomeRefresh, prefsRefresh viewRefresh
+	mu                                          sync.Mutex
 
 	prefs    prefs.Prefs
 	projects *projects.Store
@@ -497,7 +499,7 @@ func (c *Coordinator) refreshFxVersion(path string, generation uint64) bool {
 // UI-owned, unlike the session list and version snapshots.
 func (c *Coordinator) invalidateFxWindows() {
 	for _, w := range []*mygo.Window{c.pickerWin, c.welcomeWin, c.prefsWin} {
-		invalidateWin(w)
+		c.invalidateWin(w)
 	}
 	for _, s := range c.sessionsSnapshot() {
 		s.invalidate()
@@ -925,7 +927,8 @@ func (c *Coordinator) chooseDefaultProjectDir() {
 	c.pickDirectory(c.prefsWin, "Choose default project folder", func(dir string) {
 		c.prefsState.p.DefaultProjectDir = dir
 		if c.prefsWin != nil {
-			c.prefsWin.Invalidate()
+
+			c.prefsRefresh.publish()
 		}
 	})
 }
@@ -946,18 +949,18 @@ func (c *Coordinator) showPicker() {
 		TitleBarStyle:        mygo.TitleBarHidden,
 		TitleBarHeight:       chrome.TitleBarHeight,
 		TrafficLightPosition: windowTrafficLights(),
-		Content:              ui.View(c.pickerView),
+		Content:              ui.View(func() { c.pickerRefresh.mount(c.pickerView) }),
 	})
 	c.pickerWin.OnClosed(func() { c.pickerWin = nil })
 }
 
-func (c *Coordinator) pickerView(ctx *ui.Context) {
+func (c *Coordinator) pickerView() {
 	ver := c.fxVersionSnapshot()
 	sub := "Open a folder to run the fx agent."
 	if ver != "" {
 		sub = ver + " · " + sub
 	}
-	chrome.Frame(ctx, chrome.Host{
+	chrome.Frame(chrome.Host{
 		Appearance:  string(c.prefs.Appearance),
 		Title:       brand.Name + " — Open a project",
 		CenterOnly:  true,
@@ -968,26 +971,30 @@ func (c *Coordinator) pickerView(ctx *ui.Context) {
 		Actions:     c.chromeActions(c.pickerWin),
 		Data:        c.sidebarData("", nil),
 		Shell:       &c.pickerState.shell,
-		Main: func(inner *ui.Context) {
+		Main: func() {
+			inner := ui.Current()
 			lede := "Select a folder to run the fx agent with its own session window and context."
 			if ver != "" {
 				lede = ver + " installed · " + lede
 			}
-			_, height := inner.Size()
-			ui.Scroll(inner).Fill().Children(func() {
-				ui.Column(inner).FillWidth().MinHeight(height-chrome.TitleBarHeight-24).Center().Padding(36, 24).Children(func() {
-					ui.Column(inner).FillWidth().MaxWidth(560).Gap(20).AlignItems(ui.Start).Children(func() {
-						ui.Row(inner).Width(34).Height(34).Center().Radius(chrome.RadiusControl).Background(chrome.SurfaceColor(inner)).BorderWidth(1).BorderColor(chrome.EdgeColor(inner)).Children(func() {
-							ui.Text(inner, brand.Monogram).Font(chrome.MonoFont).FontSize(chrome.TypeTitle).FontWeight(600).TextColor(chrome.InkStrongColor(inner))
+
+			height := inner.Size().Get().Height
+			ui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+
+				ui.Column().Style(style.Width(style.Fill), style.MinHeight(height-chrome.TitleBarHeight-24), style.Align(style.Center), style.Justify(style.Center), style.Padding(36, 24)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(560), style.Gap(20), style.Align(style.Start)).Children(func() {
+						ui.Row().Style(style.Width(34), style.Height(34), style.Align(style.Center), style.Justify(style.Center), style.Radius(chrome.RadiusControl), style.Background(chrome.SurfaceColor()), style.BorderWidth(1), style.BorderColor(chrome.EdgeColor())).Children(func() {
+							ui.Text(brand.Monogram).Style(style.Font(chrome.MonoFont), style.FontSize(chrome.TypeTitle), style.FontWeight(600), style.TextColor(chrome.InkStrongColor()))
 						})
-						ui.Column(inner).FillWidth().Gap(10).Children(func() {
-							ui.Text(inner, "Open a project").Font(chrome.SansFont).FontSize(26).FontWeight(500).LetterSpacing(-0.6).TextColor(chrome.InkStrongColor(inner))
-							ui.Text(inner, lede).FontSize(13).TextColor(chrome.InkMutedColor(inner))
+						ui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+							ui.Text("Open a project").Style(style.Font(chrome.SansFont), style.FontSize(26), style.FontWeight(500), style.LetterSpacing(-0.6), style.TextColor(chrome.InkStrongColor()))
+							ui.Text(lede).Style(style.FontSize(13), style.TextColor(chrome.InkMutedColor()))
 						})
-						chrome.PrimaryButton(inner, "Choose folder…", func() { c.pickFolder(c.pickerWin) })
+						chrome.PrimaryButton("Choose folder…", func() { c.pickFolder(c.pickerWin) })
+
 						if recents := c.recentPaths(); len(recents) > 0 {
-							ui.Text(inner, "Recent projects").Font(chrome.MonoFont).FontSize(9).FontWeight(500).LetterSpacing(0.6).TextColor(chrome.InkMutedColor(inner))
-							chrome.RecentGrid(inner, recents, func(path string) { mygo.App.WhenReady(func() { c.OpenProject(path) }) })
+							ui.Text("Recent projects").Style(style.Font(chrome.MonoFont), style.FontSize(9), style.FontWeight(500), style.LetterSpacing(0.6), style.TextColor(chrome.InkMutedColor()))
+							chrome.RecentGrid(recents, func(path string) { mygo.App.WhenReady(func() { c.OpenProject(path) }) })
 						}
 					})
 				})
@@ -1020,12 +1027,12 @@ func (c *Coordinator) showWelcome() {
 		TitleBarStyle:        mygo.TitleBarHidden,
 		TitleBarHeight:       chrome.TitleBarHeight,
 		TrafficLightPosition: windowTrafficLights(),
-		Content:              ui.View(c.welcomeView),
+		Content:              ui.View(func() { c.welcomeRefresh.mount(c.welcomeView) }),
 	})
 	c.welcomeWin.OnClosed(func() { c.welcomeWin = nil })
 }
 
-func (c *Coordinator) welcomeView(ctx *ui.Context) {
+func (c *Coordinator) welcomeView() {
 	w := &c.welcomeState
 	// A binary that exists but cannot run is a different situation from one
 	// that was never installed, and the screen should say so: the fix is the
@@ -1058,7 +1065,7 @@ func (c *Coordinator) welcomeView(ctx *ui.Context) {
 		headline = "Repair the fx CLI"
 		body = brokenFxBody(c.fxUnrunnableSnapshot(), fxbin.Overridden())
 	}
-	chrome.Frame(ctx, chrome.Host{
+	chrome.Frame(chrome.Host{
 		Appearance:  string(c.prefs.Appearance),
 		Title:       brand.Name + " — Setup",
 		CenterOnly:  true,
@@ -1068,7 +1075,7 @@ func (c *Coordinator) welcomeView(ctx *ui.Context) {
 		Actions:     c.chromeActions(c.welcomeWin),
 		Data:        c.sidebarData("", w),
 		Shell:       &w.shell,
-		Main: func(inner *ui.Context) {
+		Main: func() {
 			label := "Download fx"
 			secondary := []struct {
 				Label   string
@@ -1081,13 +1088,14 @@ func (c *Coordinator) welcomeView(ctx *ui.Context) {
 				label = ""
 				secondary = nil
 			}
-			chrome.CenterSteps(inner, "01 / SETUP", headline, body,
+			chrome.CenterSteps("01 / SETUP", headline, body,
 				steps,
 				label, func() {
 					w.busy = true
 					w.status = "Downloading…"
 					if c.welcomeWin != nil {
-						c.welcomeWin.Invalidate()
+
+						c.welcomeRefresh.publish()
 					}
 					go c.runInstall()
 				},
@@ -1105,7 +1113,8 @@ func (c *Coordinator) runInstall() {
 		if err != nil {
 			c.welcomeState.status = err.Error()
 			if c.welcomeWin != nil {
-				c.welcomeWin.Invalidate()
+
+				c.welcomeRefresh.publish()
 			}
 			return
 		}
@@ -1118,7 +1127,7 @@ func (c *Coordinator) runInstall() {
 		c.welcomeState.status = status
 		if !usable {
 			if c.welcomeWin != nil {
-				c.welcomeWin.Invalidate()
+				c.welcomeRefresh.publish()
 			}
 			return
 		}
@@ -1149,36 +1158,38 @@ func (c *Coordinator) showPreferences() {
 		MinHeight:            480,
 		Width:                520,
 		Height:               560,
-		Content:              ui.View(c.prefsView),
+		Content:              ui.View(func() { c.prefsRefresh.mount(c.prefsView) }),
 	})
 	c.prefsWin.OnClosed(func() { c.prefsWin = nil })
 }
 
-func (c *Coordinator) prefsView(ctx *ui.Context) {
+func (c *Coordinator) prefsView() {
 	p := &c.prefsState.p
-	chrome.Frame(ctx, chrome.Host{
-		// Preview the draft here. Save applies it to the other windows and
-		// the next launch.
-		Appearance: string(p.Appearance),
+	appearance := prefsField(&p.Appearance)
+	reset := ui.NewSignal(uint64(0))
+	chrome.PreferencesFrame(chrome.Host{
 		Title:      "Preferences",
 		CenterOnly: true,
 		StatusLeft: c.centerStatusLeft(),
-
-		Actions: c.chromeActions(c.prefsWin),
-		Shell:   &c.prefsShell,
-		Main: func(inner *ui.Context) {
-			drawPrefs(inner, p, func() { c.chooseDefaultProjectDir() }, func() {
-				c.prefs = mergePrefsDraft(c.prefs, *p)
-				_ = c.prefs.Save()
-				c.invalidateFxWindows()
-				if c.prefsWin != nil {
-					c.prefsWin.Close()
-				}
-			}, func() {
-				*p = c.prefs
+		Actions:    c.chromeActions(c.prefsWin),
+		Shell:      &c.prefsShell,
+		Main: func() {
+			ui.DynamicOn(reset.Get, func(uint64) {
+				drawPrefs(p, appearance, c.chooseDefaultProjectDir, func() {
+					c.prefs = mergePrefsDraft(c.prefs, *p)
+					_ = c.prefs.Save()
+					c.invalidateFxWindows()
+					if c.prefsWin != nil {
+						c.prefsWin.Close()
+					}
+				}, func() {
+					*p = c.prefs
+					appearance.Set(p.Appearance)
+					reset.Update(func(count uint64) uint64 { return count + 1 })
+				})
 			})
 		},
-	})
+	}, appearance)
 }
 
 // mergePrefsDraft applies the Preferences draft to the saved preferences. The
@@ -1193,52 +1204,58 @@ func mergePrefsDraft(saved, draft prefs.Prefs) prefs.Prefs {
 // drawPrefs shares the shell's flat surfaces, compact type and control sizes.
 // Values stay in the draft until Save; Revert restores the saved preferences.
 // Appearance is previewed in this window as soon as it is chosen.
-func drawPrefs(c *ui.Context, p *prefs.Prefs, onChooseFolder, onSave, onRevert func()) {
-	ink, muted := chrome.InkColor(c), chrome.InkMutedColor(c)
-	hairline := chrome.HairlineColor(c)
+func prefsField[T comparable](field *T) *ui.Signal[T] {
+	value := ui.NewSignal(*field)
+	ui.Watch(value.Get, func(next, _ T) { *field = next })
+	return value
+}
+
+func drawPrefs(p *prefs.Prefs, appearance *ui.Signal[prefs.Appearance], onChooseFolder, onSave, onRevert func()) {
+	ink, muted := style.Palette.Text, style.Palette.TextMuted
+	hairline := style.Palette.Border.Alpha(.5)
 	button := func(label string) ui.Element {
-		return ui.Button(c, label).FontSize(12).Height(28).Padding(0, 10).Radius(7).Shrink(0)
+		return ui.Button(label).Style(style.FontSize(chrome.TypeInput), style.Height(28), style.Padding(chrome.Space0, chrome.Space5), style.Radius(chrome.RadiusBubble), style.NoShrink(true))
 	}
 	label := func(name, desc string) {
-		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-			ui.Text(c, name).FontSize(12).TextColor(ink).Wrap()
-			ui.Text(c, desc).FontSize(11).TextColor(muted).Wrap()
+		ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(chrome.Space1)).Children(func() {
+			ui.Text(name).Style(style.FontSize(chrome.TypeInput), style.TextColor(ink))
+			ui.Text(desc).Style(style.FontSize(chrome.TypeControl), style.TextColor(muted))
 		})
 	}
-	ui.Column(c).Fill().Children(func() {
-		ui.Scroll(c).Grow(1).FillWidth().Label("Preferences settings").Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(720).Padding(16, 20).Gap(20).Children(func() {
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		ui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Label("Preferences settings").Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.MaxWidth(720), style.Padding(chrome.Space8, chrome.Space10), style.Gap(chrome.Space10)).Children(func() {
 				group := func(name string, body func()) {
-					c.Key("prefs:" + name)
-					ui.Column(c).FillWidth().Children(func() {
-						ui.Text(c, name).Font(chrome.MonoFont).FontSize(11).FontWeight(600).LetterSpacing(0.3).TextColor(muted).Padding(0, 0, 8, 0)
+
+					ui.Column().Key("prefs:" + name).Style(style.Width(style.Fill)).Children(func() {
+						ui.Text(name).Style(style.Font(chrome.MonoFont), style.FontSize(chrome.TypeControl), style.FontWeight(600), style.LetterSpacing(0.3), style.TextColor(muted), style.Padding(chrome.Space0, chrome.Space0, chrome.Space4, chrome.Space0))
 						body()
 					})
 				}
 				toggle := func(name, desc string, value *bool, last bool) {
-					c.Key(name)
-					row := ui.Row(c).FillWidth().Padding(10, 0).Gap(20).AlignItems(ui.Center)
+					row := ui.Row().Key(name).Style(style.Width(style.Fill), style.Padding(chrome.Space5, chrome.Space0), style.Gap(chrome.Space10), style.Align(style.Center))
 					if !last {
-						row.BorderWidth(0, 0, 1, 0).BorderColor(hairline)
+
+						row.Style(style.BorderWidth(0, 0, 1, 0), style.BorderColor(hairline))
 					}
 					row.Children(func() {
 						label(name, desc)
-						ui.Switch(c, value).Label(name).Shrink(0)
+
+						ui.Switch(prefsField(value), "").Label(name).Style(style.NoShrink(true))
 					})
 				}
 				fieldHeader := func(name, desc string) {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, name).FontSize(12).TextColor(ink).Shrink(0)
-						ui.Text(c, desc).FontSize(11).TextColor(muted).SingleLine().MinWidth(0)
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(chrome.Space4)).Children(func() {
+						ui.Text(name).Style(style.FontSize(chrome.TypeInput), style.TextColor(ink), style.NoShrink(true))
+						ui.Text(desc).Style(style.FontSize(chrome.TypeControl), style.TextColor(muted), style.SingleLine(true), style.MinWidth(0))
 					})
 				}
 				group("General", func() {
-					ui.Column(c).FillWidth().Gap(6).Padding(0, 0, 10, 0).
-						BorderWidth(0, 0, 1, 0).BorderColor(hairline).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Gap(chrome.Space3), style.Padding(chrome.Space0, chrome.Space0, chrome.Space5, chrome.Space0), style.BorderColor(hairline), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 						fieldHeader("Default project folder", "Where the project picker starts")
-						ui.Row(c).FillWidth().Gap(8).Children(func() {
-							ui.TextInput(c, &p.DefaultProjectDir).Label("Project folder path").FontSize(12).
-								Height(28).Padding(5, 8).Grow(1).MinWidth(0)
+						ui.Row().Style(style.Width(style.Fill), style.Gap(chrome.Space4)).Children(func() {
+
+							ui.TextInput(prefsField(&p.DefaultProjectDir)).Label("Project folder path").Style(style.FontSize(chrome.TypeInput), style.Height(28), style.Padding(chrome.Space2, chrome.Space4), style.Grow(1), style.MinWidth(0))
 							if onChooseFolder != nil {
 								button("Choose…").OnClick(onChooseFolder)
 							}
@@ -1249,38 +1266,38 @@ func drawPrefs(c *ui.Context, p *prefs.Prefs, onChooseFolder, onSave, onRevert f
 					toggle("Close window to menu bar", "Hide to the tray instead of quitting", &p.CloseToTray, true)
 				})
 				group("Appearance", func() {
-					ui.Row(c).FillWidth().Padding(chrome.Space5, chrome.Space0).Gap(chrome.Space10).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "Theme").FontSize(chrome.TypeInput).TextColor(ink).Grow(1).MinWidth(0)
-						chrome.AppearanceChoices(c, &p.Appearance)
+					ui.Row().Style(style.Width(style.Fill), style.Padding(chrome.Space5, chrome.Space0), style.Gap(chrome.Space10), style.Align(style.Center)).Children(func() {
+						ui.Text("Theme").Style(style.FontSize(chrome.TypeInput), style.TextColor(ink), style.Grow(1), style.MinWidth(0))
+						chrome.AppearanceChoices(appearance)
 					})
 				})
 				group("Terminal", func() {
-					ui.Column(c).FillWidth().Gap(6).Padding(0, 0, 10, 0).
-						BorderWidth(0, 0, 1, 0).BorderColor(hairline).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Gap(chrome.Space3), style.Padding(chrome.Space0, chrome.Space0, chrome.Space5, chrome.Space0), style.BorderColor(hairline), style.BorderWidth(0, 0, 1, 0)).Children(func() {
 						fieldHeader("Font family", "Command terminals; empty = SF Mono")
-						ui.TextInput(c, &p.FontFamily).Label("Terminal font family").FontSize(12).
-							Height(28).Padding(5, 8).FillWidth()
+
+						ui.TextInput(prefsField(&p.FontFamily)).Label("Terminal font family").Style(style.FontSize(chrome.TypeInput), style.Height(28), style.Padding(chrome.Space2, chrome.Space4), style.Width(style.Fill))
 					})
-					ui.Row(c).FillWidth().Padding(10, 0).Gap(20).AlignItems(ui.Center).Children(func() {
+					ui.Row().Style(style.Width(style.Fill), style.Padding(chrome.Space5, chrome.Space0), style.Gap(chrome.Space10), style.Align(style.Center)).Children(func() {
 						label("Font size", "10–24 pt · new command windows")
-						ui.Row(c).Width(180).Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Slider(c, &p.FontSize, 10, 24).Label("Terminal font size").Grow(1)
-							ui.Text(c, strconv.Itoa(int(p.FontSize+0.5))).FontSize(11).TextColor(muted).Width(20)
+						ui.Row().Style(style.Width(180), style.NoShrink(true), style.Gap(chrome.Space4), style.Align(style.Center)).Children(func() {
+
+							fontSize := prefsField(&p.FontSize)
+							ui.Slider(fontSize, 10, 24).Label("Terminal font size").Style(style.Grow(1))
+							ui.Text(func() string { return strconv.Itoa(int(fontSize.Get() + 0.5)) }).Style(style.FontSize(chrome.TypeControl), style.TextColor(muted), style.Width(20))
 						})
 					})
-					ui.Text(c, "Conversations use the app's font.").FontSize(11).TextColor(muted)
+					ui.Text("Conversations use the app's font.").Style(style.FontSize(chrome.TypeControl), style.TextColor(muted))
 				})
 				group("Updates", func() {
 					toggle("Check on launch", "Look for newer fx releases on launch", &p.CheckUpdatesOnStart, true)
 				})
 			})
 		})
-		ui.Row(c).Shrink(0).FillWidth().Height(52).Padding(0, 20).Gap(8).AlignItems(ui.Center).
-			BorderWidth(1, 0, 0, 0).BorderColor(hairline).Children(func() {
-			ui.Text(c, "Changes apply when saved.").FontSize(11).TextColor(muted)
-			ui.Box(c).Grow(1)
+		ui.Row().Style(style.NoShrink(true), style.Width(style.Fill), style.Height(52), style.Padding(chrome.Space0, chrome.Space10), style.Gap(chrome.Space4), style.Align(style.Center), style.BorderColor(hairline), style.BorderWidth(1, 0, 0, 0)).Children(func() {
+			ui.Text("Changes apply when saved.").Style(style.FontSize(chrome.TypeControl), style.TextColor(muted))
+			ui.Box().Style(style.Grow(1), style.MinWidth(0))
 			button("Revert").OnClick(onRevert)
-			chrome.PrimaryButton(c, "Save", onSave).FontSize(12).Height(28).Padding(0, 14).Radius(7).Shrink(0)
+			ui.PrimaryButton("Save").OnClick(onSave).Style(style.Background(style.Palette.Inverse), style.TextColor(style.Palette.InverseText), style.FontSize(chrome.TypeInput), style.Height(28), style.Padding(chrome.Space0, chrome.Space7), style.Radius(chrome.RadiusBubble), style.NoShrink(true))
 		})
 	})
 }

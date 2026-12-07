@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -297,14 +298,14 @@ func jsonIndent(depth int) int {
 // payload can still be copied the way the raw text could. Indentation and
 // alignment ride on the glyph span that follows them: a text layout trims a
 // run that holds nothing but spaces, and the JSON would lose its shape.
-func jsonText(c *ui.Context, lines []jsonLine, p Palette) ui.Element {
+func jsonText(lines []jsonLine, p Palette) ui.Element {
 	spans := make([]ui.Span, 0, len(lines)*5)
 	pending := ""
-	add := func(s string, col ui.Color, weight int) {
+	add := func(s string, col style.Color, weight int) {
 		if s == "" {
 			return
 		}
-		spans = append(spans, ui.Span{Text: pending + s, Color: col, Weight: weight})
+		spans = append(spans, ui.Span{Text: pending + s, Style: style.Of(style.TextColor(col), style.FontWeight(style.Weight(weight)))})
 		pending = ""
 	}
 	space := func(n int) {
@@ -336,7 +337,7 @@ func jsonText(c *ui.Context, lines []jsonLine, p Palette) ui.Element {
 	if len(spans) == 0 {
 		spans = append(spans, ui.Span{Text: " "})
 	}
-	return ui.RichText(c, spans...).Font(MonoFont).FontSize(jsonSize).Selectable()
+	return ui.Spans(spans).Style(style.Font(MonoFont), style.FontSize(jsonSize)).Selectable()
 }
 
 // capJSONLines keeps the head of a payload and reports what it left out, the

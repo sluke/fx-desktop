@@ -12,6 +12,7 @@ import (
 	"math"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp" // and WebPs
@@ -434,39 +435,43 @@ func humanSize(n int) string { return workspace.HumanSize(n) }
 // they read as part of the message being written rather than as a panel. The
 // row scrolls: how many images a message may carry is fx's business, not a
 // number this view gets to invent.
-func attachmentsRow(c *ui.Context, state *ConversationState, h ConversationHost, p Palette) {
+func attachmentsRow(state *ConversationState, h ConversationHost, p Palette) {
 	if len(state.Attachments) == 0 {
 		return
 	}
-	ui.ScrollHorizontal(c).FillWidth().Shrink(0).Gap(Space3).Children(func() {
+	ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Width(s.Fill), s.NoShrink(true), s.Gap(Space3)).Children(func() {
 		for _, a := range state.Attachments {
-			attachmentChip(c, a, h.RemoveAttachment, p)
+			attachmentChip(a, h.RemoveAttachment, p)
 		}
 	})
 }
 
 // attachmentChip is one image: its picture, what it is, and a way to take it
 // back before it is sent.
-func attachmentChip(c *ui.Context, a Attachment, onRemove func(id uint64), p Palette) {
-	ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(Space3).Padding(Space2, Space3).Radius(RadiusChip).
-		Background(p.SurfaceHi).BorderWidth(1).BorderColor(p.Hairline).
+func attachmentChip(a Attachment, onRemove func(id uint64), p Palette) {
+
+	ui.Row().Style(s.NoShrink(true), s.Align(s.Center), s.Gap(Space3), s.Padding(Space2, Space3), s.Radius(RadiusChip), s.Background(p.SurfaceHi), s.BorderWidth(1), s.BorderColor(p.Hairline)).
 		Tooltip(a.Name + " · " + a.MimeType).
 		Children(func() {
-			thumb := ui.Box(c).Width(26).Height(26).Radius(RadiusControl).Background(p.Window).Clip()
+
+			thumb := ui.Box().Style(s.Width(26), s.Height(26), s.Radius(RadiusControl), s.Background(p.Window), s.Overflow(s.Clip))
 			if a.Preview != nil {
-				thumb.Children(func() { ui.Image(c, a.Preview).Fit(ui.Cover).Fill() })
+				thumb.Children(func() { ui.Image(a.Preview).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill)) })
 			}
-			ui.Column(c).Gap(Space0).Children(func() {
-				mono(ui.Text(c, shortName(a.Name))).FontSize(TypeLabel).TextColor(p.InkStrong).SingleLine()
+			ui.Column().Style(s.Gap(Space0)).Children(func() {
+
+				mono(ui.Text(shortName(a.Name))).Style(s.FontSize(TypeLabel), s.TextColor(p.InkStrong), s.SingleLine(true))
 				detail := a.SizeLabel()
 				if dims := a.Dimensions(); dims != "" {
 					detail = dims + " · " + detail
 				}
-				mono(ui.Text(c, detail)).FontSize(TypeBadge).TextColor(p.InkMuted).SingleLine()
+
+				mono(ui.Text(detail)).Style(s.FontSize(TypeBadge), s.TextColor(p.InkMuted), s.SingleLine(true))
 			})
+
 			if onRemove != nil {
-				ui.Button(c, "✕").Label("Remove image "+a.Name).FontSize(TypeLabel).Padding(Space2, Space3).BorderWidth(0).
-					Background(p.SurfaceHi).TextColor(p.InkMuted).
+
+				ui.Button("✕").Label("Remove image "+a.Name).Style(s.FontSize(TypeLabel), s.Padding(Space2, Space3), s.BorderWidth(0), s.Background(p.SurfaceHi), s.TextColor(p.InkMuted)).
 					OnClick(func() { onRemove(a.ID) })
 			}
 		})

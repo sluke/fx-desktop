@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/history"
@@ -22,13 +23,14 @@ type HistoryState struct {
 	Open, Deleting bool
 	DraftQuery     string
 	ResumeProblem  string
-	List           ui.ListState
+	List           *ui.ListElement[historyRow, any]
 	history.Paging
 	// rowCache is the list's rows as last laid out; see historyRowCache.
 	rowCache historyRowCache
 }
 
 type HistoryHost struct {
+	Close    func()
 	Run      func(action string)
 	Resume   func(id, workspace string)
 	Fork     func(id string)
@@ -178,8 +180,10 @@ func historyDeleteTip(live bool) string {
 	return "Delete saved session"
 }
 
-func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette) {
-	_, height := c.Size()
+func historyDialog(state *HistoryState, h HistoryHost, p Palette) {
+	c := ui.Current()
+
+	height := c.Size().Get().Height
 	run := func(action string) {
 		if h.Run != nil {
 			h.Run(action)
@@ -190,25 +194,41 @@ func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette)
 		now = time.Now()
 	}
 	rows := state.rowsFor(now)
-	sheet(c, &state.Open, p, "Session history", func() {
-		ui.Column(c).FillWidth().Children(func() {
-			ui.Row(c).FillWidth().Padding(Space5, Space7).AlignItems(ui.Center).Children(func() {
-				sheetTitle(c, "Session history", p.InkStrong)
-				ui.Box(c).Grow(1)
-				ui.Button(c, "Close").FontSize(TypeControl).BorderWidth(0).Background(p.Surface).TextColor(p.InkMuted).OnClick(func() { state.Open = false })
+	open := ui.NewSignal(state.Open)
+	ui.Watch(open.Get, func(value, previous bool) {
+		state.Open = value
+		if !value && previous {
+			state.releaseRows()
+			if h.Close != nil {
+				h.Close()
+			}
+		}
+	})
+	drawSheet(open, func() Palette { return p }, "Session history", 0, func(open *ui.Signal[bool]) {
+		ui.Column().Style(s.Width(s.Fill)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Padding(Space5, Space7), s.Align(s.Center)).Children(func() {
+				sheetTitle("Session history", p.InkStrong)
+				ui.Box().Style(s.Grow(1))
+
+				ui.Button("Close").Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted)).OnClick(func() { open.Set(false) })
 			})
-			ui.Column(c).FillWidth().Padding(Space0, Space7, Space5, Space7).Gap(Space4).Children(func() {
-				ui.Row(c).FillWidth().Gap(Space3).Children(func() {
-					ui.TextInput(c, &state.DraftQuery).Label("Search history titles").Placeholder("Search titles…").FontSize(TypeInput).Grow(1).MinWidth(0).OnSubmit(func() { run("search") })
-					ui.Button(c, "Search").FontSize(TypeControl).Disabled(h.Run == nil).OnClick(func() { run("search") })
+			ui.Column().Style(s.Width(s.Fill), s.Padding(Space0, Space7, Space5, Space7), s.Gap(Space4)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(Space3)).Children(func() {
+
+					ui.TextInput(bindFormValue(&state.DraftQuery)).Placeholder("Search titles…").OnSubmit(func() { run("search") }).Label("Search history titles").Style(s.FontSize(TypeInput), s.Grow(1), s.MinWidth(0))
+					ui.Button("Search").Style(s.FontSize(TypeControl)).Disabled(h.Run == nil).OnClick(func() { run("search") })
+
 					if strings.TrimSpace(state.DraftQuery) != "" || state.Query != "" {
-						ui.Button(c, "Clear").Label("Clear history search").FontSize(TypeControl).OnClick(func() { state.DraftQuery = ""; run("search") })
+						ui.Button("Clear").Label("Clear history search").Style(s.FontSize(TypeControl)).OnClick(func() { state.DraftQuery = ""; run("search") })
 					}
 				})
-				ui.RadioGroup(c, func() {
-					ui.Radio(c, &state.All, false, "This workspace").FontSize(TypeControl).OnChange(func() { run("search") })
-					ui.Radio(c, &state.All, true, "All workspaces").FontSize(TypeControl).OnChange(func() { run("search") })
-				}).Row().Gap(Space9).Label("History scope")
+				ui.RadioGroup(func() {
+					choiceAll := bindFormValue(&state.All)
+
+					ui.Radio(choiceAll, false, "This workspace").Style(s.FontSize(TypeControl)).OnChange(func() { run("search") })
+
+					ui.Radio(choiceAll, true, "All workspaces").Style(s.FontSize(TypeControl)).OnChange(func() { run("search") })
+				}).Style(s.Direction(s.Horizontal), s.Gap(Space9)).Label("History scope")
 				text := fmt.Sprintf("%d sessions loaded", len(state.Entries))
 				if len(state.Entries) == 1 {
 					text = "1 session loaded"
@@ -225,22 +245,28 @@ func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette)
 				if state.Deleting {
 					text += " · Deleting…"
 				}
-				mono(ui.Text(c, text)).FontSize(TypeBadge).TextColor(p.InkMuted)
+
+				mono(ui.Text(text)).Style(s.FontSize(TypeBadge), s.TextColor(p.InkMuted))
+
 				if state.Problem != "" {
-					ui.Text(c, state.Problem).FontSize(TypeControl).TextColor(p.Danger).Wrap()
+
+					ui.Text(state.Problem).Style(s.FontSize(TypeControl), s.TextColor(p.Danger))
 				}
+
 				if state.ResumeProblem != "" {
-					ui.Text(c, state.ResumeProblem).FontSize(TypeControl).TextColor(p.Danger).Wrap()
+
+					ui.Text(state.ResumeProblem).Style(s.FontSize(TypeControl), s.TextColor(p.Danger))
 				}
 			})
-			ui.Box(c).Height(1).FillWidth().Background(p.Hairline)
+
+			ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Hairline))
+
 			if len(rows) > 0 {
-				ui.List(c, &state.List, len(rows)).ItemKey(func(i int) any { return historyRowKey(state.Entries, rows[i]) }).
-					Height(min(float32(400), max(float32(100), height-260))).FillWidth().Label("History results").Rows(func(row ui.ListRow) {
-					c := row.Context
-					r := rows[row.Index]
+
+				state.List = ui.List(rows, func(row historyRow) any { return historyRowKey(state.Entries, row) }, func(r historyRow, _ ui.ListRow) {
 					if r.group != "" {
-						ui.Text(c, r.group).FontSize(TypeControl).FontWeight(500).TextColor(p.InkMuted).Padding(Space6, Space7, Space3, Space7)
+
+						ui.Text(r.group).Style(s.FontSize(TypeControl), s.FontWeight(500), s.TextColor(p.InkMuted), s.Padding(Space6, Space7, Space3, Space7))
 						return
 					}
 					e := state.Entries[r.index]
@@ -255,11 +281,12 @@ func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette)
 					// instead, so the same list read as two different
 					// controls. The outer row supplies the inset; the inner
 					// one is the surface that lights up.
-					ui.Row(c).FillWidth().Padding(Space0, Space4).Children(func() {
-						line := ui.Row(c).FillWidth().Padding(Space0, Space3, Space0, Space3).Gap(Space1).AlignItems(ui.Center).Radius(controlRadius).Label("History row " + e.ID)
-						stateSurface(line, p, e.ID == h.ActiveID, line.Hovered())
+					ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, Space4)).Children(func() {
+						line := ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, Space3, Space0, Space3), s.Gap(Space1), s.Align(s.Center), s.Radius(controlRadius)).Label("History row " + e.ID)
+
+						stateSurface(line, p, e.ID == h.ActiveID)
 						line.Children(func() {
-							button := ui.ButtonBase(c).Label("Resume history "+e.ID).Grow(1).MinWidth(0).Padding(Space4, Space0).Gap(Space1).Column().AlignItems(ui.Stretch).Disabled(h.Resume == nil || state.Deleting).OnClick(func() {
+							button := ui.ButtonBase().Label("Resume history "+e.ID).Style(s.Grow(1), s.MinWidth(0), s.Padding(Space4, Space0), s.Gap(Space1), s.Direction(s.Vertical), s.Align(s.Stretch)).Disabled(h.Resume == nil || state.Deleting).OnClick(func() {
 								if h.Resume != nil && !state.Deleting {
 									h.Resume(e.ID, e.Workspace)
 								}
@@ -269,16 +296,21 @@ func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette)
 								// at drawer width: clock icon, 12px title, the
 								// 10px turn count at the right edge, and the
 								// 10px relative time under the title.
-								ui.Row(c).FillWidth().Gap(Space4).AlignItems(ui.Center).Children(func() {
-									ui.Icon(c, IconClock).FontSize(IconMedium).TextColor(p.InkMuted).Shrink(0)
-									ui.Text(c, title).FontSize(TypeInput).TextColor(p.Ink).Grow(1).MinWidth(0).SingleLine()
+								ui.Row().Style(s.Width(s.Fill), s.Gap(Space4), s.Align(s.Center)).Children(func() {
+
+									ui.Icon(IconClock).Style(s.FontSize(IconMedium), s.TextColor(p.InkMuted), s.NoShrink(true))
+
+									ui.Text(title).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 									if e.Turns > 0 {
-										ui.Text(c, itoa(e.Turns)+" turns").FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine().Shrink(0)
+
+										ui.Text(itoa(e.Turns)+" turns").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
 									}
 									if e.ID == h.ActiveID {
-										ui.Text(c, "Current").FontSize(TypeLabel).TextColor(p.InkMuted).Shrink(0)
+
+										ui.Text("Current").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
 									} else if live {
-										ui.Text(c, "Open").FontSize(TypeLabel).TextColor(p.InkMuted).Shrink(0)
+
+										ui.Text("Open").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
 									}
 								})
 								when := ""
@@ -286,19 +318,21 @@ func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette)
 									when = h.Rel(e.UpdatedAtMS)
 								}
 								if when != "" || state.All {
-									ui.Row(c).FillWidth().Gap(Space3).Padding(Space0, Space0, Space0, Space10).Children(func() {
+									ui.Row().Style(s.Width(s.Fill), s.Gap(Space3), s.Padding(Space0, Space0, Space0, Space10)).Children(func() {
 										if when != "" {
-											ui.Text(c, when).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine().Shrink(0)
+
+											ui.Text(when).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
 										}
 										if state.All && e.Workspace != "" {
-											ui.Text(c, e.Workspace).FontSize(TypeLabel).TextColor(p.InkMuted).MinWidth(0).SingleLine().Tooltip(e.Workspace)
+
+											ui.Text(e.Workspace).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.MinWidth(0), s.SingleLine(true)).Tooltip(e.Workspace)
 										}
 									})
 								}
 							})
 							if h.Fork != nil {
-								ui.Button(c, "Fork").Label("Fork saved session "+e.ID).
-									FontSize(TypeControl).Padding(InlinePadY, InlinePadX).Disabled(state.Deleting).
+								ui.Button("Fork").Label("Fork saved session "+e.ID).
+									Style(s.FontSize(TypeControl), s.Padding(InlinePadY, InlinePadX)).Disabled(state.Deleting).
 									OnClick(func() {
 										if !state.Deleting {
 											h.Fork(e.ID)
@@ -306,26 +340,30 @@ func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette)
 									})
 							}
 							if h.Delete != nil {
-								del := ui.Button(c, "").Label("Delete saved session " + e.ID).
-									Tooltip(historyDeleteTip(live)).Width(28).Height(28).Padding(Space0).Radius(RadiusChip).
-									BorderWidth(0).Background(ui.Color{}).Disabled(live || state.Deleting).
+								del := ui.Button("").Label("Delete saved session "+e.ID).
+									Tooltip(historyDeleteTip(live)).Style(s.Width(28), s.Height(28), s.Padding(Space0), s.Radius(RadiusChip), s.BorderWidth(0), s.Background(s.Transparent)).Disabled(live || state.Deleting).
 									OnClick(func() {
 										if h.Delete != nil && !live && !state.Deleting {
 											h.Delete(e.ID, title)
 										}
 									})
-								col := p.InkMuted
-								if del.Hovered() && !live && !state.Deleting {
-									col = p.Danger
-									del.Background(p.Danger.Alpha(0.10))
-								}
+								hovered := ui.NewSignal(false)
+								del.OnHover(hovered.Set)
+								del.Style(s.Hover(s.Background(p.Danger.Alpha(0.10))))
 								del.Children(func() {
-									ui.Icon(c, IconTrash).FontSize(IconLarge).TextColor(col)
+
+									ui.Icon(IconTrash).Style(s.FontSize(IconLarge), s.TextColor(func() s.Color {
+										if hovered.Get() && !live && !state.Deleting {
+											return p.Danger
+										}
+										return p.InkMuted
+									}))
 								})
 							}
 						})
 					})
 				})
+				state.List.Style(s.Height(min(float32(400), max(float32(100), height-260))), s.Width(s.Fill)).Label("History results")
 			} else {
 				message := "No saved sessions."
 				if state.Problem != "" {
@@ -338,32 +376,36 @@ func historyDialog(c *ui.Context, state *HistoryState, h HistoryHost, p Palette)
 						message = "No matches yet."
 					}
 				}
-				ui.Text(c, message).FontSize(TypeInput).TextColor(p.InkMuted).Wrap().Padding(Space12, Space7)
+
+				ui.Text(message).Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted), s.Padding(Space12, Space7))
 			}
-			ui.Row(c).FillWidth().Padding(Space5, Space7).Gap(Space4).AlignItems(ui.Center).BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).Children(func() {
-				ui.Button(c, "Refresh").FontSize(TypeControl).OnClick(func() { run("search") }).Disabled(h.Run == nil || state.Deleting)
+
+			ui.Row().Style(s.Width(s.Fill), s.Padding(Space5, Space7), s.Gap(Space4), s.Align(s.Center), s.BorderColor(p.Hairline), s.BorderWidth(1, 0, 0, 0)).Children(func() {
+				ui.Button("Refresh").Style(s.FontSize(TypeControl)).OnClick(func() { run("search") }).Disabled(h.Run == nil || state.Deleting)
+
 				if h.Clear != nil && state.Query == "" && len(state.Entries) > 0 {
-					clear := ui.Button(c, "Clear all").Label("Clear all session history").
-						Tooltip("Delete saved sessions in this scope").FontSize(TypeControl).
-						BorderWidth(0).Background(p.Surface).TextColor(p.Danger).
+
+					clear := ui.Button("Clear all").Label("Clear all session history").
+						Tooltip("Delete saved sessions in this scope").Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.Danger)).
 						Disabled(state.Deleting).OnClick(func() {
 						if h.Clear != nil && !state.Deleting {
 							h.Clear(state.All)
 						}
 					})
-					if clear.Hovered() && !state.Deleting {
-						clear.Background(p.Danger.Alpha(0.10))
-					}
+
+					clear.Style(s.Hover(s.Background(p.Danger.Alpha(0.10))))
 				}
-				ui.Box(c).Grow(1)
+				ui.Box().Style(s.Grow(1))
+
 				if state.HasMore() || state.Problem != "" {
 					label := "Load more"
 					if state.Problem != "" {
 						label = "Retry"
 					}
-					ui.Button(c, label).Label("Load more history").FontSize(TypeControl).Disabled(state.Busy || state.Deleting || h.Run == nil).OnClick(func() { run("more") })
+					ui.Button(label).Label("Load more history").Style(s.FontSize(TypeControl)).Disabled(state.Busy || state.Deleting || h.Run == nil).OnClick(func() { run("more") })
 				} else if state.Loaded && !state.Busy && !state.Deleting {
-					ui.Text(c, "End of history").FontSize(TypeControl).TextColor(p.InkMuted)
+
+					ui.Text("End of history").Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted))
 				}
 			})
 		})

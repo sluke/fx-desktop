@@ -5,7 +5,7 @@ import (
 	"fx-desktop/internal/prefs"
 
 	"github.com/egoist/mygo/plugins/terminal"
-	"github.com/egoist/mygo/ui"
+	s "github.com/egoist/mygo/style"
 )
 
 // The terminal picks the light or dark palette from the frame theme. Emerald
@@ -21,11 +21,11 @@ func terminalThemes(appearance prefs.Appearance) (light, dark *terminal.Theme) {
 		t.Cursor, t.CursorText, t.SelectionText = t.Foreground, t.Background, t.Foreground
 	}
 	// Keep ANSI colors semantic and readable on a white working surface.
-	light.Palette = [16]ui.Color{
-		ui.Hex("#242424"), ui.Hex("#B33737"), ui.Hex("#28734A"), ui.Hex("#826411"),
-		ui.Hex("#295FAA"), ui.Hex("#87449A"), ui.Hex("#23727D"), ui.Hex("#656565"),
-		ui.Hex("#656565"), ui.Hex("#B33737"), ui.Hex("#28734A"), ui.Hex("#826411"),
-		ui.Hex("#295FAA"), ui.Hex("#87449A"), ui.Hex("#23727D"), ui.Hex("#858585"),
+	light.Palette = [16]s.Color{
+		s.Hex("#242424"), s.Hex("#B33737"), s.Hex("#28734A"), s.Hex("#826411"),
+		s.Hex("#295FAA"), s.Hex("#87449A"), s.Hex("#23727D"), s.Hex("#656565"),
+		s.Hex("#656565"), s.Hex("#B33737"), s.Hex("#28734A"), s.Hex("#826411"),
+		s.Hex("#295FAA"), s.Hex("#87449A"), s.Hex("#23727D"), s.Hex("#858585"),
 	}
 	if appearance == prefs.AppearanceEmerald {
 		dark.Palette = chrome.EmeraldTerminalANSI()

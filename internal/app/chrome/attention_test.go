@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -93,7 +94,7 @@ func TestSortSessionSummariesTieBreaksOnRecencyThenWorkspace(t *testing.T) {
 func TestAttentionColorsAreDistinct(t *testing.T) {
 	for _, theme := range []*ui.Theme{ui.LightTheme(), ui.DarkTheme()} {
 		p := palette(theme)
-		seen := map[ui.Color]Attention{}
+		seen := map[s.Color]Attention{}
 		for _, a := range []Attention{AttentionNeedsApproval, AttentionErrored, AttentionDoneUnreviewed, AttentionWorking} {
 			color := attentionColor(p, a)
 			if prev, dup := seen[color]; dup {

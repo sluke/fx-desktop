@@ -45,7 +45,7 @@ func TestExpandedToolOutputIsFramedAndCapped(t *testing.T) {
 			Done:   true,
 		}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 900)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(900))
 	ts.Frame()
 	if ts.HasText("… 180 more lines") {
 		t.Fatal("the payload was capped before the tool call was opened")

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fx-desktop/internal/workspace"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -508,7 +509,7 @@ func TestClassifyUnifiedDiffCapsLongDiffs(t *testing.T) {
 	for i := 0; i < maxReviewDiffLines+7; i++ {
 		sb.WriteString("+line\n")
 	}
-	lines, omitted := classifyUnifiedDiff(sb.String())
+	lines, omitted := workspace.ClassifyUnifiedDiff(sb.String())
 	if len(lines) != maxReviewDiffLines {
 		t.Fatalf("read %d lines, want the cap %d", len(lines), maxReviewDiffLines)
 	}
@@ -532,8 +533,8 @@ func TestDiffLineKind(t *testing.T) {
 		{"", "context"},
 	}
 	for _, tc := range tests {
-		if got := diffLineKind(tc.line); got != tc.want {
-			t.Errorf("diffLineKind(%q) = %q, want %q", tc.line, got, tc.want)
+		if got := workspace.UnifiedLineKind(tc.line); got != tc.want {
+			t.Errorf("workspace.UnifiedLineKind(%q) = %q, want %q", tc.line, got, tc.want)
 		}
 	}
 }

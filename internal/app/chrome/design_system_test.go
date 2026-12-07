@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -229,7 +230,37 @@ func dsResolvedValue(s string) (int, bool) {
 	return 0, false
 }
 
-func dsBuildChain(top *ast.CallExpr, path string, src []byte, fset *token.FileSet) *dsChain {
+func (ch *dsChain) record(name string, call *ast.CallExpr, src []byte, fset *token.FileSet) {
+	ch.methods[name] = true
+	ch.lines[name] = fset.Position(call.Pos()).Line
+	ch.positions[name] = call.Pos()
+	ch.lits[name] = append(ch.lits[name], dsNumericArgs(call.Args, fset)...)
+	ch.args[name] = append(ch.args[name], dsArgTexts(call.Args, src, fset)...)
+	ch.argLines[name] = append(ch.argLines[name], dsArgLines(call.Args, fset)...)
+}
+
+// dsStyleAttrs follows attribute bundles and state overlays. Functions inside
+// attribute values are visited separately so computed layout remains checked.
+func dsStyleAttrs(args []ast.Expr, styleName string, visit func(string, *ast.CallExpr)) {
+	for _, arg := range args {
+		call, ok := arg.(*ast.CallExpr)
+		if !ok {
+			continue
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			continue
+		}
+		module, ok := sel.X.(*ast.Ident)
+		if !ok || module.Name != styleName {
+			continue
+		}
+		visit(sel.Sel.Name, call)
+		dsStyleAttrs(call.Args, styleName, visit)
+	}
+}
+
+func dsBuildChain(top *ast.CallExpr, path, styleName string, src []byte, fset *token.FileSet) *dsChain {
 	ch := &dsChain{
 		file:      filepath.Base(path),
 		methods:   map[string]bool{},
@@ -259,17 +290,17 @@ func dsBuildChain(top *ast.CallExpr, path string, src []byte, fset *token.FileSe
 			continue
 		}
 		name := sel.Sel.Name
-		ch.methods[name] = true
-		ch.lines[name] = fset.Position(cur.Pos()).Line
-		ch.positions[name] = cur.Pos()
-		ch.lits[name] = dsNumericArgs(cur.Args, fset)
-		ch.args[name] = dsArgTexts(cur.Args, src, fset)
-		ch.argLines[name] = dsArgLines(cur.Args, fset)
+		ch.record(name, cur, src, fset)
+		if name == "Style" {
+			dsStyleAttrs(cur.Args, styleName, func(name string, attr *ast.CallExpr) {
+				ch.record(name, attr, src, fset)
+			})
+		}
 		if inner, ok := sel.X.(*ast.CallExpr); ok {
 			cur = inner
 			continue
 		}
-		if id, ok := sel.X.(*ast.Ident); ok && id.Name == "ui" {
+		if id, ok := sel.X.(*ast.Ident); ok && (id.Name == "ui" || id.Name == styleName) {
 			ch.root = name
 			ch.rootArgs = ch.args[name]
 		}
@@ -305,7 +336,7 @@ func dsContainerDirection(e ast.Expr) string {
 			switch sel.Sel.Name {
 			case "Row", "ScrollHorizontal":
 				return "row"
-			case "Column", "Scroll":
+			case "Column", "Scroll", "ScrollView":
 				return "column"
 			}
 			return ""
@@ -334,6 +365,25 @@ func dsParseFile(t *testing.T, path string) ([]*dsChain, func(token.Pos) string,
 	if err != nil {
 		t.Fatal(err)
 	}
+	styleName := "style"
+	for _, imported := range file.Imports {
+		if imported.Path.Value == `"github.com/egoist/mygo/style"` && imported.Name != nil {
+			styleName = imported.Name.Name
+		}
+	}
+	attributes := map[*ast.CallExpr]bool{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Style" {
+				dsStyleAttrs(call.Args, styleName, func(name string, attr *ast.CallExpr) {
+					if !dsColorCtor[name] {
+						attributes[attr] = true
+					}
+				})
+			}
+		}
+		return true
+	})
 	receiver := map[ast.Expr]*ast.CallExpr{}
 	ast.Inspect(file, func(n ast.Node) bool {
 		if c, ok := n.(*ast.CallExpr); ok {
@@ -376,7 +426,9 @@ func dsParseFile(t *testing.T, path string) ([]*dsChain, func(token.Pos) string,
 		if _, hasParent := receiver[c]; hasParent {
 			return true // not the outermost call of this chain
 		}
-		chains = append(chains, dsBuildChain(c, path, src, fset))
+		if !attributes[c] {
+			chains = append(chains, dsBuildChain(c, path, styleName, src, fset))
+		}
 		return true
 	})
 	var scopes []dsAxisScope
@@ -481,8 +533,8 @@ func dsCheckChain(ch *dsChain, condAt func(token.Pos) string) []dsFinding {
 	}
 	if dsButtonRoots[ch.root] && ch.methods["OnClick"] {
 		caption := ""
-		if len(ch.rootArgs) > 1 {
-			caption = strings.Trim(ch.rootArgs[1], `"`)
+		if len(ch.rootArgs) > 0 {
+			caption = strings.Trim(ch.rootArgs[0], `"`)
 		}
 		if (ch.root == "ButtonBase" || caption == "") && !ch.methods["Label"] {
 			add("DS-08", ch.root, "可点击控件既无可见文案也无 Label，无法被无障碍与测试定位", ch.lines[ch.root])
@@ -769,7 +821,7 @@ func TestDesignSystemBreakpoints(t *testing.T) {
 			h, sh := testHost()
 			h.Appearance = "light"
 			views[view](&h, sh)
-			ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, size.w, size.h)
+			ts := ui.NewTester(func() { Frame(h) }, float32(size.w), float32(size.h))
 			ts.SetDark(false)
 			ts.Frame()
 			seen := map[string]bool{}
@@ -847,13 +899,14 @@ func TestDesignSystemHighSeverityIsZero(t *testing.T) {
 // the AST gate catches the literal, this test catches the rendered result.
 func TestStateSurfaceUsesTheOneSelectionColor(t *testing.T) {
 	var p Palette
-	ts := ui.NewTester(func(c *ui.Context) {
+	ts := ui.NewTester(func() {
+		c := ui.Current()
 		p = palette(c.Theme())
-		ui.Column(c).Children(func() {
-			active := ui.Row(c).Label("probe active row").Width(120).Height(20)
-			stateSurface(active, p, true, false)
-			idle := ui.Row(c).Label("probe idle row").Width(120).Height(20)
-			stateSurface(idle, p, false, false)
+		ui.Column().Children(func() {
+			active := ui.Row().Label("probe active row").Style(style.Width(120), style.Height(20))
+			stateSurface(active, p, true)
+			idle := ui.Row().Label("probe idle row").Style(style.Width(120), style.Height(20))
+			stateSurface(idle, p, false)
 		})
 	}, 200, 80)
 	ts.SetDark(false)

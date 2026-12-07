@@ -2,8 +2,6 @@ package chrome
 
 import (
 	"testing"
-
-	"github.com/egoist/mygo/ui"
 )
 
 // The stop square and the send arrow sit side by side in the composer. One
@@ -12,7 +10,7 @@ import (
 func TestComposerStopAndSendButtonsLineUp(t *testing.T) {
 	state := ConversationState{Draft: "follow up"}
 	h := ConversationHost{Ready: true, Busy: true}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 1000, 620)
+	ts, publish := testPublishedConversation(&state, &h, float32(1000), float32(620))
 	ts.Frame()
 	stop, ok := ts.Find("Stop response")
 	if !ok {
@@ -29,7 +27,7 @@ func TestComposerStopAndSendButtonsLineUp(t *testing.T) {
 		t.Fatalf("the two buttons do not line up: %.2f vs %.2f", stop.Y, send.Y)
 	}
 	h.Thought = "working"
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Stop response")
 	mustNotHave(t, ts, "Send message")
 }

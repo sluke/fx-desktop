@@ -23,7 +23,7 @@ func TestFileRailBrowsesWorkspace(t *testing.T) {
 		{Name: "README.md", Path: "README.md", Abs: "/p/proj/README.md"},
 	}}
 
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	mustHave(t, ts, "src", "main.go", "README.md")
 
@@ -69,7 +69,7 @@ func TestFileRailWithoutWorkspace(t *testing.T) {
 	h.Conversation = true
 	h.Data.ProjectPath = ""
 
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	if _, ok := ts.Find("Refresh files"); ok {
 		t.Fatal("a window without a workspace offered the file browser")
@@ -94,7 +94,7 @@ func TestInspectorFileRowContextMenu(t *testing.T) {
 		{Name: "main.go", Path: "src/main.go", Abs: "/p/proj/src/main.go"},
 	}}
 
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 
 	if err := ts.RightClick("/p/proj/src/main.go"); err != nil {

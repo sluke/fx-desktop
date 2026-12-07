@@ -14,7 +14,7 @@ func TestAdvancedSettingsAppliesEffortFastAndUltraAsOneBatch(t *testing.T) {
 		Ready: true, Effort: "low", Fast: false, Ultra: false,
 		SetAdvanced: func(e string, f, u bool) { effort, fast, ultra = e, f, u },
 	}
-	ts := ui.NewTester(func(c *ui.Context) { advancedSettings(c, &state, h, palette(c.Theme())) }, 520, 420)
+	ts := ui.NewTester(func() { c := ui.Current(); advancedSettings(&state, h, palette(c.Theme())) }, float32(520), float32(420))
 	ts.Frame()
 	mustHave(t, ts, "Reasoning and speed", "Reasoning effort", "Fast mode", "Ultra mode")
 	if err := ts.Click("Apply"); err != nil {
@@ -31,7 +31,7 @@ func TestAdvancedSettingsAppliesEffortFastAndUltraAsOneBatch(t *testing.T) {
 func TestAdvancedSettingsShowsModelRejectionWithoutClosing(t *testing.T) {
 	state := ConversationState{AdvancedOpen: true, AdvancedEffort: "auto"}
 	h := ConversationHost{Ready: true, AdvancedProblem: "model does not support fast mode", SetAdvanced: func(string, bool, bool) {}}
-	ts := ui.NewTester(func(c *ui.Context) { advancedSettings(c, &state, h, palette(c.Theme())) }, 520, 420)
+	ts := ui.NewTester(func() { c := ui.Current(); advancedSettings(&state, h, palette(c.Theme())) }, float32(520), float32(420))
 	ts.Frame()
 	mustHave(t, ts, "model does not support fast mode")
 }

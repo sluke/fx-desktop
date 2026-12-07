@@ -140,7 +140,7 @@ func TestComposerSendsAttachments(t *testing.T) {
 		RemoveAttachment: func(id uint64) { removed = append(removed, id) },
 		Send:             func(_ string, a []Attachment) bool { sent = a; return true },
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 600)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(600))
 	mustHave(t, ts, "one.png", "two.png", "8×8", "Attach image")
 
 	if err := ts.Click("Remove image one.png"); err != nil {
@@ -174,7 +174,7 @@ func TestComposerHoldsImagesWhileATurnRuns(t *testing.T) {
 	calls := 0
 	h := ConversationHost{Ready: true, Busy: true, CanSteer: true, CanAttach: true,
 		Send: func(string, []Attachment) bool { calls++; return true }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 1000, 600)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(1000), float32(600))
 	// The status strip states the fact; no caption under the composer
 	// explains the keys a second time.
 	mustHave(t, ts, "Working… · images wait for the next turn", "shot.png")
@@ -193,7 +193,7 @@ func TestComposerHoldsImagesWhileATurnRuns(t *testing.T) {
 func TestComposerShowsWhyAnImageWasRefused(t *testing.T) {
 	state := ConversationState{AttachError: "huge.png is 6.0 MB; fx takes up to 5.0 MB per image"}
 	h := ConversationHost{Ready: true, CanAttach: true, Send: func(string, []Attachment) bool { return true }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 500)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(500))
 	mustHave(t, ts, "huge.png is 6.0 MB; fx takes up to 5.0 MB per image")
 }
 
@@ -202,11 +202,11 @@ func TestComposerShowsWhyAnImageWasRefused(t *testing.T) {
 func TestComposerAdvertisesImagesOnlyWhenFxCanTakeThem(t *testing.T) {
 	state := ConversationState{}
 	h := ConversationHost{Ready: true, PickImage: func() {}, Send: func(string, []Attachment) bool { return true }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 500)
+	ts, publish := testPublishedConversation(&state, &h, float32(900), float32(500))
 	mustNotHave(t, ts, "Attach image")
 
 	h.CanAttach = true
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Attach image")
 }
 
@@ -217,7 +217,7 @@ func TestTranscriptRecordsWhatWasSentWithAMessage(t *testing.T) {
 	h := ConversationHost{Ready: true, Messages: []ChatMessage{
 		{ID: 1, Role: "user", Text: "does this look right?", Images: []string{"shot.png"}, Done: true},
 	}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 500)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(500))
 	mustHave(t, ts, "shot.png", "does this look right?")
 }
 
@@ -246,6 +246,6 @@ func TestPaletteOffersImageRowsOnlyWhereTheyWork(t *testing.T) {
 	sh.PaletteOpen = true
 	h.Actions.AttachImage = noop
 	h.Actions.PasteImage = noop
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Attach image…", "Paste image", "⇧⌘V")
 }

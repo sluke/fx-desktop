@@ -4,11 +4,12 @@ import (
 	"math"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func contrast(a, b ui.Color) float64 {
-	luminance := func(c ui.Color) float64 {
+func contrast(a, b s.Color) float64 {
+	luminance := func(c s.Color) float64 {
 		channel := func(v uint8) float64 {
 			n := float64(v) / 255
 			if n <= 0.04045 {
@@ -28,8 +29,8 @@ func contrast(a, b ui.Color) float64 {
 func TestPaletteTextContrast(t *testing.T) {
 	for _, theme := range []*ui.Theme{ui.LightTheme(), ui.DarkTheme()} {
 		p := palette(theme)
-		for _, surface := range []ui.Color{p.Window, p.Surface, p.SurfaceHi} {
-			for name, ink := range map[string]ui.Color{"primary": p.Ink, "strong": p.InkStrong, "secondary": p.InkMuted, "warn": p.Warn} {
+		for _, surface := range []s.Color{p.Window, p.Surface, p.SurfaceHi} {
+			for name, ink := range map[string]s.Color{"primary": p.Ink, "strong": p.InkStrong, "secondary": p.InkMuted, "warn": p.Warn} {
 				if ratio := contrast(ink, surface); ratio < 4.5 {
 					t.Errorf("dark=%v %s text contrast %.2f <4.5", theme.Dark, name, ratio)
 				}
@@ -50,37 +51,38 @@ func TestPaletteTextContrast(t *testing.T) {
 func TestAppearanceOverridesAndReturnsToSystem(t *testing.T) {
 	h, _ := testHost()
 	var dark bool
-	var bg, accent ui.Color
-	h.Main = func(c *ui.Context) {
+	var bg, accent s.Color
+	h.Main = func() {
+		c := ui.Current()
 		dark = c.Theme().Dark
-		bg, accent = c.Theme().Background, AccentColor(c)
-		ui.Text(c, "Work surface")
+		bg, accent = c.Theme().Background, AccentColor()
+		ui.Text("Work surface")
 	}
 	h.Appearance = "dark"
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	if !dark || bg != palette(ui.DarkTheme()).Window {
 		t.Fatal("explicit dark appearance was not applied to content")
 	}
 	h.Appearance = "light"
 	ts.SetDark(true)
-	ts.Frame()
+	publish()
 	if dark || bg != palette(ui.LightTheme()).Window {
 		t.Fatal("explicit light must override a dark system")
 	}
 	h.Appearance = "emerald"
 	ts.SetDark(false)
-	ts.Frame()
+	publish()
 	if !dark || bg != emeraldPalette.Window || accent != emeraldPalette.Accent {
 		t.Fatal("Emerald must override a light system")
 	}
 	h.Appearance = "system"
+	publish()
 	ts.SetDark(true)
-	ts.Frame()
 	if !dark {
 		t.Fatal("returning to System must follow the OS, not the previous override")
 	}
 	ts.SetDark(false)
-	ts.Frame()
+	publish()
 	if dark {
 		t.Fatal("System must follow a later OS change")
 	}
@@ -88,8 +90,8 @@ func TestAppearanceOverridesAndReturnsToSystem(t *testing.T) {
 
 func TestEmeraldPaletteContrast(t *testing.T) {
 	p := emeraldPalette
-	for _, surface := range []ui.Color{p.Window, p.Surface, p.SurfaceHi, p.Sunken, p.AccentSoft} {
-		for name, ink := range map[string]ui.Color{
+	for _, surface := range []s.Color{p.Window, p.Surface, p.SurfaceHi, p.Sunken, p.AccentSoft} {
+		for name, ink := range map[string]s.Color{
 			"primary": p.Ink, "strong": p.InkStrong, "secondary": p.InkMuted,
 			"accent": p.Accent, "warning": p.Warn, "danger": p.Danger,
 			"success": p.OK, "signature": p.Purple,
@@ -102,7 +104,7 @@ func TestEmeraldPaletteContrast(t *testing.T) {
 			t.Errorf("control contrast %.2f against %v", ratio, surface)
 		}
 	}
-	for _, pair := range [][2]ui.Color{
+	for _, pair := range [][2]s.Color{
 		{p.OnInk, p.Ink}, {p.OnAccent, p.Accent}, {p.OnAccent, p.AccentHover},
 		{p.TermText, p.TermBG}, {p.TermDim, p.TermBG}, {p.TermText, p.SurfaceHi},
 	} {
@@ -115,7 +117,7 @@ func TestEmeraldPaletteContrast(t *testing.T) {
 func TestNarrowShellKeepsWorkspaceAndPrimaryControlsVisible(t *testing.T) {
 	h, _ := testHost()
 	h.Agent.Permission = "full-access"
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 480)
+	ts := ui.NewTester(func() { Frame(h) }, float32(720), float32(480))
 	for _, label := range []string{"TERMINALVIEW", "New Session", "Settings", "Elapsed"} {
 		r, ok := ts.Find(label)
 		if !ok || r.X < 0 || r.Y < 0 || r.X+r.W > 720.5 || r.Y+r.H > 480.5 {

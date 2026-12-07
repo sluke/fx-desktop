@@ -20,10 +20,10 @@ func TestNarrowConversationAllSettingsRetainsEveryOption(t *testing.T) {
 			state := ConversationState{Draft: "keep my draft"}
 			var got [][2]string
 			h := ConversationHost{Ready: true, Configs: overflowConfigs(), Modes: fixtureModes(), Mode: "ask", SetConfig: func(id, value string) { got = append(got, [2]string{id, value}) }}
-			ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 360, 700)
+			ts, publish := testPublishedConversation(&state, &h, float32(360), float32(700))
 			ts.Frame()
 			state.ConfigListOpen = true
-			ts.Frame()
+			publish()
 			for _, label := range []string{"Configure Provider", "Configure Model", "Configure Reasoning effort", "Configure Ultrafast"} {
 				if _, ok := ts.Find(label); !ok {
 					t.Errorf("all settings lost %s", label)
@@ -55,7 +55,7 @@ func TestWorkspaceEntryKeepsRoomDuringResizeAndRun(t *testing.T) {
 			t.Run(fmt.Sprintf("width=%d/busy=%v", width, busy), func(t *testing.T) {
 				state := ConversationState{Draft: "Hello"}
 				h := ConversationHost{Ready: true, Busy: busy, CanSteer: true, Configs: overflowConfigs(), Modes: fixtureModes(), Mode: "ask", SwitchWorkspace: func() {}}
-				ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, width, 700)
+				ts := ui.NewTester(func() { Conversation(&state, h) }, float32(width), float32(700))
 				ts.Frame()
 				ts.Frame()
 				labels := []string{"Switch workspace", "Send message"}
@@ -84,25 +84,25 @@ func TestAllSettingsClosesAndRespectsLiveCapabilityChanges(t *testing.T) {
 	state := ConversationState{}
 	calls := 0
 	h := ConversationHost{Ready: true, Configs: overflowConfigs(), SetConfig: func(string, string) { calls++ }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 420, 700)
+	ts, publish := testPublishedConversation(&state, &h, float32(420), float32(700))
 	state.ConfigListOpen = true
-	ts.Frame()
+	publish()
 	ts.Key(0, ui.KeyEscape)
 	if state.ConfigListOpen {
 		t.Fatal("Escape did not close settings")
 	}
 	state.ConfigListOpen = true
-	ts.Frame()
+	publish()
 	_ = ts.Click("Configure Reasoning effort")
 	h.ConfigChanging = true
-	ts.Frame()
+	publish()
 	_ = ts.Click("High")
 	if calls != 0 {
 		t.Fatal("config changed while waiting for fx")
 	}
 	h.ConfigChanging = false
 	h.Configs = nil
-	ts.Frame()
+	publish()
 	if state.ConfigOpen != "" || state.ConfigListOpen {
 		t.Fatal("vanished capability left settings open")
 	}

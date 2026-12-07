@@ -24,7 +24,7 @@ func TestToolRowShowsStateAndDuration(t *testing.T) {
 				Started: now.Add(-900 * time.Millisecond)},
 		},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 1000, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(1000), float32(700))
 	ts.Frame()
 	if !ts.HasText("1.2s") {
 		t.Fatalf("the finished call does not say how long it took: %v", ts.Texts())

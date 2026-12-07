@@ -18,7 +18,7 @@ func TestSidebarHistoryLimitsAndCollapsesRecentSessions(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		h.Data.Saved = append(h.Data.Saved, SavedSession{ID: fmt.Sprint(i), Title: fmt.Sprintf("History item %02d", i)})
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	for i := 0; i < 5; i++ {
 		mustHave(t, ts, fmt.Sprintf("History item %02d", i))
 	}
@@ -42,7 +42,7 @@ func TestHistoryBrowserSearchScopeResumeAndPagination(t *testing.T) {
 	sh.History = HistoryState{Open: true, Paging: history.Paging{Loaded: true, Entries: []HistorySession{{ID: "one", Title: "First conversation", Workspace: "/other", UpdatedAtMS: time.Now().UnixMilli()}}}}
 	var action, id, path string
 	h.History = HistoryHost{Run: func(a string) { action = a }, Resume: func(i, p string) { id, path = i, p }, ActiveID: "one"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 560)
+	ts, publish := testPublishedHost(&h, float32(720), float32(560))
 	mustHave(t, ts, "Today", "Current", "First conversation")
 	if err := ts.Click("Search history titles"); err != nil {
 		t.Fatal(err)
@@ -63,14 +63,14 @@ func TestHistoryBrowserSearchScopeResumeAndPagination(t *testing.T) {
 		t.Fatal("load more did not request next page")
 	}
 	sh.History.Busy = true
-	ts.Frame()
+	publish()
 	action = ""
 	_ = ts.Click("Load more history")
 	if action != "" {
 		t.Fatal("busy history dispatched duplicate page")
 	}
 	sh.History.Busy = false
-	ts.Frame()
+	publish()
 	_ = ts.Click("Resume history one")
 	if id != "one" || path != "/other" {
 		t.Fatalf("resume lost owning workspace: %q %q", id, path)
@@ -87,12 +87,13 @@ func TestHistoryEmptyAndPartialSearchStatesFitMinimumWindow(t *testing.T) {
 		h.Data.Saved = nil
 		h.Actions.OpenHistory = func() { sh.History = HistoryState{Open: true, Paging: history.Paging{Loaded: true, Exhausted: true}} }
 		h.History.Run = func(string) {}
-		ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 480)
+		ts, publish := testPublishedHost(&h, float32(720), float32(480))
 		ts.SetDark(dark)
-		ts.Frame()
+		publish()
 		if err := ts.Click("View all session history"); err != nil {
 			t.Fatal(err)
 		}
+		publish()
 		mustHave(t, ts, "No saved sessions.", "End of history")
 		for _, label := range []string{"Session history", "Refresh", "Close", "Search history titles"} {
 			r, ok := ts.Find(label)
@@ -102,14 +103,14 @@ func TestHistoryEmptyAndPartialSearchStatesFitMinimumWindow(t *testing.T) {
 		}
 		sh.History.Query = "missing"
 		sh.History.Exhausted = false
-		ts.Frame()
+		publish()
 		mustHave(t, ts, "No matches yet.")
 		mustNotHaveToken(t, ts, "No matching titles.", "End of history")
 		sh.History.Exhausted = true
-		ts.Frame()
+		publish()
 		mustHave(t, ts, "No matching titles.")
 		sh.History.Problem = "Unable to read history"
-		ts.Frame()
+		publish()
 		mustHave(t, ts, "Unable to read history", "Could not load history.", "Retry")
 	}
 }
@@ -133,7 +134,7 @@ func TestHistoryRowsDeleteLiveAndClearAll(t *testing.T) {
 		ActiveID: "live",
 		Live:     map[string]bool{"live": true},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 560)
+	ts, publish := testPublishedHost(&h, float32(720), float32(560))
 	mustHave(t, ts, "Current", "Open", "First conversation", "Open conversation")
 	if err := ts.Click("Resume history one"); err != nil {
 		t.Fatal(err)
@@ -160,20 +161,20 @@ func TestHistoryRowsDeleteLiveAndClearAll(t *testing.T) {
 	}
 	cleared = false
 	sh.History.All = true
-	ts.Frame()
+	publish()
 	_ = ts.Click("Clear all session history")
 	if !cleared || !clearAll {
 		t.Fatalf("workspace-wide clear lost the scope: %v %v", cleared, clearAll)
 	}
 
 	sh.History.Query = "First"
-	ts.Frame()
+	publish()
 	if _, ok := ts.Find("Clear all session history"); ok {
 		t.Fatal("clear all was offered while search filtered the list")
 	}
 	sh.History.Query = ""
 	sh.History.Deleting = true
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Deleting…")
 	cleared = false
 	deletedID = ""
@@ -201,7 +202,7 @@ func TestHistoryDeleteControlsFitMinimumWindow(t *testing.T) {
 			ActiveID: "one",
 			Live:     map[string]bool{"one": true},
 		}
-		ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 480)
+		ts := ui.NewTester(func() { Frame(h) }, float32(720), float32(480))
 		ts.SetDark(dark)
 		ts.Frame()
 		for _, label := range []string{"Delete saved session one", "Clear all session history"} {
@@ -233,7 +234,7 @@ func TestHistoryDateGroupsAndVirtualizedLongList(t *testing.T) {
 		sh.History.Entries = append(sh.History.Entries, HistorySession{ID: fmt.Sprint(i), Title: fmt.Sprintf("Conversation %04d", i), UpdatedAtMS: now.UnixMilli() - int64(i)*60000})
 	}
 	h.History.Now = now
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	count := 0
 	for _, label := range ts.Texts() {
@@ -270,12 +271,13 @@ func TestHistoryRowsMatchTheSidebarRowStyle(t *testing.T) {
 		Now:      now,
 		Rel:      func(int64) string { return "5m ago" },
 	}
-	ts := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Children(func() {
-			Frame(c, h)
+	ts := ui.NewTester(func() {
+		c := ui.Current()
+		ui.Column().Children(func() {
+			Frame(h)
 			// The reference row is the sidebar's own history row.
 			p := palette(c.Theme())
-			sidebarRow(c, p, IconClock, "ref title", "9 turns", false, nil)
+			sidebarRow(p, IconClock, "ref title", "9 turns", false, nil)
 		})
 	}, 720, 560)
 	ts.SetDark(false)
@@ -340,8 +342,9 @@ func TestHistorySelectedRowMatchesTheSidebarSelection(t *testing.T) {
 		Rel:      func(int64) string { return "5m ago" },
 	}
 	var p Palette
-	ts := ui.NewTester(func(c *ui.Context) {
-		Frame(c, h)
+	ts := ui.NewTester(func() {
+		c := ui.Current()
+		Frame(h)
 		p = palette(c.Theme())
 	}, 720, 560)
 	ts.SetDark(false)

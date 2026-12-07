@@ -174,19 +174,6 @@ func validUTF8Prefix(s string) string {
 	return s
 }
 
-// splitDiffLines splits on \n and drops the single trailing empty line a final
-// newline produces, so "a\n" and "a" compare equal.
-func splitDiffLines(s string) []string {
-	if s == "" {
-		return nil
-	}
-	lines := strings.Split(s, "\n")
-	if n := len(lines); n > 0 && lines[n-1] == "" {
-		lines = lines[:n-1]
-	}
-	return lines
-}
-
 // lcsDiff is the classic dynamic-programming LCS over lines: walk both
 // sequences, emit a context line when they agree and otherwise emit the side
 // the table says moves the comparison forward.
@@ -243,20 +230,17 @@ func ClassifyUnifiedDiff(text string) ([]DiffLine, int) {
 	if text == "" {
 		return nil, 0
 	}
-	raw := splitDiffLines(text)
-	omitted := 0
-	if len(raw) > MaxUnifiedDiffLines {
-		omitted = len(raw) - MaxUnifiedDiffLines
-		raw = raw[:MaxUnifiedDiffLines]
-	}
-	out := make([]DiffLine, 0, len(raw))
+	// Count separators without allocating a slice for input beyond the display cap.
+	total := 1 + strings.Count(strings.TrimSuffix(text, "\n"), "\n")
+	visible := min(total, MaxUnifiedDiffLines)
+	out := make([]DiffLine, 0, visible)
 	// oldLeft and newLeft are the lines the current hunk still owes, read
 	// from its @@ header. Inside a hunk the first character alone decides the
 	// kind: a removed line whose text starts with "--" (an SQL comment, a
 	// Markdown rule) reads "---…" and is still a deletion, not a file header.
 	oldLeft, newLeft := 0, 0
-	for _, line := range raw {
-		line = strings.TrimRight(line, "\r")
+	for line := range strings.Lines(text) {
+		line = strings.TrimRight(strings.TrimSuffix(line, "\n"), "\r")
 		kind := UnifiedLineKind(line)
 		switch {
 		case oldLeft > 0 || newLeft > 0:
@@ -283,8 +267,11 @@ func ClassifyUnifiedDiff(text string) ([]DiffLine, int) {
 			oldLeft, newLeft = hunkLineCounts(line)
 		}
 		out = append(out, DiffLine{Kind: kind, Text: line})
+		if len(out) == visible {
+			break
+		}
 	}
-	return out, omitted
+	return out, total - visible
 }
 
 // hunkLineCounts reads "@@ -a,b +c,d @@": b old lines and d new lines follow.

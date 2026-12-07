@@ -8,11 +8,27 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// The workspace publishes new conversation snapshots on the UI loop.
+func testPublishedConversation(state *ConversationState, h *ConversationHost, width, height float32) (*ui.Tester, func()) {
+	revision := ui.NewSignal(uint64(0))
+	snapshot := *h
+	tester := ui.NewTester(func() {
+		ui.DynamicOn(revision.Get, func(uint64) { Conversation(state, snapshot) })
+	}, width, height)
+	tester.Frame()
+	return tester, func() {
+		snapshot = *h
+		revision.Update(func(value uint64) uint64 { return value + 1 })
+		tester.Frame()
+		tester.Frame()
+	}
+}
+
 func TestConversationEnterSendAndShiftEnter(t *testing.T) {
 	state := ConversationState{}
 	var sent []string
 	h := ConversationHost{Ready: true, Send: func(s string, _ []Attachment) bool { sent = append(sent, s); return true }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 800, 600)
+	ts, publish := testPublishedConversation(&state, &h, float32(800), float32(600))
 	if err := ts.Click("Message fx"); err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +48,7 @@ func TestConversationEnterSendAndShiftEnter(t *testing.T) {
 		t.Fatal("empty or repeated frames submitted a turn")
 	}
 	h.Busy = true
-	ts.Frame()
+	publish()
 	ts.Type("Keep this draft")
 	ts.Key(0, ui.KeyEnter)
 	// Busy is not a closed composer: the message is accepted (the app
@@ -48,7 +64,7 @@ func TestConversationEnterSendAndShiftEnter(t *testing.T) {
 	}
 	h.Busy = false
 	h.ConfigChanging = true
-	ts.Frame()
+	publish()
 	ts.Type("while reconnecting")
 	ts.Key(0, ui.KeyEnter)
 	if len(sent) != 2 || state.Draft != "while reconnecting" {
@@ -63,7 +79,7 @@ func TestConversationRendersMarkdownToolsAndApprovals(t *testing.T) {
 		{ID: 2, Role: "assistant", Text: "## Findings\n\nA **native** conversation.\n\n```go\nfunc main() {}\n```", Done: true},
 		{ID: 3, Role: "tool", Title: "Read main.go", Status: "completed", Text: "package main", Done: true},
 	}, Permission: &ChatPermission{ID: "request-1", Title: "Update a file", Options: []PermissionOption{{ID: "allow_once", Name: "Allow once"}, {ID: "reject_once", Name: "Reject"}}}, ChoosePermission: func(id, option string) { selected = id + ":" + option }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 900)
+	ts, publish := testPublishedConversation(&state, &h, float32(900), float32(900))
 	mustNotHave(t, ts, "Diagnostic details stay outside the conversation")
 	if err := ts.Click("Session notices (1)"); err != nil {
 		t.Fatal(err)
@@ -89,7 +105,7 @@ func TestConversationRendersMarkdownToolsAndApprovals(t *testing.T) {
 	h.Permission = nil
 	h.Busy = false
 	h.Messages = h.Messages[:1]
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "Approval required", "Allow once", "Read main.go")
 }
 
@@ -106,7 +122,7 @@ func TestConversationRendersDiffExpandedAndFolds(t *testing.T) {
 			{Kind: DiffAdd, Text: "text, diff := toolContent(raw)"},
 		}},
 	}}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	mustHave(t, ts, "internal/app/chat.go", "+1", "−1",
 		"func toolContent(raw json.RawMessage) {",
 		"return toolContent(raw)",
@@ -141,7 +157,7 @@ func TestDiffHeaderSeparatesWhatItCounts(t *testing.T) {
 			{Kind: DiffAdd, Text: "text, diff := toolContent(raw)"},
 		}},
 	}}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	plus, ok := ts.Find("+1")
 	if !ok {
 		t.Fatal("the diff header's added count is missing")
@@ -174,7 +190,7 @@ func TestDiffPreviewDoesNotImpersonateExactCounts(t *testing.T) {
 			{Kind: DiffAdd, Text: "two"},
 		}},
 	}}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	mustHave(t, ts, "big.go", "preview", "one", "two")
 	mustNotHaveToken(t, ts, "+2", "−0", "+", "-")
 }
@@ -190,7 +206,7 @@ func TestDiffTruncatedMarksCountsPartial(t *testing.T) {
 			{Kind: DiffAdd, Text: "new"},
 		}},
 	}}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	mustHave(t, ts, "big.go", "+1", "−1", "partial", "old", "new")
 }
 
@@ -200,7 +216,7 @@ func TestConversationComposerKeepsWorkingWhileBusy(t *testing.T) {
 	state := ConversationState{Draft: "one more thing"}
 	sent := 0
 	h := ConversationHost{Ready: true, Busy: true, CanSteer: true, Send: func(string, []Attachment) bool { sent++; return true }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 1000, 600)
+	ts, publish := testPublishedConversation(&state, &h, float32(1000), float32(600))
 	mustHave(t, ts, "Working… · ↵ steers this turn", "Stop response", "Send message")
 	if err := ts.Click("Send message"); err != nil {
 		t.Fatalf("send while busy: %v", err)
@@ -211,17 +227,17 @@ func TestConversationComposerKeepsWorkingWhileBusy(t *testing.T) {
 
 	state.Draft = "one more thing"
 	h.CanSteer = false
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Working… · ↵ queues the next message", "Stop response", "Send message")
 
 	h.Queued = 1
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Working… · next message queued")
 
 	// Every message the composer accepted is in the transcript, so a second
 	// one must not read as if the first had vanished.
 	h.Queued = 3
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Working… · 3 messages queued")
 }
 
@@ -232,7 +248,7 @@ func TestConversationHoldsDraftWhenSessionCannotSend(t *testing.T) {
 	state := ConversationState{Draft: "half-typed thought"}
 	calls := 0
 	h := ConversationHost{Ready: true, ConfigChanging: true, Send: func(string, []Attachment) bool { calls++; return true }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 1000, 600)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(1000), float32(600))
 	ts.Frame()
 	mustHave(t, ts, "Changing setting…")
 	if err := ts.Click("Send message"); err != nil {
@@ -251,7 +267,7 @@ func TestConversationApprovalIsPinnedAboveTranscript(t *testing.T) {
 		Messages:   []ChatMessage{{ID: 1, Role: "user", Text: "Please update the file", Done: true}},
 		Permission: &ChatPermission{ID: "r1", Title: "Update a file", Options: []PermissionOption{{ID: "allow_once", Name: "Allow once"}}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	approval, ok := ts.Find("Approval required")
 	if !ok {
 		t.Fatal("approval card missing")
@@ -277,7 +293,7 @@ func TestConversationDiffKeepsBlankLines(t *testing.T) {
 			{Kind: DiffContext, Text: "three"},
 		}},
 	}}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	one, okOne := ts.Find("one")
 	three, okThree := ts.Find("three")
 	if !okOne || !okThree {
@@ -294,8 +310,8 @@ func TestConversationComposerStaysVisibleInNarrowWindow(t *testing.T) {
 	h.Conversation = true
 	h.Agent.Status = "Running"
 	data := ConversationHost{Ready: true, Model: "provider/model", Messages: []ChatMessage{{ID: 1, Role: "assistant", Text: strings.Repeat("A longer reply with text.\n\n", 80), Done: true}}}
-	h.Main = func(c *ui.Context) { Conversation(c, &state, data) }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 480)
+	h.Main = func() { Conversation(&state, data) }
+	ts := ui.NewTester(func() { Frame(h) }, float32(720), float32(480))
 	for _, label := range []string{"Message fx", "Send message"} {
 		r, ok := ts.Find(label)
 		if !ok || r.X < 248 || r.Y < 52 || r.X+r.W > 720.5 || r.Y+r.H > 456.5 {
@@ -318,19 +334,19 @@ func TestConversationComposerStaysVisibleInNarrowWindow(t *testing.T) {
 func TestConversationShowsThinkingWhileBusy(t *testing.T) {
 	state := ConversationState{}
 	h := ConversationHost{Ready: true, Busy: true, Messages: []ChatMessage{{ID: 1, Role: "user", Text: "Hi", Done: true}}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 800, 600)
+	ts, publish := testPublishedConversation(&state, &h, float32(800), float32(600))
 	mustHave(t, ts, "Thinking…")
 
 	h.Messages = append(h.Messages, ChatMessage{ID: 2, Role: "assistant", Text: "partial", Done: false})
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "Thinking…")
 
 	h.Messages = []ChatMessage{{ID: 1, Role: "user", Text: "Hi", Done: true}, {ID: 3, Role: "tool", Title: "Read main.go", Status: "pending", Done: false}}
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "Thinking…")
 
 	h.Busy = false
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "Thinking…")
 }
 
@@ -338,12 +354,12 @@ func TestConversationShowsThinkingWhileBusy(t *testing.T) {
 // telling the truth about the last action.
 func TestConversationCopyFeedbackResets(t *testing.T) {
 	previous := copyFeedbackDuration
-	copyFeedbackDuration = 20 * time.Millisecond
+	copyFeedbackDuration = 200 * time.Millisecond
 	defer func() { copyFeedbackDuration = previous }()
 
 	state := ConversationState{}
 	h := ConversationHost{Ready: true, Messages: []ChatMessage{{ID: 7, Role: "assistant", Text: "A reply.", Done: true}}, Changed: func() {}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 800, 600)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(800), float32(600))
 	if err := ts.Click("Copy response"); err != nil {
 		t.Fatal(err)
 	}
@@ -351,8 +367,7 @@ func TestConversationCopyFeedbackResets(t *testing.T) {
 	mustHave(t, ts, "Copied")
 	mustNotHave(t, ts, "Copy response")
 
-	time.Sleep(80 * time.Millisecond)
-	ts.Frame()
+	ts.Advance(250 * time.Millisecond)
 	mustHave(t, ts, "Copy response")
 	mustNotHave(t, ts, "Copied")
 }
@@ -364,7 +379,7 @@ func TestConversationCopyFeedbackResets(t *testing.T) {
 func TestConversationSendArrowIsCentered(t *testing.T) {
 	state := ConversationState{Draft: "Hello"} // enabled: an empty draft renders at 35% opacity
 	h := ConversationHost{Ready: true}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 800, 600)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(800), float32(600))
 	rect, ok := ts.Find("Send message")
 	if !ok {
 		t.Fatal("send button not found")
@@ -445,7 +460,7 @@ func fixtureModes() []ModeOption {
 func TestConversationRendersConfigFromData(t *testing.T) {
 	state := ConversationState{}
 	h := ConversationHost{Ready: true, Configs: fixtureConfigs(), Modes: fixtureModes(), Mode: "ask"}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts, publish := testPublishedConversation(&state, &h, float32(900), float32(700))
 	mustHave(t, ts, "gateway", "glm-5.3-flash")
 	mustHave(t, ts, "Ask")
 	mustNotHaveToken(t, ts, "Code", "All session settings")
@@ -455,13 +470,13 @@ func TestConversationRendersConfigFromData(t *testing.T) {
 	// Without the data there is nothing to show, and nothing is invented.
 	h.Configs = nil
 	h.Modes = nil
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "glm-5.3-flash", "gateway")
 
 	// A session whose mode fx did not name still renders its id rather
 	// than a blank segment.
 	h.Modes = []ModeOption{{ID: "ask"}, {ID: "code"}}
-	ts.Frame()
+	publish()
 	mustNotHaveToken(t, ts, "ask", "code")
 }
 
@@ -472,7 +487,8 @@ func TestConversationConfigPickerDispatches(t *testing.T) {
 	var got [][2]string
 	h := ConversationHost{Ready: true, Configs: fixtureConfigs(), Modes: fixtureModes(), Mode: "ask",
 		SetConfig: func(configID, value string) { got = append(got, [2]string{configID, value}) }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
+	ts.Frame()
 	if err := ts.Click("glm-5.3-flash"); err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +519,8 @@ func TestConversationModeDoesNotResendCurrent(t *testing.T) {
 	var got [][2]string
 	h := ConversationHost{Ready: true, Configs: fixtureConfigs(), Modes: fixtureModes(), Mode: "ask",
 		SetConfig: func(configID, value string) { got = append(got, [2]string{configID, value}) }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
+	ts.Frame()
 	if err := ts.Click("Ask"); err != nil {
 		t.Fatal(err)
 	}
@@ -515,6 +532,7 @@ func TestConversationModeDoesNotResendCurrent(t *testing.T) {
 	}
 	got = nil
 	state.ConfigListOpen = true
+	state.refreshConfig()
 	ts.Frame()
 	if err := ts.Click("Configure Session Mode"); err != nil {
 		t.Fatal(err)
@@ -533,7 +551,7 @@ func TestConversationModeDoesNotResendCurrent(t *testing.T) {
 func TestConversationClosesStaleConfigPicker(t *testing.T) {
 	state := ConversationState{ConfigOpen: "model"}
 	h := ConversationHost{Ready: true, Configs: []ConfigOption{{ID: "provider", Name: "Provider", CurrentValue: "gateway"}}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	ts.Frame()
 	if state.ConfigOpen != "" {
 		t.Fatalf("a picker for a vanished option must close, got %q", state.ConfigOpen)
@@ -547,7 +565,7 @@ func TestConversationShowsSignInGuidanceWhenFxCannotAuthenticate(t *testing.T) {
 	state := ConversationState{}
 	signedIn := 0
 	h := ConversationHost{Ready: true, Auth: AuthNotice{Auth: "missing", Help: help}, SignIn: func() { signedIn++ }}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 1000, 700)
+	ts, publish := testPublishedConversation(&state, &h, float32(1000), float32(700))
 	mustHave(t, ts, help, "Sign in with fx…")
 	if err := ts.Click("Sign in with fx…"); err != nil {
 		t.Fatal(err)
@@ -558,7 +576,7 @@ func TestConversationShowsSignInGuidanceWhenFxCannotAuthenticate(t *testing.T) {
 
 	// Signed in: the composer goes back to being only a composer.
 	h.Auth = AuthNotice{Auth: "configured provider", Providers: []string{"magpie"}}
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "Sign in with fx…", help)
 }
 
@@ -597,7 +615,7 @@ func TestConversationStatusIsShownWholeOrNotAtAll(t *testing.T) {
 			}
 			draw := func(width int) (float32, bool) {
 				t.Helper()
-				ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, width, 800)
+				ts := ui.NewTester(func() { Conversation(&state, h) }, float32(width), float32(800))
 				ts.Frame()
 				ts.Frame() // the first frame has no metrics to measure with
 				r, ok := ts.Find(status)
@@ -638,7 +656,7 @@ func TestConversationConfigStripLeavesTheArrowItsRoom(t *testing.T) {
 			state := ConversationState{Draft: "Hello"}
 			h := ConversationHost{Ready: true, Busy: busy, CanSteer: true,
 				Configs: fixtureConfigs(), Modes: fixtureModes(), Mode: "ask"}
-			ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, width, 800)
+			ts := ui.NewTester(func() { Conversation(&state, h) }, float32(width), float32(800))
 			ts.Frame()
 			ts.Frame()
 			strip, ok := ts.Find("Composer options")
@@ -670,7 +688,7 @@ func TestConversationReportsEveryKindOfDraftEdit(t *testing.T) {
 		CanMention:   true,
 		Send:         func(string, []Attachment) bool { return true },
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 800, 600)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(800), float32(600))
 	if err := ts.Click("Message fx"); err != nil {
 		t.Fatal(err)
 	}

@@ -124,36 +124,38 @@ func (s *ProjectWindow) closeHistory() {
 // because the panel's state is replaced each time the panel opens, while the
 // work it started keeps running. App loop only.
 //
-// active names the operation in flight; zero means none. A completion callback
+// active names the operation in flight; nil means none. A completion callback
 // ends only the operation it belongs to, so a callback that outlived its own
 // operation cannot unlock a newer one.
 type historyDeleteGate struct {
-	seq, active uint64
+	active *historyDeleteOperation
 }
 
-func (g *historyDeleteGate) busy() bool { return g.active != 0 }
+// The ticket has nonzero size so distinct live operations have distinct addresses.
+type historyDeleteOperation struct{ _ byte }
+
+func (g *historyDeleteGate) busy() bool { return g.active != nil }
 
 // beginHistoryDelete admits one deletion for this window, or refuses while
 // another is in flight. The returned operation is what must be handed back.
-func (s *ProjectWindow) beginHistoryDelete() (op uint64, ok bool) {
+func (s *ProjectWindow) beginHistoryDelete() (op *historyDeleteOperation, ok bool) {
 	gate := &s.historyDelete
 	if gate.busy() {
-		return 0, false
+		return nil, false
 	}
-	gate.seq++
-	gate.active = gate.seq
+	gate.active = new(historyDeleteOperation)
 	s.shell.History.Deleting = true
 	return gate.active, true
 }
 
 // endHistoryDelete finishes op. It reports false, and changes nothing, when op
 // is not the operation in flight.
-func (s *ProjectWindow) endHistoryDelete(op uint64) bool {
+func (s *ProjectWindow) endHistoryDelete(op *historyDeleteOperation) bool {
 	gate := &s.historyDelete
-	if op == 0 || gate.active != op {
+	if op == nil || gate.active != op {
 		return false
 	}
-	gate.active = 0
+	gate.active = nil
 	s.shell.History.Deleting = false
 	return true
 }
@@ -283,7 +285,7 @@ func (c *Coordinator) startHistoryClear(s *ProjectWindow, all bool) bool {
 // finishHistoryDelete is the one way a deletion that reached the disk ends. It
 // unlocks the window only for its own operation, then refreshes what the
 // deletion may have changed.
-func (c *Coordinator) finishHistoryDelete(s *ProjectWindow, op uint64, title string, err error) {
+func (c *Coordinator) finishHistoryDelete(s *ProjectWindow, op *historyDeleteOperation, title string, err error) {
 	if !s.endHistoryDelete(op) {
 		return
 	}
@@ -297,6 +299,7 @@ func (c *Coordinator) finishHistoryDelete(s *ProjectWindow, op uint64, title str
 
 func (c *Coordinator) sessionHistory(s *ProjectWindow) chrome.HistoryHost {
 	h := chrome.HistoryHost{
+		Close:  s.closeHistory,
 		Run:    func(action string) { mygo.App.WhenReady(func() { c.loadHistory(s, action != "more") }) },
 		Resume: c.sessionManagement(s).Resume,
 		Delete: func(id, title string) { c.deleteHistorySession(s, id, title) },

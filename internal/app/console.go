@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/app/chrome"
@@ -26,7 +27,7 @@ type consoleRun struct {
 	shell         bool
 	interactiveFx bool
 	focusPending  bool
-	input         ui.Handle
+	input         ui.Element
 	exited        bool
 	exit          int
 	// removed is set when the tab was closed. The process may still report
@@ -68,31 +69,34 @@ func (ctl *consoleController) attach(run *consoleRun) *consoleRun {
 	return run
 }
 
-// trimConsoles drops the oldest finished run while the drawer holds more than
+// trim drops the oldest finished runs while the drawer holds more than
 // its limit, keeping live runs and the output the user is currently reading.
 func (ctl *consoleController) trim() {
-	for len(ctl.runs) > consoleRunLimit {
-		drop := -1
-		for i, run := range ctl.runs {
-			if run.exited && run.id != ctl.window.shell.ConsoleRun {
-				drop = i
-				break
-			}
-		}
-		if drop < 0 {
-			return
-		}
-		ctl.removeRun(drop)
+	excess := len(ctl.runs) - consoleRunLimit
+	if excess <= 0 {
+		return
 	}
+	selected := ctl.window.shell.ConsoleRun
+	ctl.runs = slices.DeleteFunc(ctl.runs, func(run *consoleRun) bool {
+		if excess == 0 || !run.exited || run.id == selected {
+			return false
+		}
+		excess--
+		run.close()
+		return true
+	})
 }
 
 func (ctl *consoleController) removeRun(i int) {
-	run := ctl.runs[i]
+	ctl.runs[i].close()
+	ctl.runs = slices.Delete(ctl.runs, i, i+1)
+}
+
+func (run *consoleRun) close() {
 	run.removed = true
 	if run.term != nil {
 		run.term.Close()
 	}
-	ctl.runs = slices.Delete(ctl.runs, i, i+1)
 }
 
 // activeConsole is the run the drawer draws, or nil when the selection points
@@ -106,18 +110,12 @@ func (ctl *consoleController) active() *consoleRun {
 	return nil
 }
 
-// closeConsoles ends every run this window holds. A run's process belongs to
-// the window that showed it: closing the window closes the runs, as closing a
-// command window always did.
 // closeAll ends every run this window holds. A run's process belongs to the
 // window that showed it: closing the window closes the runs, as closing a
 // command window always did.
 func (ctl *consoleController) closeAll() {
 	for _, run := range ctl.runs {
-		run.removed = true
-		if run.term != nil {
-			run.term.Close()
-		}
+		run.close()
 	}
 	ctl.runs = nil
 }
@@ -225,13 +223,13 @@ func (ctl *consoleController) data() chrome.ConsoleData {
 		// The key follows the run, so switching tabs builds a new element
 		// rather than re-binding the one that is there: two terminals are
 		// two views, each with state of its own.
-		d.Body = func(ctx *ui.Context) {
-			ctx.Key(run.id)
-			view := terminal.View(ctx, run.term).Fill()
+		d.Body = func() {
+
+			view := terminal.View(run.term).Key(run.id).Style(s.Width(s.Fill), s.Height(s.Fill))
 			if run.shell || run.interactiveFx {
-				view.Bind(&run.input)
+				view.Ref(&run.input)
 				if run.focusPending {
-					run.input.Focus(ctx)
+					view.AutoFocus()
 					run.focusPending = false
 				}
 			}
@@ -279,7 +277,11 @@ func (c *Coordinator) selectConsole(s *ProjectWindow, id uint64) { s.console.sel
 func (ctl *consoleController) selectRun(id uint64) {
 	ctl.window.shell.ConsoleRun = id
 	if run := ctl.active(); run != nil && (run.shell || run.interactiveFx) {
-		run.focusPending = true
+		if run.input.Valid() {
+			run.input.Focus()
+		} else {
+			run.focusPending = true
+		}
 	}
 	ctl.window.shell.ConsoleOpen = true
 	ctl.window.invalidate()

@@ -391,10 +391,10 @@ func gitDiffLines(res gitCommandResult) ([]workspace.DiffLine, int, bool, error)
 		}
 	}
 	if res.truncated {
-		lines, _ := classifyUnifiedDiff(string(out))
+		lines, _ := workspace.ClassifyUnifiedDiff(string(out))
 		return lines, 0, true, nil
 	}
-	lines, omitted := classifyUnifiedDiff(string(out))
+	lines, omitted := workspace.ClassifyUnifiedDiff(string(out))
 	return lines, omitted, false, nil
 }
 
@@ -422,16 +422,6 @@ func gitIsUntracked(ctx context.Context, dir, path string) (bool, error) {
 	}
 	return true, nil
 }
-
-// classifyUnifiedDiff classifies a unified diff. The classification is a fact
-// about the text, so it lives in the workspace package; this wrapper keeps the
-// app's name for it.
-func classifyUnifiedDiff(text string) ([]workspace.DiffLine, int) {
-	return workspace.ClassifyUnifiedDiff(text)
-}
-
-// diffLineKind classifies one unified-diff line.
-func diffLineKind(line string) string { return workspace.UnifiedLineKind(line) }
 
 // gitBranch reads the branch from the "## main...origin/main" header.
 func gitBranch(head string) string {

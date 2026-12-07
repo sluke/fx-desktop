@@ -1,6 +1,7 @@
 package chrome
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -31,7 +32,7 @@ type ConsoleData struct {
 	Runs []ConsoleRun
 	// Body draws the active run's terminal. The app owns the terminal and
 	// chrome never reaches into it — and a test can hand in a stand-in.
-	Body func(*ui.Context)
+	Body func()
 }
 
 const (
@@ -47,81 +48,111 @@ const (
 // consoleDrawer is the run log: one tab per run over one terminal. It sits at
 // the bottom of the window, below the work it belongs to, and shows only where
 // a window has runs to show.
-func consoleDrawer(c *ui.Context, h Host, sh *ShellState, p Palette) {
-	d := h.Console
-	drawer := ui.Column(c).FillWidth().Background(p.Surface).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline)
-	if sh.ConsoleExpanded {
-		drawer.Grow(1).MinHeight(0)
-	} else {
-		drawer.Shrink(0).Height(consoleHeight)
+func consoleDrawer(h Host, sh *ShellState, p Palette) {
+	consoleDrawerFrom(func() Host { return h }, func() Palette { return p }, sh)
+}
+
+func consoleDrawerFrom(read func() Host, colors func() Palette, sh *ShellState) {
+	expanded := func() bool {
+		read()
+		return sh.ConsoleExpanded
 	}
-	drawer.Children(func() {
-		consoleTabs(c, h, sh, p)
-		ui.Box(c).Grow(1).MinHeight(0).FillWidth().Background(p.TermBG).Children(func() {
-			switch {
-			case len(d.Runs) == 0:
-				emptyState(c, p, IconTerminal, "No runs yet · fx doctor, fx pr and fx login land here")
-			case d.Body != nil:
-				d.Body(c)
-			default:
-				emptyState(c, p, IconTerminal, "This run has no output to show")
+	ui.Column().Style(
+		s.Width(s.Fill), s.MinHeight(0),
+		s.Background(func() s.Color { return colors().Surface }),
+		s.BorderColor(func() s.Color { return colors().Hairline }),
+		s.BorderWidth(1, 0, 0, 0),
+		s.Grow(func() float32 {
+			if expanded() {
+				return 1
 			}
+			return 0
+		}),
+		s.Dynamic(func() s.Attr {
+			if expanded() {
+				return s.Height(s.Auto)
+			}
+			return s.Of(s.NoShrink(true), s.Height(consoleHeight))
+		}),
+	).Children(func() {
+		ui.Dynamic(func() { consoleTabs(read(), sh, colors()) })
+		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Background(func() s.Color { return colors().TermBG })).Children(func() {
+			type terminalKey struct {
+				run            uint64
+				mounted, empty bool
+			}
+			ui.DynamicOn(func() terminalKey {
+				d := read().Console
+				return terminalKey{run: sh.ConsoleRun, mounted: d.Body != nil, empty: len(d.Runs) == 0}
+			}, func(key terminalKey) {
+				switch {
+				case key.empty:
+					emptyState(colors(), IconTerminal, "No runs yet · fx doctor, fx pr and fx login land here")
+				case key.mounted:
+					read().Console.Body()
+				default:
+					emptyState(colors(), IconTerminal, "This run has no output to show")
+				}
+			})
 		})
 	})
 }
 
-func consoleTabs(c *ui.Context, h Host, sh *ShellState, p Palette) {
+func consoleTabs(h Host, sh *ShellState, p Palette) {
 	d := h.Console
-	ui.Row(c).Shrink(0).FillWidth().Height(consoleTabHeight).AlignItems(ui.Center).Gap(Space4).
-		Padding(Space0, Space4).Background(p.Surface).
-		BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).
+
+	ui.Row().Style(s.NoShrink(true), s.Width(s.Fill), s.Height(consoleTabHeight), s.Align(s.Center), s.Gap(Space4), s.Padding(Space0, Space4), s.Background(p.Surface), s.BorderColor(p.Hairline), s.BorderWidth(0, 0, 1, 0)).
 		Children(func() {
 			// Runs scroll rather than shrink: a tab showing three letters of
 			// a command name names nothing.
-			ui.ScrollHorizontal(c).Grow(1).MinWidth(0).Gap(Space2).Children(func() {
+			ui.ScrollView().Style(s.Direction(s.Horizontal), s.Overflow(s.ScrollX), s.Grow(1), s.MinWidth(0), s.Gap(Space2)).Children(func() {
 				for _, run := range d.Runs {
-					consoleTab(c, h, p, run, run.ID == sh.ConsoleRun)
+					consoleTab(h, p, run, run.ID == sh.ConsoleRun)
 				}
 			})
 			// A run's state is on its own tab (coloured, and named), so the
 			// tab strip needs no sentence about what a click would do.
 			if h.Actions.OpenConsoleShell != nil {
-				ui.Button(c, "Shell").Label("Open interactive shell").Tooltip("Open interactive shell").FontSize(TypeControl).Padding(Space1, Space3).BorderWidth(0).Background(p.Surface).TextColor(p.InkMuted).OnClick(h.Actions.OpenConsoleShell)
+
+				ui.Button("Shell").Label("Open interactive shell").Tooltip("Open interactive shell").Style(s.FontSize(TypeControl), s.Padding(Space1, Space3), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted)).OnClick(h.Actions.OpenConsoleShell)
 			}
 			if h.Actions.ToggleConsole != nil {
 				label := "Expand console"
 				if sh.ConsoleExpanded {
 					label = "Restore console"
 				}
-				ui.Button(c, label).FontSize(TypeControl).Padding(Space1, Space3).BorderWidth(0).
-					Background(p.Surface).TextColor(p.InkMuted).OnClick(func() {
+
+				ui.Button(label).Style(s.FontSize(TypeControl), s.Padding(Space1, Space3), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted)).OnClick(func() {
 					sh.ConsoleExpanded = !sh.ConsoleExpanded
+					sh.requestRefresh()
 				})
-				ui.Button(c, "✕").Label("Hide console").Tooltip("Hide console (⌘J)").
-					FontSize(TypeControl).BorderWidth(0).Background(p.Surface).TextColor(p.InkMuted).
-					Padding(Space1, Space3).OnClick(h.Actions.ToggleConsole)
+
+				ui.Button("✕").Label("Hide console").Tooltip("Hide console (⌘J)").
+					Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted), s.Padding(Space1, Space3)).OnClick(h.Actions.ToggleConsole)
 			}
 		})
 }
 
-func consoleTab(c *ui.Context, h Host, p Palette, run ConsoleRun, active bool) {
+func consoleTab(h Host, p Palette, run ConsoleRun, active bool) {
 	bg := p.Surface
 	if active {
 		bg = p.SurfaceHi
 	}
-	c.Key(run.ID)
-	tab := ui.ButtonBase(c).Label(run.Title).Tooltip(consoleRunTooltip(run)).
-		Padding(Space2, Space4).Radius(controlRadius).AlignItems(ui.Center).Gap(Space3).Shrink(0).Background(bg)
+
+	tab := ui.ButtonBase().Key(run.ID).Label(run.Title).Tooltip(consoleRunTooltip(run)).
+		Style(s.Padding(Space2, Space4), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space3), s.NoShrink(true), s.Background(bg))
 	if h.Actions.SelectConsole != nil {
 		tab.OnClick(func() { h.Actions.SelectConsole(run.ID) })
 	}
 	tab.Children(func() {
-		mono(ui.Text(c, run.Title)).FontSize(TypeLabel).TextColor(p.InkStrong).SingleLine()
-		mono(ui.Text(c, consoleRunState(run))).FontSize(TypeBadge).TextColor(consoleRunColor(run, p)).Shrink(0)
+
+		mono(ui.Text(run.Title)).Style(s.FontSize(TypeLabel), s.TextColor(p.InkStrong), s.SingleLine(true))
+
+		mono(ui.Text(consoleRunState(run))).Style(s.FontSize(TypeBadge), s.TextColor(consoleRunColor(run, p)), s.NoShrink(true))
 		if h.Actions.CloseConsoleRun != nil {
-			ui.Button(c, "✕").Label("Close "+run.Title).Tooltip("Close this run").
-				FontSize(TypeLabel).Padding(Space1, Space2).BorderWidth(0).Background(bg).TextColor(p.InkMuted).
+
+			ui.Button("✕").Label("Close "+run.Title).Tooltip("Close this run").
+				Style(s.FontSize(TypeLabel), s.Padding(Space1, Space2), s.BorderWidth(0), s.Background(bg), s.TextColor(p.InkMuted)).
 				OnClick(func() { h.Actions.CloseConsoleRun(run.ID) })
 		}
 	})
@@ -137,7 +168,7 @@ func consoleRunState(run ConsoleRun) string {
 	return "exited " + itoa(run.Exit)
 }
 
-func consoleRunColor(run ConsoleRun, p Palette) ui.Color {
+func consoleRunColor(run ConsoleRun, p Palette) s.Color {
 	switch {
 	case !run.Exited:
 		return p.InkMuted

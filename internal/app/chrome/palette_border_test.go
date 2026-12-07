@@ -16,7 +16,7 @@ func TestPaletteSearchKeepsFlatHairlineOnFocusAndHover(t *testing.T) {
 			t.Run(fmt.Sprintf("dark=%v/scale=%v", dark, scale), func(t *testing.T) {
 				h, sh := testHost()
 				OpenPalette(sh)
-				ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+				ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 				ts.SetDark(dark)
 				ts.SetScale(scale)
 				ts.Frame()
@@ -64,7 +64,7 @@ func TestPaletteSearchKeepsFlatHairlineOnFocusAndHover(t *testing.T) {
 				}
 				check("autofocus")
 				field, _ := ts.Find("Search commands")
-				ts.Move(field.X+field.W/2, field.Y+field.H/2)
+				ts.MoveTo(ui.Point{X: field.X + field.W/2, Y: field.Y + field.H/2})
 				check("hover")
 				ts.Type("doctor")
 				check("typing")

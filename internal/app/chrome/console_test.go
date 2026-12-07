@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -28,8 +29,9 @@ func consoleTestHost(d ConsoleData) (Host, *ShellState) {
 }
 
 func consoleTester(h *Host, sh *ShellState) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		consoleDrawer(c, *h, sh, palette(c.Theme()))
+	return ui.NewTester(func() {
+		c := ui.Current()
+		consoleDrawer(*h, sh, palette(c.Theme()))
 	}, 900, consoleHeight)
 }
 
@@ -41,7 +43,7 @@ func TestConsoleDrawerListsRunsWithTheirExitCodes(t *testing.T) {
 			{ID: 1, Title: "fx doctor", Command: "fx doctor", Exited: true, Exit: 0},
 			{ID: 2, Title: "fx login", Command: "fx login"},
 		},
-		Body: func(c *ui.Context) { ui.Text(c, "CONSOLE-BODY") },
+		Body: func() { ui.Text("CONSOLE-BODY") },
 	})
 	sh.ConsoleRun = 2
 	ts := consoleTester(&h, sh)
@@ -103,12 +105,17 @@ func TestConsoleDrawerSpeaksWhenEmptyAndCanBeHidden(t *testing.T) {
 	h, sh := consoleTestHost(ConsoleData{})
 	hidden := 0
 	h.Actions.ToggleConsole = func() { hidden++ }
-	ts := consoleTester(&h, sh)
+	snapshot := ui.NewSignalFunc(h, nil)
+	ts := ui.NewTester(func() {
+		c := ui.Current()
+		consoleDrawerFrom(snapshot.Get, func() Palette { return palette(c.Theme()) }, sh)
+	}, 900, consoleHeight)
 	mustHave(t, ts, "No runs yet")
 	// A run with no terminal behind it (the app never shows this, but the
 	// projection can be the only thing a window has) says so too.
 	h.Console = ConsoleData{Runs: []ConsoleRun{{ID: 1, Title: "fx doctor"}}}
 	sh.ConsoleRun = 1
+	snapshot.Set(h)
 	ts.Frame()
 	mustHave(t, ts, "This run has no output to show")
 	if err := ts.Click("Hide console"); err != nil {
@@ -126,7 +133,7 @@ func TestConsoleDoesNotExplainClicksInProse(t *testing.T) {
 	h, sh := consoleTestHost(ConsoleData{Runs: []ConsoleRun{
 		{ID: 1, Title: "fx doctor"},
 		{ID: 2, Title: "fx credits", Exited: true, Exit: 0},
-	}, Body: func(c *ui.Context) { ui.Text(c, "CONSOLE-BODY") }})
+	}, Body: func() { ui.Text("CONSOLE-BODY") }})
 	ts := consoleTester(&h, sh)
 	mustHave(t, ts, "running", "exited 0")
 	for _, s := range ts.Texts() {
@@ -142,14 +149,14 @@ func TestFrameOnlyDrawsTheConsoleWhenItIsOpen(t *testing.T) {
 	h, sh := testHost()
 	h.Console = ConsoleData{
 		Runs: []ConsoleRun{{ID: 1, Title: "fx doctor", Exited: true}},
-		Body: func(c *ui.Context) { ui.Text(c, "CONSOLE-BODY") },
+		Body: func() { ui.Text("CONSOLE-BODY") },
 	}
 	sh.ConsoleOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	mustHave(t, ts, "CONSOLE-BODY")
 
 	sh.ConsoleOpen = false
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "CONSOLE-BODY")
 	mustHave(t, ts, "Console") // the way back stays in the status strip
 }
@@ -163,9 +170,9 @@ func TestCommandWindowHasNoConsoleDrawer(t *testing.T) {
 	h.Actions.SelectConsole = nil
 	h.Actions.CloseConsoleRun = nil
 	h.Console = ConsoleData{Runs: []ConsoleRun{{ID: 1, Title: "fx doctor"}},
-		Body: func(c *ui.Context) { ui.Text(c, "CONSOLE-BODY") }}
+		Body: func() { ui.Text("CONSOLE-BODY") }}
 	sh.ConsoleOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustNotHave(t, ts, "CONSOLE-BODY")
 	if !sh.ConsoleOpen {
 		t.Fatal("the frame must not mutate state it cannot honour")
@@ -178,11 +185,11 @@ func TestConsoleStatusEntryAppearsWithRunsAndOpensTheDrawer(t *testing.T) {
 	h, _ := testHost()
 	opened := 0
 	h.Actions.ToggleConsole = func() { opened++ }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	mustNotHave(t, ts, "Console") // nothing to show, nothing to say
 
 	h.Console = ConsoleData{Runs: []ConsoleRun{{ID: 1, Title: "fx doctor", Exited: true}}}
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Console")
 	if err := ts.Click("Console"); err != nil {
 		t.Fatal(err)
@@ -227,10 +234,10 @@ func TestInteractiveFXConsoleCanExpandAndRestore(t *testing.T) {
 	h, sh := testHost()
 	h.Console = ConsoleData{
 		Runs: []ConsoleRun{{ID: 1, Title: "Interactive fx"}},
-		Body: func(c *ui.Context) { ui.Text(c, "fx terminal fixture").Fill() },
+		Body: func() { ui.Text("fx terminal fixture").Style(style.Width(style.Fill), style.Height(style.Fill)) },
 	}
 	sh.ConsoleOpen, sh.ConsoleRun = true, 1
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 768, 700)
+	ts := ui.NewTester(func() { Frame(h) }, float32(768), float32(700))
 	ts.Frame()
 	compact, found := ts.Find("fx terminal fixture")
 	if !found {

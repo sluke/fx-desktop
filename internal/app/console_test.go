@@ -2,10 +2,12 @@ package app
 
 import (
 	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -245,6 +247,53 @@ func TestConsoleReclaimsFinishedOverflowAndKeepsActiveRun(t *testing.T) {
 	}
 }
 
+func FuzzConsoleTrimPreservesProtectedRuns(f *testing.F) {
+	f.Add(uint16(1), []byte{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1})
+	f.Add(uint16(0), make([]byte, consoleRunLimit+1))
+	f.Add(uint16(2), []byte{0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	f.Fuzz(func(t *testing.T, selection uint16, states []byte) {
+		if len(states) > 1024 {
+			return
+		}
+		s := consoleSession()
+		selected := uint64(int(selection) % (len(states) + 1))
+		s.shell.ConsoleRun = selected
+		var runs []*consoleRun
+		var eligible []uint64
+		for i, state := range states {
+			run := &consoleRun{id: uint64(i + 1), exited: state&1 != 0}
+			runs = append(runs, run)
+			if run.exited && run.id != selected {
+				eligible = append(eligible, run.id)
+			}
+		}
+		remove := min(len(eligible), max(0, len(runs)-consoleRunLimit))
+		var want []uint64
+		for _, run := range runs {
+			if !slices.Contains(eligible[:remove], run.id) {
+				want = append(want, run.id)
+			}
+		}
+
+		s.console.runs = slices.Clone(runs)
+		for range 2 {
+			s.console.trim()
+			var got []uint64
+			for _, run := range s.console.runs {
+				got = append(got, run.id)
+			}
+			if !slices.Equal(got, want) || s.shell.ConsoleRun != selected {
+				t.Fatalf("survivors = %v, want %v; selection = %d, want %d", got, want, s.shell.ConsoleRun, selected)
+			}
+			for _, run := range runs {
+				if run.removed != slices.Contains(eligible[:remove], run.id) {
+					t.Fatalf("run %d has incorrect removed flag %t", run.id, run.removed)
+				}
+			}
+		}
+	})
+}
+
 func TestToggleConsoleAcceptsShellInput(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX shell syntax")
@@ -262,10 +311,10 @@ func TestToggleConsoleAcceptsShellInput(t *testing.T) {
 	if run := s.console.active(); run == nil || !run.shell {
 		t.Fatal("missing interactive shell")
 	}
-	ts := ui.NewTester(func(ctx *ui.Context) {
-		ui.Box(ctx).Fill().Children(func() {
+	ts := ui.NewTester(func() {
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 			if d := s.console.data(); d.Body != nil {
-				d.Body(ctx)
+				d.Body()
 			}
 		})
 	}, 640, 320)

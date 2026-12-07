@@ -3,6 +3,7 @@ package chrome
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -44,18 +45,20 @@ func TestConversationConfigStripKeepsEveryShownItemWhole(t *testing.T) {
 				h.Busy, h.CanSteer = busy, busy
 				natural := map[string]float32{}
 				first := true
-				ts := ui.NewTester(func(c *ui.Context) {
+				ts := ui.NewTester(func() {
 					// Conversation inherits the shell family; measure and
 					// draw the face the controls are actually built in.
-					ApplyTheme(c, "")
+
+					ApplyTheme("")
 					if first {
 						for text, size := range sizes {
-							natural[text], _ = c.MeasureText(0, ui.Span{Text: text, Size: size})
+
+							natural[text] = ui.ShapeText(text, s.Of(s.Font(MonoFont), s.FontSize(size)), 0).Width
 						}
 						first = false
 					}
-					Conversation(c, state, h)
-				}, w, 700)
+					Conversation(state, h)
+				}, float32(w), float32(700))
 				ts.Frame()
 				ts.Frame()
 				strip, ok := ts.Find("Composer options")
@@ -91,7 +94,7 @@ func TestConversationConfigStripYieldsBeforeWorkspaceAndStatus(t *testing.T) {
 	h := ConversationHost{Ready: true, Configs: fixtureConfigs(), Modes: fixtureModes(), Mode: "ask", SwitchWorkspace: func() {}}
 	dropped := false
 	for _, w := range []int{320, 340, 360, 380, 400, 420, 460, 500, 560, 620, 700, 760, 820} {
-		ts := ui.NewTester(func(c *ui.Context) { Conversation(c, state, h) }, w, 700)
+		ts := ui.NewTester(func() { Conversation(state, h) }, float32(w), float32(700))
 		ts.Frame()
 		ts.Frame()
 		provider := ts.HasText("gateway")

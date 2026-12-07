@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/brand"
@@ -75,6 +76,8 @@ type ShellState struct {
 	SidebarOpen      bool
 	SidebarWidth     float32
 	PaletteOpen      bool
+	paletteOpen      *ui.Signal[bool]
+	refresh          func()
 	PaletteQuery     string
 	// PaletteHighlight is the row the arrows are on, as an index into the
 	// rows the query leaves; -1 is none, which is where a palette that has
@@ -121,10 +124,6 @@ type ShellState struct {
 	// status strip all flip the same flag rather than keeping one each.
 	ReviewOpen bool
 	ReviewPath string
-	// ReviewFiles is the review drawer's file index. It is virtual: a tree
-	// can hold thousands of paths, and only the visible rows may be built
-	// (§4.10.1).
-	ReviewFiles ui.ListState
 	// ConsoleOpen shows the console drawer, and ConsoleRun is the run whose
 	// terminal it draws (§4.7). Both are app state for the same reason: ⌘J,
 	// the status strip, the palette and a run that just started all move one
@@ -135,10 +134,6 @@ type ShellState struct {
 	// default and gives way to the review drawer and to windows that are
 	// too narrow to keep a usable conversation beside it.
 	InspectorOpen bool
-	// FileRows is the file browser's list state. The panel virtualizes its
-	// rows, so a folder with hundreds of entries builds only what shows,
-	// and an expanded tree keeps its scroll position across repaints.
-	FileRows ui.ListState
 }
 
 func DefaultShell() ShellState {
@@ -157,12 +152,21 @@ func DefaultShell() ShellState {
 // highlight rather than from the row the last visit left. Every way in — the
 // key, the menu, the title bar's magnifier — comes through here, or one of them
 // reopens onto the last search and filters the list before a key is pressed.
+func (sh *ShellState) requestRefresh() {
+	if sh.refresh != nil {
+		sh.refresh()
+	}
+}
+
 func OpenPalette(sh *ShellState) {
 	sh.PaletteOpen = true
 	sh.PaletteQuery = ""
 	sh.PaletteHighlight = -1
 	sh.PaletteScrolled = ""
 	sh.PaletteHover = ""
+	if sh.paletteOpen != nil {
+		sh.paletteOpen.Set(true)
+	}
 }
 
 // clampReviewWidth keeps the drawer useful and leaves the conversation at
@@ -368,7 +372,7 @@ type Host struct {
 	Conversation bool
 	CenterOnly   bool
 	Shell        *ShellState
-	Main         func(c *ui.Context)
+	Main         func()
 }
 
 // Command is one entry of the command palette. Every row dispatches by ID
@@ -417,124 +421,188 @@ var Commands = []Command{
 }
 
 // Frame builds the toolbar, one sidebar, terminal workspace and compact metadata.
-func Frame(c *ui.Context, h Host) {
-	ApplyTheme(c, h.Appearance)
-	p := palette(c.Theme())
-	sh := h.Shell
+func Frame(h Host) {
+	c := ui.Current()
+	ApplyTheme(h.Appearance)
+	mountFrame(func() Host { return h }, func() Palette { return palette(c.Theme()) }, style.Palette.Background)
+}
+
+func PreferencesFrame(h Host, appearance *ui.Signal[prefs.Appearance]) {
+	ui.Current().SetThemes(shellLightTheme, shellDarkTheme)
+	ui.Themed(func() *ui.Theme {
+		switch appearance.Get() {
+		case prefs.AppearanceDark:
+			return shellDarkTheme
+		case prefs.AppearanceLight:
+			return shellLightTheme
+		case prefs.AppearanceEmerald:
+			return shellEmeraldTheme
+		default:
+			return nil
+		}
+	}).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		renderFrame(h, themedPalette)
+	})
+}
+
+// FrameFrom mounts the workspace once and updates its regions from the window's
+// projection. In particular, refreshing status never restarts a terminal view.
+func FrameFrom(snapshot func() Host) {
+	ctx := ui.Current()
+	ui.Watch(func() string { return snapshot().Appearance }, func(appearance, _ string) {
+		ApplyTheme(appearance)
+	})
+	mountFrame(snapshot, func() Palette { return palette(ctx.Theme()) }, style.Palette.Background)
+}
+
+func renderFrame(h Host, p Palette) {
+	mountFrame(func() Host { return h }, func() Palette { return p }, p.Window)
+}
+
+func mountFrame(snapshot func() Host, colors func() Palette, background style.Color) {
+	sh := ui.Untrack(snapshot).Shell
 	if sh == nil {
 		def := DefaultShell()
 		sh = &def
 	}
-	h.Shell = sh
-	ui.Column(c).Fill().Background(p.Window).Children(func() {
-		titleBar(c, h, p, sh)
-		if sh.ConsoleOpen && sh.ConsoleExpanded && h.Actions.ToggleConsole != nil {
-			consoleDrawer(c, h, sh, p)
-			statusBar(c, h, p)
-			return
+	paletteOpen := ui.NewSignal(sh.PaletteOpen)
+	sh.paletteOpen = paletteOpen
+	ui.Watch(paletteOpen.Get, func(value, _ bool) { sh.PaletteOpen = value })
+	ui.OnCleanup(func() {
+		if sh.paletteOpen == paletteOpen {
+			sh.paletteOpen = nil
 		}
-		if h.CenterOnly {
-			ui.Column(c).Grow(1).MinHeight(0).Fill().Children(func() {
-				// A start screen is exactly where a signed-out user lands,
-				// so fx's own sign-in guidance belongs at the top of it —
-				// above the page, not buried in a menu.
-				if h.Auth.NeedsSignIn() {
-					ui.Row(c).FillWidth().Shrink(0).Padding(Space9, Space12, Space0, Space12).Justify(ui.Center).
-						Children(func() { AuthNoticeCard(c, h.Auth, h.Actions.SignIn) })
-				}
-				mainPanel(c, h, p)
-			})
-		} else {
-			ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-				window, _ := c.Size()
-				// The rail, the conversation, the drawer and the inspector
-				// share one window, and each clamp keeps mainMinWide for
-				// the conversation. Each therefore has to know what the
-				// others take: reserving the same minimum out of the same
-				// width twice is how the conversation got squeezed below
-				// the minimum both of them promised it.
-				drawer := float32(0)
-				if sh.ReviewOpen {
-					drawer = clampReviewWidth(window - float32(sidebarMinWide))
-				}
-				inspector := inspectorWidth(window, h, sh)
-				if sh.SidebarOpen {
-					sh.SidebarWidth = clampSidebarWidth(sh.SidebarWidth, window-drawer-inspector)
-					sidebarSplit(c, h, p, sh).Grow(1).MinWidth(0).Fill()
-				} else {
-					ui.Box(c).Grow(1).Fill().Children(func() { mainPanel(c, h, p) })
-				}
-				// The drawer sits beside the work rather than over it: the
-				// change under review stays readable while the agent keeps
-				// going in the conversation next to it.
-				if sh.ReviewOpen {
-					rail := float32(0)
-					if sh.SidebarOpen {
-						rail = sh.SidebarWidth
-					}
-					reviewDrawer(c, h, sh, p, clampReviewWidth(window-rail))
-				}
-				if inspector > 0 {
-					inspectorPanel(c, h, sh, p, inspector)
-				}
-			})
-		}
-		// The console sits under the work it belongs to and across the full
-		// width: a run is context for the whole window, not for one pane. It
-		// shows only where a window has somewhere to put runs — a command
-		// window's entire surface is already a terminal.
-		if sh.ConsoleOpen && h.Actions.ToggleConsole != nil {
-			consoleDrawer(c, h, sh, p)
-		}
-		statusBar(c, h, p)
 	})
-	if sh.PaletteOpen {
-		commandPalette(c, h, sh, p)
+	redraw := ui.NewSignal(uint64(0))
+	sh.refresh = func() {
+		redraw.Update(func(revision uint64) uint64 { return revision + 1 })
 	}
-	if sh.AskOpen && (h.Actions.AskAdvanced != nil || h.Actions.Ask != nil) {
-		askDialog(c, h, sh, p)
+	ui.OnCleanup(func() { sh.refresh = nil })
+	read := func() Host {
+		redraw.Get()
+		h := snapshot()
+		h.Shell = sh
+		return h
 	}
-	if sh.Tools.Open && h.Actions.ManageWorkspace != nil {
-		managementDialog(c, &sh.Tools, h.Management, p)
+	showConsole := func() bool {
+		h := read()
+		return sh.ConsoleOpen && h.Actions.ToggleConsole != nil
 	}
-	if sh.History.Open && h.Actions.OpenHistory != nil {
-		historyDialog(c, &sh.History, h.History, p)
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(background)).Children(func() {
+		ui.Dynamic(func() { titleBar(read(), colors(), sh) })
+		ui.Show(func() bool {
+			return !showConsole() || !sh.ConsoleExpanded
+		}, func() {
+			ui.Dynamic(func() { frameBody(read(), colors(), sh) })
+		})
+		ui.Show(showConsole, func() { consoleDrawerFrom(read, colors, sh) })
+		ui.Dynamic(func() { statusBar(read(), colors()) })
+	})
+	ui.Show(paletteOpen.Get, func() {
+		commandPalette(read, sh, colors)
+	})
+	ui.Dynamic(func() {
+		h, p := read(), colors()
+		if sh.AskOpen && (h.Actions.AskAdvanced != nil || h.Actions.Ask != nil) {
+			askDialog(h, sh, p)
+		}
+		if sh.Tools.Open && h.Actions.ManageWorkspace != nil {
+			managementDialog(&sh.Tools, h.Management, p)
+		}
+		if sh.History.Open && h.Actions.OpenHistory != nil {
+			historyDialog(&sh.History, h.History, p)
+		} else {
+			sh.History.releaseRows()
+		}
+	})
+}
+
+func frameBody(h Host, p Palette, sh *ShellState) {
+	c := ui.Current()
+	if h.CenterOnly {
+		ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			// A start screen is exactly where a signed-out user lands,
+			// so fx's own sign-in guidance belongs at the top of it —
+			// above the page, not buried in a menu.
+			if h.Auth.NeedsSignIn() {
+				ui.Row().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(Space9, Space12, Space0, Space12), style.Justify(style.Center)).
+					Children(func() { AuthNoticeCard(h.Auth, h.Actions.SignIn) })
+			}
+			mainPanel(h, p)
+		})
 	} else {
-		// Closed by its button, the backdrop or Escape alike: the panel
-		// keeps no laid-out rows while it is not showing.
-		sh.History.releaseRows()
+		ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
+
+			window := c.Size().Get().Width
+			// The rail, the conversation, the drawer and the inspector
+			// share one window, and each clamp keeps mainMinWide for
+			// the conversation. Each therefore has to know what the
+			// others take: reserving the same minimum out of the same
+			// width twice is how the conversation got squeezed below
+			// the minimum both of them promised it.
+			drawer := float32(0)
+			if sh.ReviewOpen {
+				drawer = clampReviewWidth(window - float32(sidebarMinWide))
+			}
+			inspector := inspectorWidth(window, h, sh)
+			if sh.SidebarOpen {
+				sh.SidebarWidth = clampSidebarWidth(sh.SidebarWidth, window-drawer-inspector)
+				sidebarSplit(h, p, sh).Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill))
+			} else {
+				ui.Box().Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() { mainPanel(h, p) })
+			}
+			// The drawer sits beside the work rather than over it: the
+			// change under review stays readable while the agent keeps
+			// going in the conversation next to it.
+			if sh.ReviewOpen {
+				rail := float32(0)
+				if sh.SidebarOpen {
+					rail = sh.SidebarWidth
+				}
+				reviewDrawer(h, sh, p, clampReviewWidth(window-rail))
+			}
+			if inspector > 0 {
+				inspectorPanel(h, sh, p, inspector)
+			}
+		})
 	}
 }
 
 // sidebarSplit keeps MyGo's native splitter input and accessibility. Split
 // captures its theme when constructed; only its divider gets Hairline, while
 // the panes and the rest of the frame keep Edge for accessible control borders.
-func sidebarSplit(c *ui.Context, h Host, p Palette, sh *ShellState) ui.Element {
-	base := c.Theme()
+func sidebarSplit(h Host, p Palette, sh *ShellState) ui.Element {
+	base := ui.Current().Theme()
 	divider := *base
 	divider.Border = p.Hairline
-	c.SetTheme(&divider)
-	defer c.SetTheme(base)
-	return ui.Split(c, &sh.SidebarWidth, func() {
-		c.SetTheme(base)
-		sidebarPanel(c, h, p)
-	}, func() {
-		c.SetTheme(base)
-		mainPanel(c, h, p)
+	width := bindFormValue(&sh.SidebarWidth)
+	return ui.Themed(&divider).Children(func() {
+		ui.Split(width, func() {
+			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				sidebarPanel(h, p)
+			})
+		}, func() {
+			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+				mainPanel(h, p)
+			})
+		}).Style(style.Width(style.Fill), style.Height(style.Fill))
 	})
 }
 
 // titleBar draws the unified 52pt app toolbar. With TitleBarHidden the window
 // controls overlay the left edge, so pad by the room they take and make
 // the whole strip drag the window.
-func titleBar(c *ui.Context, h Host, p Palette, sh *ShellState) {
+func titleBar(h Host, p Palette, sh *ShellState) {
+	c := ui.Current()
+
 	bar := c.TitleBar()
-	left := bar.Left + 14
-	width, _ := c.Size()
-	ui.Row(c).Shrink(0).Height(titleBarHeight).AlignItems(ui.Center).Gap(Space4).
-		Background(p.Window).
-		BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).
-		Padding(Space0, bar.Right+12, Space0, left).
+
+	width := c.Size().Get().Width
+
+	ui.Row().Style(style.NoShrink(true), style.Height(titleBarHeight), style.Align(style.Center), style.Gap(Space4), style.Background(p.Window), style.BorderColor(p.Hairline), style.Padding(func() style.Edges {
+		system := bar.Get()
+		return style.Pad(Space0, system.Right+Space6, Space0, system.Left+Space7)
+	}), style.BorderWidth(0, 0, 1, 0)).
 		DragWindow().
 		Children(func() {
 			title := h.Title
@@ -542,24 +610,35 @@ func titleBar(c *ui.Context, h Host, p Palette, sh *ShellState) {
 				title = brand.Name
 			}
 			if !h.CenterOnly {
-				ui.Button(c, "").Label("Toggle Sidebar").Tooltip("Toggle Sidebar (⌘B)").
-					Padding(Space3).Radius(controlRadius).BorderWidth(0).Background(p.Window).
-					OnClick(func() { sh.SidebarOpen = !sh.SidebarOpen }).
-					Children(func() { ui.Icon(c, IconPanel).FontSize(IconLarge).TextColor(p.InkMuted) })
-				brandMark(c, p)
+
+				ui.Button("").Label("Toggle Sidebar").Tooltip("Toggle Sidebar (⌘B)").
+					Style(style.Padding(Space3), style.Radius(controlRadius), style.BorderWidth(0), style.Background(p.Window)).
+					OnClick(func() { sh.SidebarOpen = !sh.SidebarOpen; sh.requestRefresh() }).
+					Children(func() {
+
+						ui.Icon(IconPanel).Style(style.FontSize(IconLarge), style.TextColor(p.InkMuted))
+					})
+				brandMark(p)
 			}
-			ui.Column(c).MinWidth(0).Gap(Space0).Children(func() {
-				windowTitle(c, title, p.InkStrong)
+			ui.Column().Style(style.MinWidth(0), style.Gap(Space0)).Children(func() {
+				windowTitle(title, p.InkStrong)
+
 				if h.Subtitle != "" && !h.CenterOnly && width >= 900 {
-					mono(ui.Text(c, h.Subtitle)).FontSize(TypeBadge).TextColor(p.InkMuted).SingleLine()
+
+					mono(ui.Text(h.Subtitle)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted), style.SingleLine(true))
 				}
 			})
-			ui.Box(c).Grow(1)
+			ui.Box().Style(style.Grow(1))
 			if !h.CenterOnly {
-				ui.Button(c, "").Label("Commands").Tooltip("Commands (⌘K)").Padding(Space3).BorderWidth(0).Background(p.Window).
+
+				ui.Button("").Label("Commands").Tooltip("Commands (⌘K)").Style(style.Padding(Space3), style.BorderWidth(0), style.Background(p.Window)).
 					OnClick(func() { OpenPalette(sh) }).
-					Children(func() { ui.Icon(c, IconSearch).FontSize(IconLarge).TextColor(p.InkMuted) })
+					Children(func() {
+
+						ui.Icon(IconSearch).Style(style.FontSize(IconLarge), style.TextColor(p.InkMuted))
+					})
 			}
+
 			if !h.CenterOnly && !sh.ReviewOpen {
 				// A narrow probe, not a copy of the shell: the panel state
 				// carries a live list, and copying it is not what this
@@ -567,18 +646,21 @@ func titleBar(c *ui.Context, h Host, p Palette, sh *ShellState) {
 				probe := ShellState{InspectorOpen: true}
 				if inspectorWidth(width, h, &probe) > 0 {
 					active := sh.InspectorOpen
-					btn := ui.Button(c, "").Label("Toggle Files").Tooltip("Toggle Files").
-						Padding(Space3).Radius(controlRadius).BorderWidth(0).Background(p.Window).
-						OnClick(func() { sh.InspectorOpen = !sh.InspectorOpen })
+
+					btn := ui.Button("").Label("Toggle Files").Tooltip("Toggle Files").
+						Style(style.Padding(Space3), style.Radius(controlRadius), style.BorderWidth(0), style.Background(p.Window)).
+						OnClick(func() { sh.InspectorOpen = !sh.InspectorOpen; sh.requestRefresh() })
 					if active {
-						btn.Background(p.Surface)
+
+						btn.Style(style.Background(p.Surface))
 					}
 					btn.Children(func() {
 						col := p.InkMuted
 						if active {
 							col = p.Accent
 						}
-						ui.Icon(c, IconExplorer).FontSize(IconLarge).TextColor(col)
+
+						ui.Icon(IconExplorer).Style(style.FontSize(IconLarge), style.TextColor(col))
 					})
 				}
 			}
@@ -587,10 +669,11 @@ func titleBar(c *ui.Context, h Host, p Palette, sh *ShellState) {
 
 // brandMark is the small bordered FH tile at the head of the toolbar: the
 // product's signature, not another menu.
-func brandMark(c *ui.Context, p Palette) {
-	ui.Row(c).Width(24).Height(24).Center().Radius(RadiusControl).Shrink(0).
-		Background(p.Surface).BorderWidth(1).BorderColor(p.Edge).Children(func() {
-		ui.Text(c, brand.Monogram).Font(MonoFont).FontSize(TypeControl).FontWeight(600).TextColor(p.InkStrong)
+func brandMark(p Palette) {
+
+	ui.Row().Style(style.Width(24), style.Height(24), style.Align(style.Center), style.Justify(style.Center), style.Radius(RadiusControl), style.NoShrink(true), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Edge)).Children(func() {
+
+		ui.Text(brand.Monogram).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.FontWeight(600), style.TextColor(p.InkStrong))
 	})
 }
 
@@ -607,51 +690,59 @@ func inspectorWidth(window float32, h Host, sh *ShellState) float32 {
 	return inspectorWide
 }
 
-func navigationButton(c *ui.Context, p Palette, icon *ui.SVG, label, hint string, active bool, action func()) {
-	btn := ui.Button(c, "").Label(label).Tooltip(label).FillWidth().Height(32).Padding(Space0, Space5).Radius(controlRadius).BorderWidth(0).OnClick(action)
+func navigationButton(p Palette, icon *ui.SVG, label, hint string, active bool, action func()) {
+	btn := ui.Button("").Label(label).Tooltip(label).Style(style.Width(style.Fill), style.Height(32), style.Padding(Space0, Space5), style.Radius(controlRadius), style.BorderWidth(0)).OnClick(action)
 	col := p.InkMuted
 	if active {
-		btn.Background(p.SurfaceHi).BorderWidth(0, 0, 0, 2).BorderColor(p.Accent)
+
+		btn.Style(style.Background(p.SurfaceHi)).Style(style.BorderWidth(0, 0, 0, 2)).Style(style.BorderColor(p.Accent))
 		col = p.Accent
 	} else {
-		btn.Background(p.Surface)
+
+		btn.Style(style.Background(p.Surface))
 	}
 	btn.Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(Space4).Children(func() {
-			ui.Icon(c, icon).FontSize(IconLarge).TextColor(col)
+		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(Space4)).Children(func() {
+
+			ui.Icon(icon).Style(style.FontSize(IconLarge), style.TextColor(col))
 			// Sidebar actions belong to the workbench body, not the
 			// top-level chrome: keep them on the same mono face as the
 			// section labels and rows around them.
-			ui.Text(c, label).Font(MonoFont).FontSize(TypeInput).FontWeight(500).TextColor(p.Ink)
-			ui.Box(c).Grow(1)
+
+			ui.Text(label).Style(style.Font(MonoFont), style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.Ink))
+			ui.Box().Style(style.Grow(1))
 			if hint != "" {
-				mono(ui.Text(c, hint)).FontSize(TypeBadge).TextColor(p.InkMuted)
+
+				mono(ui.Text(hint)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
 			}
 		})
 	})
 }
 
 // mainPanel gives the terminal the full work surface between two compact context rows.
-func mainPanel(c *ui.Context, h Host, p Palette) {
-	ui.Column(c).Grow(1).Fill().MinWidth(0).Background(p.Window).Children(func() {
+func mainPanel(h Host, p Palette) {
+
+	ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.Background(p.Window)).Children(func() {
 		if h.CenterOnly || h.Conversation {
-			ui.Box(c).Grow(1).Fill().MinHeight(0).Children(func() {
+			ui.Box().Style(style.Grow(1), style.Width(style.Fill), style.Height(style.Fill), style.MinHeight(0)).Children(func() {
 				if h.Main != nil {
-					h.Main(c)
+					h.Main()
 				}
 			})
 			return
 		}
-		sessionBar(c, h, p)
-		ui.Box(c).Grow(1).FillWidth().MinHeight(0).Padding(terminalInset, Space10).Background(p.TermBG).Children(func() {
+		sessionBar(h, p)
+
+		ui.Box().Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Padding(terminalInset, Space10), style.Background(p.TermBG)).Children(func() {
 			if h.Main != nil {
-				h.Main(c)
+				h.Main()
 			} else {
-				ui.Text(c, "No session").TextColor(p.InkMuted)
+
+				ui.Text("No session").Style(style.TextColor(p.InkMuted))
 			}
 		})
 		if h.Agent.Status != "" {
-			agentBar(c, h.Agent, p)
+			agentBar(h.Agent, p)
 		}
 	})
 }
@@ -661,34 +752,36 @@ func mainPanel(c *ui.Context, h Host, p Palette) {
 // is already in the title bar and the new-session action already sits
 // there too. When there is nothing contextual to say (no branch, nothing
 // running) the strip is not drawn at all.
-func sessionBar(c *ui.Context, h Host, p Palette) {
+func sessionBar(h Host, p Palette) {
 	sb := h.SessionBar
 	if sb.Branch == "" && !sb.Running {
 		return
 	}
-	ui.Row(c).Shrink(0).Height(sessionBarHeight).AlignItems(ui.Center).
-		Background(p.Window).
-		BorderWidth(0, 0, 0, 0).BorderColor(p.Hairline).
-		Padding(Space0, Space7).Gap(Space4).
+
+	ui.Row().Style(style.NoShrink(true), style.Height(sessionBarHeight), style.Align(style.Center), style.Background(p.Window), style.BorderColor(p.Hairline), style.Padding(Space0, Space7), style.Gap(Space4), style.BorderWidth(0, 0, 0, 0)).
 		Children(func() {
 			dot := p.InkFaint
 			if sb.Running {
 				dot = p.OK
 			}
-			signalDot(c, dot, 6)
-			mono(ui.Text(c, liveLabel(sb))).FontSize(TypeLabel).TextColor(p.InkMuted)
+			signalDot(dot, 6)
+
+			mono(ui.Text(liveLabel(sb))).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
 			if sb.Branch != "" {
-				ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(Space2).Padding(Space0, Space3).Radius(RadiusChip).
-					Background(p.Surface).BorderWidth(1).BorderColor(p.Hairline).Children(func() {
-					mono(ui.Text(c, sb.Branch)).FontSize(TypeBadge).TextColor(p.InkMuted).SingleLine()
+
+				ui.Row().Style(style.NoShrink(true), style.Align(style.Center), style.Gap(Space2), style.Padding(Space0, Space3), style.Radius(RadiusChip), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
+
+					mono(ui.Text(sb.Branch)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted), style.SingleLine(true))
 				})
 			}
 			if sb.Name != "" {
-				mono(ui.Text(c, sb.Name)).FontSize(TypeLabel).TextColor(p.InkFaint).SingleLine()
+
+				mono(ui.Text(sb.Name)).Style(style.FontSize(TypeLabel), style.TextColor(p.InkFaint), style.SingleLine(true))
 			}
-			ui.Box(c).Grow(1)
+			ui.Box().Style(style.Grow(1))
 			if sb.Count > 0 {
-				mono(ui.Text(c, itoa(sb.Count)+" open")).FontSize(TypeBadge).TextColor(p.InkMuted).SingleLine()
+
+				mono(ui.Text(itoa(sb.Count)+" open")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted), style.SingleLine(true))
 			}
 		})
 }
@@ -700,54 +793,52 @@ func liveLabel(sb SessionBar) string {
 	return "idle"
 }
 
-func agentBar(c *ui.Context, a Agent, p Palette) {
-	row := ui.Row(c).Shrink(0).Height(agentBarHeight).AlignItems(ui.Center).
-		Background(p.Window).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline)
-	// room is the strip's own box from the frame before, and the strip is as
-	// wide as the pane it sits in — not as wide as the window, which the rail
-	// and the drawer have already taken their share of. Nothing is measured
-	// on the first frame, which fitAgent answers with the width ladder.
-	room := row.Bounds().W
-	if agentStripRoom != nil {
-		// A test reads the room the strip actually got, so its expectations
-		// follow this pane instead of assuming a width from the window.
-		agentStripRoom(room)
-	}
+func agentBar(a Agent, p Palette) {
+
+	row := ui.Row().Style(style.Width(style.Fill), style.NoShrink(true), style.Height(agentBarHeight), style.Align(style.Center), style.Background(p.Window), style.BorderColor(p.Hairline), style.BorderWidth(1, 0, 0, 0))
+	// Width comes from the pane that owns the strip, after layout.
+	rowSize := row.Size()
 	row.Children(func() {
-		fit := fitAgent(c, a, room)
-		statBlock(c, p, "", a.Status, false)
-		if fit.Model != "" {
-			// No Grow: the one flexible child in this row is the spacer (or
-			// the meter). A content block that grows competes with it, and
-			// the row then ellipsises "Model" to "Mo…" while a hole as wide
-			// as the model name sits before Elapsed.
-			statBlock(c, p, "Model", fit.Model, false)
-		}
-		if fit.Permission {
-			// Quiet by default: ask/auto is the normal state and does
-			// not need to be said. full-access turns fx's permission
-			// checks off, which does, so it shows in the danger tone.
-			statBlockValue(c, p, "Permission", a.Permission, false, p.Danger)
-		}
-		if fit.Tokens {
-			statBlock(c, p, "Tokens", a.Tokens, false)
-		}
-		if fit.Spend {
-			statBlock(c, p, "Spend", a.Spend, false)
-		}
-		if fit.Context {
-			ui.Column(c).Grow(1).MinWidth(0).Justify(ui.Center).Padding(Space0, statPad).Gap(Space1).Children(func() {
-				mono(ui.Text(c, contextText(a))).
-					FontSize(statLabelSize).FontWeight(400).TextColor(p.InkMuted)
-				segmentedMeter(c, p, a.ContextUsed, a.ContextTotal, 24)
-			})
-		} else {
-			ui.Box(c).Grow(1)
-		}
-		if a.Elapsed != "" {
-			statBlock(c, p, "Elapsed", a.Elapsed, false)
-		}
+		ui.DynamicOn(func() float32 { return rowSize.Get().Width }, func(room float32) {
+			if agentStripRoom != nil {
+				agentStripRoom(room)
+			}
+			fit := fitAgent(a, room)
+			statBlock(p, "", a.Status, false)
+			if fit.Model != "" {
+				// No Grow: the one flexible child in this row is the spacer (or
+				// the meter). A content block that grows competes with it, and
+				// the row then ellipsises "Model" to "Mo…" while a hole as wide
+				// as the model name sits before Elapsed.
+				statBlock(p, "Model", fit.Model, false)
+			}
+			if fit.Permission {
+				// Quiet by default: ask/auto is the normal state and does
+				// not need to be said. full-access turns fx's permission
+				// checks off, which does, so it shows in the danger tone.
+				statBlockValue(p, "Permission", a.Permission, false, p.Danger)
+			}
+			if fit.Tokens {
+				statBlock(p, "Tokens", a.Tokens, false)
+			}
+			if fit.Spend {
+				statBlock(p, "Spend", a.Spend, false)
+			}
+
+			if fit.Context {
+				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Justify(style.Center), style.Padding(Space0, statPad), style.Gap(Space1)).Children(func() {
+
+					mono(ui.Text(contextText(a))).
+						Style(style.FontSize(statLabelSize), style.FontWeight(400), style.TextColor(p.InkMuted))
+					segmentedMeter(p, a.ContextUsed, a.ContextTotal, 24)
+				})
+			} else {
+				ui.Box().Style(style.Grow(1))
+			}
+			if a.Elapsed != "" {
+				statBlock(p, "Elapsed", a.Elapsed, false)
+			}
+		})
 	})
 }
 
@@ -776,7 +867,8 @@ type agentFit struct {
 // measured yet, and the width ladder that used to decide on its own answers
 // for that one frame — the window is the widest the pane can be, so a block
 // that used to appear at a given window width certainly had room then.
-func fitAgent(c *ui.Context, a Agent, room float32) agentFit {
+func fitAgent(a Agent, room float32) agentFit {
+	c := ui.Current()
 	fit := agentFit{
 		Model:      a.Model,
 		Permission: a.Permission != "" && !isDefaultPermission(a.Permission),
@@ -785,7 +877,8 @@ func fitAgent(c *ui.Context, a Agent, room float32) agentFit {
 		Context:    a.ContextTotal > 0,
 	}
 	if room <= 0 {
-		width, _ := c.Size()
+
+		width := c.Size().Get().Width
 		fit.Tokens = fit.Tokens && width >= 1000
 		fit.Spend = fit.Spend && width >= 1120
 		fit.Context = fit.Context && width >= 1280
@@ -794,14 +887,14 @@ func fitAgent(c *ui.Context, a Agent, room float32) agentFit {
 	// What the strip keeps when it can keep only one thing: what the session
 	// is doing, and how long it has run. Then, in the order the rule used to
 	// reveal them, the blocks that fit beside those.
-	used := statWidth(c, "", a.Status)
+	used := statWidth("", a.Status)
 	if a.Elapsed != "" {
-		used += statWidth(c, "Elapsed", a.Elapsed)
+		used += statWidth("Elapsed", a.Elapsed)
 	}
 	// A non-default mode is a warning, not trivia: it is reserved before the
 	// model, so a long model name never costs the row its safety notice.
 	if fit.Permission {
-		if w := statWidth(c, "Permission", a.Permission); used+w <= room {
+		if w := statWidth("Permission", a.Permission); used+w <= room {
 			used += w
 		} else {
 			fit.Permission = false
@@ -810,23 +903,27 @@ func fitAgent(c *ui.Context, a Agent, room float32) agentFit {
 	switch model := a.Model; {
 	case model == "":
 		fit.Model = ""
-	case used+statWidth(c, "Model", model) <= room:
-		used += statWidth(c, "Model", model)
-	case used+statWidth(c, "Model", shortChoice(model)) <= room:
+	case used+statWidth("Model", model) <= room:
+		used += statWidth("Model", model)
+	case used+statWidth("Model", shortChoice(model)) <= room:
 		fit.Model = shortChoice(model)
-		used += statWidth(c, "Model", fit.Model)
+		used += statWidth("Model", fit.Model)
 	default:
+		// When even the short model name cannot fit, keep the strip to
+		// session state and elapsed time. Later readouts must not displace
+		// the model in this compact layout.
 		fit.Model = ""
+		fit.Tokens, fit.Spend, fit.Context = false, false, false
 	}
 	if fit.Tokens {
-		if w := statWidth(c, "Tokens", a.Tokens); used+w <= room {
+		if w := statWidth("Tokens", a.Tokens); used+w <= room {
 			used += w
 		} else {
 			fit.Tokens = false
 		}
 	}
 	if fit.Spend {
-		if w := statWidth(c, "Spend", a.Spend); used+w <= room {
+		if w := statWidth("Spend", a.Spend); used+w <= room {
 			used += w
 		} else {
 			fit.Spend = false
@@ -836,7 +933,7 @@ func fitAgent(c *ui.Context, a Agent, room float32) agentFit {
 		// The meter needs room to read as a meter: a bar squeezed to a few
 		// points says less than nothing, so the block waits for the width
 		// that makes it legible.
-		if w := contextWidth(c, a) + contextMeterMin; used+w <= room {
+		if w := contextWidth(a) + contextMeterMin; used+w <= room {
 			used += w
 		} else {
 			fit.Context = false
@@ -872,8 +969,9 @@ func countText(n int) string {
 
 // contextWidth is the room the caption takes; the meter beside it is
 // flexible, so only its floor is counted.
-func contextWidth(c *ui.Context, a Agent) float32 {
-	text, _ := c.MeasureText(0, ui.Span{Text: contextText(a), Size: statLabelSize})
+func contextWidth(a Agent) float32 {
+
+	text := ui.ShapeText(contextText(a), style.Of(style.Font(MonoFont), style.FontSize(statLabelSize)), 0).Width
 	return text + 2*statPad
 }
 
@@ -897,59 +995,67 @@ func isDefaultPermission(mode string) bool {
 // agent strip, and the font and encoding were dropped as IDE habits — all
 // three used to sit here and made the strip noisy. Segments join with
 // middots like the mock.
-func statusBar(c *ui.Context, h Host, p Palette) {
-	ui.Row(c).Shrink(0).Height(statusBarHeight).AlignItems(ui.Center).
-		Background(p.Window).BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).
-		Padding(Space0, Space6).
-		Gap(Space4).
+func statusBar(h Host, p Palette) {
+	c := ui.Current()
+
+	ui.Row().Style(style.NoShrink(true), style.Height(statusBarHeight), style.Align(style.Center), style.Background(p.Window), style.BorderColor(p.Hairline), style.Padding(Space0, Space6), style.Gap(Space4), style.BorderWidth(1, 0, 0, 0)).
 		Children(func() {
-			signalDot(c, p.OK, 5)
+			signalDot(p.OK, 5)
 			sep := false
 			emit := func(s string, hi bool) {
 				if s == "" {
 					return
 				}
 				if sep {
-					mono(ui.Text(c, "·")).FontSize(TypeBadge).TextColor(p.InkFaint)
+
+					mono(ui.Text("·")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkFaint))
 				}
 				sep = true
 				col := p.InkMuted
 				if hi {
 					col = p.Accent
 				}
-				text := mono(ui.Text(c, s)).FontSize(TypeBadge).TextColor(col).SingleLine()
+
+				text := mono(ui.Text(s)).Style(style.FontSize(TypeBadge), style.TextColor(col), style.SingleLine(true))
 				if hi {
-					text.FontWeight(500)
+
+					text.Style(style.FontWeight(500))
 				}
 			}
 			for _, s := range h.StatusLeft {
 				emit(s, false)
 			}
 			emit(h.StatusHi, true)
-			ui.Box(c).Grow(1)
+			ui.Box().Style(style.Grow(1))
 			// The groups sit at the two ends of the bar, so the separator
 			// starts over: a middot belongs between two segments, and the
 			// one that opened the right group had the whole gap on its left.
 			sep = false
 			for _, s := range h.StatusRight {
+
 				if s != "" && h.Data.ProjectPath != "" && s == ProjectSubtitle(h.Data.ProjectPath) && h.Actions.OpenFolder != nil {
 					if sep {
-						mono(ui.Text(c, "·")).FontSize(TypeBadge).TextColor(p.InkFaint)
+
+						mono(ui.Text("·")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkFaint))
 					}
 					sep = true
-					width, _ := c.Size()
-					ui.Button(c, "").Label("Switch workspace (status bar)").Tooltip(h.Data.ProjectPath+"\nSwitch workspace (⌘O)").
-						Height(statusBarHeight-2).MaxWidth(width/3).MinWidth(0).ClipX().Padding(Space0, Space2).
-						BorderWidth(0).Background(p.Window).Radius(RadiusChip).OnClick(h.Actions.OpenFolder).
-						Children(func() { mono(ui.Text(c, s)).FontSize(TypeBadge).TextColor(p.InkMuted).SingleLine().MinWidth(0) })
+
+					width := c.Size().Get().Width
+
+					ui.Button("").Label("Switch workspace (status bar)").Tooltip(h.Data.ProjectPath+"\nSwitch workspace (⌘O)").
+						Style(style.Height(statusBarHeight-2), style.MaxWidth(width/3), style.MinWidth(0), style.Overflow(style.ClipX), style.Padding(Space0, Space2), style.BorderWidth(0), style.Background(p.Window), style.Radius(RadiusChip)).OnClick(h.Actions.OpenFolder).
+						Children(func() {
+
+							mono(ui.Text(s)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted), style.SingleLine(true), style.MinWidth(0))
+						})
 				} else {
 					emit(s, false)
 				}
 			}
 			if h.Actions.ToggleReview != nil {
-				ui.Button(c, "Review").Label("Review changes ⌘R").Tooltip("Review changes (⌘R)").
-					Font(MonoFont).FontSize(TypeBadge).BorderWidth(0).Background(p.Window).TextColor(p.Ink).
-					Padding(Space0, Space3).OnClick(h.Actions.ToggleReview)
+
+				ui.Button("Review").Label("Review changes ⌘R").Tooltip("Review changes (⌘R)").
+					Style(style.Font(MonoFont), style.FontSize(TypeBadge), style.BorderWidth(0), style.Background(p.Window), style.TextColor(p.Ink), style.Padding(Space0, Space3)).OnClick(h.Actions.ToggleReview)
 			}
 			if len(h.Console.Runs) > 0 && h.Actions.ToggleConsole != nil {
 				// The console is the only place a window's runs are listed,
@@ -960,12 +1066,13 @@ func statusBar(c *ui.Context, h Host, p Palette) {
 				if consoleRunning(h.Console) {
 					col = p.Accent
 				}
-				ui.Button(c, "Console").Label("Console ⌘J").Tooltip("Show or hide the console (⌘J)").
-					Font(MonoFont).FontSize(TypeBadge).BorderWidth(0).Background(p.Window).TextColor(col).
-					Padding(Space0, Space3).OnClick(h.Actions.ToggleConsole)
+
+				ui.Button("Console").Label("Console ⌘J").Tooltip("Show or hide the console (⌘J)").
+					Style(style.Font(MonoFont), style.FontSize(TypeBadge), style.BorderWidth(0), style.Background(p.Window), style.TextColor(col), style.Padding(Space0, Space3)).OnClick(h.Actions.ToggleConsole)
 			}
 			if !sep {
-				mono(ui.Text(c, "Ready")).FontSize(TypeBadge).TextColor(p.InkMuted)
+
+				mono(ui.Text("Ready")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
 			}
 		})
 }
@@ -976,8 +1083,8 @@ func statusBar(c *ui.Context, h Host, p Palette) {
 // to the widest thing inside it — a text field's own width, on a palette —
 // and leave the list to find its own. label names the dialog for assistive
 // technology.
-func sheet(c *ui.Context, open *bool, p Palette, label string, content func()) {
-	sheetWithHeight(c, open, p, label, 0, content)
+func sheet(open *bool, p Palette, label string, content func()) {
+	sheetWithHeight(open, p, label, 0, content)
 }
 
 // sheetWithHeight is sheet with an optional fixed panel height. DialogBase
@@ -986,17 +1093,31 @@ func sheet(c *ui.Context, open *bool, p Palette, label string, content func()) {
 // with eleven very different pages does. A fixed height plus a scroll
 // viewport that Grows inside it keeps the dialog still. panelHeight 0 keeps
 // the content-sized behavior for sheets with a single, stable page.
-func sheetWithHeight(c *ui.Context, open *bool, p Palette, label string, panelHeight float32, content func()) {
-	width, height := c.Size()
-	ui.DialogBase(c, open, func(backdrop, panel ui.Element) {
-		backdrop.Background(p.Scrim)
-		panel.Padding(Space0).Gap(Space0).Radius(sheetRadius).Background(p.Window).Label(label).
-			Width(min(float32(contentMaxWidth), width-48)).MaxHeight(height-48).
-			BorderWidth(sheetBorderWidth).BorderColor(p.Hairline).Clip().Shadow(0, 18, 48, 0, p.SheetShadow)
+func sheetWithHeight(open *bool, p Palette, label string, panelHeight float32, content func()) {
+	sheetWithSignal(open, p, label, panelHeight, func(_ *ui.Signal[bool]) { content() })
+}
+
+func sheetWithSignal(open *bool, p Palette, label string, panelHeight float32, content func(*ui.Signal[bool])) {
+	visible := ui.NewSignal(*open)
+	ui.Watch(visible.Get, func(value, _ bool) { *open = value })
+	drawSheet(visible, func() Palette { return p }, label, panelHeight, content)
+}
+
+func drawSheet(visible *ui.Signal[bool], colors func() Palette, label string, panelHeight float32, content func(*ui.Signal[bool])) {
+	size := ui.Current().Size()
+	ui.DialogBase(visible, func(backdrop, panel ui.Element) {
+		backdrop.Style(style.Background(func() style.Color { return colors().Scrim }))
+		panel.Label(label).Style(
+			style.Padding(Space0), style.Gap(Space0), style.Radius(sheetRadius),
+			style.Background(func() style.Color { return colors().Window }), style.BorderWidth(sheetBorderWidth), style.BorderColor(func() style.Color { return colors().Hairline }),
+			style.Overflow(style.Clip), style.Shadow(func() style.BoxShadow { return style.BoxShadow{Y: 18, Blur: 48, Color: colors().SheetShadow} }),
+			style.Width(func() float32 { return min(float32(contentMaxWidth), size.Get().Width-48) }),
+			style.MaxHeight(func() float32 { return size.Get().Height - 48 }),
+		)
 		if panelHeight > 0 {
-			panel.Height(min(panelHeight, height-48))
+			panel.Style(style.Height(func() float32 { return min(panelHeight, size.Get().Height-48) }))
 		}
-		content()
+		content(visible)
 	})
 }
 
@@ -1090,125 +1211,108 @@ func paletteRows(h Host, query, prefix string, cmds []Command) []paletteRow {
 // of choices comes from — a combobox — shows its choices in a popup of its
 // own, sized to its anchor and hung over the window. A command palette is one
 // surface with a list in it, so the shell does the four keys itself.
-func commandPalette(c *ui.Context, h Host, sh *ShellState, p Palette) {
-	_, height := c.Size()
-	sheet(c, &sh.PaletteOpen, p, "Command palette", func() {
-		ui.Column(c).FillWidth().Children(func() {
-			// The field takes the whole width of the panel with nothing
-			// beside it inside the row, so the panel and the field share one
-			// left edge and the list lines up with both.
-			// TextInput's form styling recolors its border on focus/hover
-			// and rounds the bottom corners. This field is the sheet's
-			// header: keep native editing with a flat structural hairline.
-			field := ui.TextInputBase(c, &sh.PaletteQuery).Placeholder("Search commands…").
-				Label("Search commands").FontSize(TypeTitle).Padding(Space6, panelPad).
-				Radius(RadiusNone).BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).
-				Background(p.Window).FillWidth().AutoFocus()
-			groups := paletteGroupRows(h, sh.PaletteQuery)
-			rows := paletteCount(groups)
-			// A query that leaves less than the last one must not strand the
-			// highlight past the end of the list.
-			if sh.PaletteHighlight >= rows {
-				sh.PaletteHighlight = rows - 1
+func commandPalette(read func() Host, sh *ShellState, colors func() Palette) {
+	windowSize := ui.Current().Size()
+	query := ui.NewSignal(sh.PaletteQuery)
+	highlight := ui.NewSignal(sh.PaletteHighlight)
+	groups := ui.NewMemoFunc(func() []paletteGroup { return paletteGroupRows(read(), query.Get()) }, nil)
+	count := ui.NewMemo(func() int { return paletteCount(groups.Get()) })
+	visibleRows := make(map[int]ui.Element)
+	setHighlight := func(i int, reveal bool) {
+		sh.PaletteHighlight = i
+		highlight.Set(i)
+		if item, ok := visibleRows[i]; ok && reveal {
+			item.ScrollIntoView(ui.ScrollIntoViewOptions{})
+		}
+	}
+	drawSheet(sh.paletteOpen, colors, "Command palette", 0, func(open *ui.Signal[bool]) {
+		run := func(cmd Command) {
+			runCommand(read(), sh, cmd)
+			open.Set(sh.PaletteOpen)
+			if cmd.ID == "toggle-sidebar" || cmd.ID == "ask" {
+				sh.requestRefresh()
 			}
-			var moved bool
-			if rows > 0 {
-				switch {
-				case field.Shortcut(0, ui.KeyDown):
-					sh.PaletteHighlight, moved = min(sh.PaletteHighlight+1, rows-1), true
-				case field.Shortcut(0, ui.KeyUp):
-					sh.PaletteHighlight, moved = max(sh.PaletteHighlight-1, -1), true
-				}
-			}
-			// Typing filters the list and preselects its first row, so ⌘K,
-			// a few letters and Enter is the whole search.
-			if field.Changed() {
-				sh.PaletteHighlight, moved = 0, true
-			}
-			if moved {
-				sh.PaletteScrolled = ""
-			}
-			if field.Submitted() {
-				if row, ok := paletteHighlighted(groups, sh.PaletteHighlight); ok {
-					runCommand(h, sh, row.Command)
-				}
-			}
-			if rows == 0 {
-				ui.Row(c).FillWidth().Justify(ui.Center).Padding(Space10, panelPad).Children(func() {
-					ui.Text(c, "No matching command").FontSize(TypeInput).TextColor(p.InkMuted)
+		}
+		ui.Column().Style(style.Width(style.Fill)).Children(func() {
+			ui.TextInputBase(query).Placeholder("Search commands…").
+				OnChange(func() {
+					sh.PaletteQuery = query.Peek()
+					setHighlight(min(0, count.Get()-1), false)
+				}).
+				OnSubmit(func() {
+					if row, ok := paletteHighlighted(groups.Get(), highlight.Peek()); ok {
+						run(row.Command)
+					}
+				}).
+				Label("Search commands").Style(style.FontSize(TypeTitle), style.Padding(Space6, panelPad), style.Radius(RadiusNone), style.BorderColor(func() style.Color { return colors().Hairline }), style.Background(func() style.Color { return colors().Window }), style.Width(style.Fill), style.BorderWidth(0, 0, 1, 0)).
+				AutoFocus().
+				OnShortcut(0, ui.KeyDown, func() {
+					if n := count.Get(); n > 0 {
+						setHighlight(min(highlight.Peek()+1, n-1), true)
+					}
+				}).
+				OnShortcut(0, ui.KeyUp, func() {
+					setHighlight(max(highlight.Peek()-1, -1), true)
 				})
-			} else {
-				ui.Scroll(c).FillWidth().MaxHeight(paletteListMax(height)).Children(func() {
-					ui.Column(c).FillWidth().Padding(Space3).Gap(Space1).Children(func() {
-						index, hovered := 0, ""
-						for _, group := range groups {
-							group := group
-							ui.Row(c).FillWidth().Padding(Space4, panelPad, Space2, panelPad).AlignItems(ui.Center).Children(func() {
-								labelText(c, group.Title, p.InkMuted)
-								ui.Box(c).Grow(1)
-								mono(ui.Text(c, itoa(len(group.Rows)))).FontSize(TypeBadge).TextColor(p.Accent)
-							})
-							for _, row := range group.Rows {
-								row, i := row, index
-								index++
-								item := ui.Row(c).FillWidth().Padding(Space4, panelPad).Radius(RadiusChip).
-									AlignItems(ui.Center).Gap(Space5).
-									OnClick(func() { runCommand(h, sh, row.Command) })
-								switch {
-								case i == sh.PaletteHighlight:
-									stateSurface(item, p, true, false)
-								case item.Hovered():
-									// Entering a row moves the highlight into it,
-									// once: resting on it must not undo what the
-									// arrows just did.
-									if sh.PaletteHover != row.Key {
-										sh.PaletteHighlight, sh.PaletteHover = i, row.Key
-									}
-									stateSurface(item, p, false, true)
-								}
-								if item.Hovered() {
-									hovered = row.Key
-								}
-								// The row the arrows moved to is brought into
-								// view as they move, once, so the wheel can
-								// scroll on past it.
-								if i == sh.PaletteHighlight && sh.PaletteScrolled != row.Key {
-									item.ScrollIntoView()
-									sh.PaletteScrolled = row.Key
-								}
-								item.Children(func() {
-									iconCol := p.InkMuted
-									if i == sh.PaletteHighlight {
-										iconCol = p.Accent
-									}
-									ui.Icon(c, row.Icon).FontSize(IconLarge).TextColor(iconCol)
-									ui.Text(c, row.Label).FontSize(TypeInput).TextColor(p.Ink).SingleLine()
-									ui.Box(c).Grow(1)
-									if row.Hint != "" {
-										mono(ui.Text(c, row.Hint)).FontSize(TypeBadge).TextColor(p.InkFaint)
-									}
-									if i == sh.PaletteHighlight {
-										// The mark is on the row Enter
-										// would run; a footer legend
-										// would only describe it.
-										ui.Icon(c, IconReturn).Label("Run selected command").FontSize(IconCompact).TextColor(p.Accent)
-									}
+
+			ui.Show(func() bool { return count.Get() == 0 }, func() {
+				ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center), style.Padding(Space10, panelPad)).Children(func() {
+					ui.Text("No matching command").Style(style.FontSize(TypeInput), style.TextColor(func() style.Color { return colors().InkMuted }))
+				})
+			}, func() {
+				ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(func() float32 {
+					return paletteListMax(windowSize.Get().Height)
+				})).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(Space3), style.Gap(Space1)).Children(func() {
+						ui.Dynamic(func() {
+							p := colors()
+							index := 0
+							for _, group := range groups.Get() {
+								ui.Row().Style(style.Width(style.Fill), style.Padding(Space4, panelPad, Space2, panelPad), style.Align(style.Center)).Children(func() {
+									labelText(group.Title, p.InkMuted)
+									ui.Box().Style(style.Grow(1), style.MinWidth(0))
+									mono(ui.Text(itoa(len(group.Rows)))).Style(style.FontSize(TypeBadge), style.TextColor(p.Accent))
 								})
+								for _, row := range group.Rows {
+									i := index
+									index++
+									item := ui.Row().Key(row.Key).Label(row.Label).
+										Style(style.Width(style.Fill), style.Padding(Space4, panelPad), style.Radius(RadiusChip), style.Align(style.Center), style.Gap(Space5)).
+										OnClick(func() { run(row.Command) }).
+										OnHover(func(in bool) {
+											if in {
+												setHighlight(i, false)
+											}
+										})
+									visibleRows[i] = item
+									ui.OnCleanup(func() { delete(visibleRows, i) })
+									stateSurfaceWhen(item, p, func() bool { return i == highlight.Get() })
+									item.Children(func() {
+										ui.Icon(row.Icon).Style(style.FontSize(IconLarge), style.TextColor(func() style.Color {
+											if i == highlight.Get() {
+												return p.Accent
+											}
+											return p.InkMuted
+										}))
+										ui.Text(row.Label).Style(style.FontSize(TypeInput), style.TextColor(p.Ink), style.SingleLine(true))
+										ui.Box().Style(style.Grow(1), style.MinWidth(0))
+										if row.Hint != "" {
+											mono(ui.Text(row.Hint)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkFaint))
+										}
+										ui.Show(func() bool { return i == highlight.Get() }, func() {
+											ui.Icon(IconReturn).Label("Run selected command").Style(style.FontSize(IconCompact), style.TextColor(p.Accent))
+										})
+									})
+								}
 							}
-						}
-						sh.PaletteHover = hovered
+						})
 					})
 				})
-			}
-			// The footer reports how many commands matched. How to move
-			// between them is on the highlighted row itself.
-			ui.Row(c).FillWidth().Padding(Space4, panelPad).AlignItems(ui.Center).
-				Label("Command palette footer").
-				Background(p.Surface).
-				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).
+			})
+			ui.Row().Style(style.Width(style.Fill), style.Padding(Space4, panelPad), style.Align(style.Center), style.Background(func() style.Color { return colors().Surface }), style.BorderColor(func() style.Color { return colors().Hairline }), style.BorderWidth(1, 0, 0, 0)).Label("Command palette footer").
 				Children(func() {
-					ui.Box(c).Grow(1)
-					mono(ui.Text(c, itoa(rows)+" commands")).FontSize(TypeBadge).TextColor(p.InkFaint)
+					ui.Box().Style(style.Grow(1), style.MinWidth(0))
+					mono(ui.Text(func() string { return itoa(count.Get()) + " commands" })).Style(style.FontSize(TypeBadge), style.TextColor(func() style.Color { return colors().InkFaint }))
 				})
 		})
 	})
@@ -1291,8 +1395,10 @@ func paletteAction(a Actions, id string) func() {
 // askDialog is the native front end for fx ask. It keeps the one-shot
 // request out of a terminal: the result is parsed from --json and shown here,
 // while the prompt and the console stay available for the main conversation.
-func askDialog(c *ui.Context, h Host, sh *ShellState, p Palette) {
-	_, height := c.Size()
+func askDialog(h Host, sh *ShellState, p Palette) {
+	c := ui.Current()
+
+	height := c.Size().Get().Height
 	if sh.AskAccess == "" {
 		sh.AskAccess = "auto"
 	}
@@ -1302,125 +1408,168 @@ func askDialog(c *ui.Context, h Host, sh *ShellState, p Palette) {
 	if sh.AskUltra == "" {
 		sh.AskUltra = "default"
 	}
-	sheet(c, &sh.AskOpen, p, "Quick ask", func() {
-		ui.Column(c).FillWidth().MaxWidth(contentMaxWidth).Background(p.Window).
-			Radius(sheetRadius).
+	sheetWithSignal(&sh.AskOpen, p, "Quick ask", 0, func(open *ui.Signal[bool]) {
+
+		ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentMaxWidth), style.Background(p.Window), style.Radius(sheetRadius)).
 			Children(func() {
-				ui.Column(c).FillWidth().Padding(Space7, panelPad, Space6, panelPad).
-					BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).
+
+				ui.Column().Style(style.Width(style.Fill), style.Padding(Space7, panelPad, Space6, panelPad), style.BorderColor(p.Hairline), style.BorderWidth(0, 0, 1, 0)).
 					Children(func() {
 						// The title, the fields and Run are the whole
 						// explanation; a lede would restate the form.
-						sheetTitle(c, "Quick ask", p.InkStrong)
+						sheetTitle("Quick ask", p.InkStrong)
 					})
-				ui.Scroll(c).FillWidth().MaxHeight(min(float32(430), max(float32(120), height-230))).Children(func() {
-					ui.Column(c).FillWidth().Padding(Space6, panelPad, Space4, panelPad).Gap(Space4).Children(func() {
+
+				ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(min(float32(430), max(float32(120), height-230)))).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(Space6, panelPad, Space4, panelPad), style.Gap(Space4)).Children(func() {
 						field := func(label string, build func()) {
-							ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-								mono(ui.Text(c, label)).FontSize(TypeBadge).TextColor(p.InkMuted)
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+
+								mono(ui.Text(label)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
 								build()
 							})
 						}
 						field("Prompt", func() {
-							ui.TextArea(c, &sh.AskPrompt).Label("Prompt").FontSize(TypeInput).Lines(2, 5).FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextArea(bindFormValue(&sh.AskPrompt)).Lines(2, 5).Label("Prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Model override", func() {
-							ui.TextInput(c, &sh.AskModel).Placeholder("provider/model").FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextInput(bindFormValue(&sh.AskModel)).Placeholder("provider/model").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Reasoning effort", func() {
-							ui.TextInput(c, &sh.AskEffort).Placeholder("auto, minimal, low, medium, high, xhigh").FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextInput(bindFormValue(&sh.AskEffort)).Placeholder("auto, minimal, low, medium, high, xhigh").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Additional directories", func() {
 							// The format rides in the empty control, where
 							// it belongs, instead of a paragraph beside it.
-							ui.TextArea(c, &sh.AskAddDirs).Label("Additional directories").FontSize(TypeInput).Placeholder("one absolute path per line").Lines(1, 3).FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextArea(bindFormValue(&sh.AskAddDirs)).Placeholder("one absolute path per line").Lines(1, 3).Label("Additional directories").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Context limit overrides", func() {
-							ui.TextArea(c, &sh.AskContextLimits).Label("Context limit overrides").FontSize(TypeInput).Placeholder("NAME=BYTES|off, one per line").Lines(1, 3).FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextArea(bindFormValue(&sh.AskContextLimits)).Placeholder("NAME=BYTES|off, one per line").Lines(1, 3).Label("Context limit overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
-						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-							mono(ui.Text(c, "Access")).FontSize(TypeBadge).TextColor(p.InkMuted)
-							ui.RadioGroup(c, func() {
-								ui.Radio(c, &sh.AskAccess, "auto", "Auto · rules, then review").FontSize(TypeControl)
-								ui.Radio(c, &sh.AskAccess, "ask", "Ask in terminal").FontSize(TypeControl)
-								ui.Radio(c, &sh.AskAccess, "full-access", "Full access").FontSize(TypeControl)
+						ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+
+							mono(ui.Text("Access")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
+							ui.RadioGroup(func() {
+								choiceAskAccess := bindFormValue(&sh.AskAccess)
+
+								ui.Radio(choiceAskAccess, "auto", "Auto · rules, then review").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceAskAccess, "ask", "Ask in terminal").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceAskAccess, "full-access", "Full access").Style(style.FontSize(TypeControl))
 							})
 						})
-						ui.Row(c).FillWidth().Gap(Space9).Children(func() {
-							ui.Column(c).Grow(1).MinWidth(0).Gap(Space1).Children(func() {
-								mono(ui.Text(c, "Fast mode")).FontSize(TypeBadge).TextColor(p.InkMuted)
-								ui.RadioGroup(c, func() {
-									ui.Radio(c, &sh.AskFast, "default", "Default").FontSize(TypeControl)
-									ui.Radio(c, &sh.AskFast, "on", "On").FontSize(TypeControl)
-									ui.Radio(c, &sh.AskFast, "off", "Off").FontSize(TypeControl)
+						ui.Row().Style(style.Width(style.Fill), style.Gap(Space9)).Children(func() {
+							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(Space1)).Children(func() {
+
+								mono(ui.Text("Fast mode")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
+								ui.RadioGroup(func() {
+									choiceAskFast := bindFormValue(&sh.AskFast)
+
+									ui.Radio(choiceAskFast, "default", "Default").Style(style.FontSize(TypeControl))
+
+									ui.Radio(choiceAskFast, "on", "On").Style(style.FontSize(TypeControl))
+
+									ui.Radio(choiceAskFast, "off", "Off").Style(style.FontSize(TypeControl))
 								})
 							})
-							ui.Column(c).Grow(1).MinWidth(0).Gap(Space1).Children(func() {
-								mono(ui.Text(c, "Ultra mode")).FontSize(TypeBadge).TextColor(p.InkMuted)
-								ui.RadioGroup(c, func() {
-									ui.Radio(c, &sh.AskUltra, "default", "Default").FontSize(TypeControl)
-									ui.Radio(c, &sh.AskUltra, "on", "On").FontSize(TypeControl)
-									ui.Radio(c, &sh.AskUltra, "off", "Off").FontSize(TypeControl)
+							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(Space1)).Children(func() {
+
+								mono(ui.Text("Ultra mode")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
+								ui.RadioGroup(func() {
+									choiceAskUltra := bindFormValue(&sh.AskUltra)
+
+									ui.Radio(choiceAskUltra, "default", "Default").Style(style.FontSize(TypeControl))
+
+									ui.Radio(choiceAskUltra, "on", "On").Style(style.FontSize(TypeControl))
+
+									ui.Radio(choiceAskUltra, "off", "Off").Style(style.FontSize(TypeControl))
 								})
 							})
 						})
-						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-							ui.Checkbox(c, &sh.AskNoSave, "Do not save this request as a session").FontSize(TypeControl).Disabled(sh.AskBusy)
-							ui.Checkbox(c, &sh.AskStrict, "Restrict gateway providers to the order below").FontSize(TypeControl).Disabled(sh.AskBusy)
-							ui.Checkbox(c, &sh.AskNoAdditionalDirs, "Ignore saved additional directories").FontSize(TypeControl).Disabled(sh.AskBusy)
+						ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+
+							ui.Checkbox(bindFormValue(&sh.AskNoSave), "Do not save this request as a session").Style(style.FontSize(TypeControl)).Disabled(sh.AskBusy)
+
+							ui.Checkbox(bindFormValue(&sh.AskStrict), "Restrict gateway providers to the order below").Style(style.FontSize(TypeControl)).Disabled(sh.AskBusy)
+
+							ui.Checkbox(bindFormValue(&sh.AskNoAdditionalDirs), "Ignore saved additional directories").Style(style.FontSize(TypeControl)).Disabled(sh.AskBusy)
 						})
 						field("Provider override", func() {
-							ui.TextInput(c, &sh.AskProvider).Placeholder("gateway, codex, grok").FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextInput(bindFormValue(&sh.AskProvider)).Placeholder("gateway, codex, grok").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Config overrides", func() {
-							ui.TextArea(c, &sh.AskConfig).Label("Config overrides").FontSize(TypeInput).Placeholder("key=value, one per line").Lines(1, 3).FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextArea(bindFormValue(&sh.AskConfig)).Placeholder("key=value, one per line").Lines(1, 3).Label("Config overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("fx timeout (seconds)", func() {
-							ui.TextInput(c, &sh.AskTimeout).Placeholder("fx --timeout").FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextInput(bindFormValue(&sh.AskTimeout)).Placeholder("fx --timeout").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Wait limit (minutes)", func() {
-							ui.TextInput(c, &sh.AskWaitMinutes).Placeholder("10").FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextInput(bindFormValue(&sh.AskWaitMinutes)).Placeholder("10").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Provider order (optional, comma-separated)", func() {
-							ui.TextInput(c, &sh.AskProviderOrder).Placeholder("gateway-a,gateway-b").FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextInput(bindFormValue(&sh.AskProviderOrder)).Placeholder("gateway-a,gateway-b").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Resume session (last or id, optional)", func() {
-							ui.TextInput(c, &sh.AskSession).Placeholder("last").FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextInput(bindFormValue(&sh.AskSession)).Placeholder("last").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("System prompt override (optional)", func() {
-							ui.TextArea(c, &sh.AskSystem).Label("System prompt").FontSize(TypeInput).Lines(1, 3).FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextArea(bindFormValue(&sh.AskSystem)).Lines(1, 3).Label("System prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
 						field("Image paths (one per line, optional)", func() {
-							ui.TextArea(c, &sh.AskImages).Label("Image paths").FontSize(TypeInput).Lines(1, 3).FillWidth().Disabled(sh.AskBusy)
+
+							ui.TextArea(bindFormValue(&sh.AskImages)).Lines(1, 3).Label("Image paths").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
 						})
+
 						if sh.AskBusy {
-							ui.Text(c, "Running fx ask…").FontSize(TypeControl).TextColor(p.InkMuted)
+
+							ui.Text("Running fx ask…").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
 						}
+
 						if sh.AskProblem != "" {
-							ui.Text(c, sh.AskProblem).FontSize(TypeControl).TextColor(p.Danger).Wrap().Selectable()
+
+							ui.Text(sh.AskProblem).Style(style.FontSize(TypeControl), style.TextColor(p.Danger)).Selectable()
 						}
+
 						if sh.AskOutput != "" || sh.AskMeta != "" {
-							ui.Column(c).FillWidth().Gap(Space2).Children(func() {
-								mono(ui.Text(c, "Result")).FontSize(TypeBadge).TextColor(p.InkMuted)
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
+
+								mono(ui.Text("Result")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
 								if sh.AskMeta != "" {
-									ui.Text(c, sh.AskMeta).Font(MonoFont).FontSize(TypeBadge).TextColor(p.InkMuted).Wrap()
+
+									ui.Text(sh.AskMeta).Style(style.Font(MonoFont), style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
 								}
 								if sh.AskOutput != "" {
-									ui.Scroll(c).FillWidth().MaxHeight(180).Children(func() {
-										ui.Text(c, sh.AskOutput).FontSize(TypeInput).TextColor(p.Ink).Wrap().Selectable().Padding(Space4, Space5).Background(p.Sunken)
+									ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(180)).Children(func() {
+
+										ui.Text(sh.AskOutput).Style(style.FontSize(TypeInput), style.TextColor(p.Ink), style.Padding(Space4, Space5), style.Background(p.Sunken)).Selectable()
 									})
 								}
 							})
 						}
+
 						if len(sh.AskAgents) > 0 {
-							ui.Button(c, fmt.Sprintf("Subagent usage (%d)", len(sh.AskAgents))).FontSize(TypeControl).OnClick(func() {
+							ui.Button(fmt.Sprintf("Subagent usage (%d)", len(sh.AskAgents))).Style(style.FontSize(TypeControl)).OnClick(func() {
 								sh.AskAgentsOpen = !sh.AskAgentsOpen
 							})
 							if sh.AskAgentsOpen {
-								ui.Scroll(c).FillWidth().MaxHeight(180).Children(func() {
-									ui.Column(c).FillWidth().Gap(Space2).Children(func() {
+								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(180)).Children(func() {
+									ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
 										for _, agent := range sh.AskAgents {
-											ui.Text(c, agent.Label+" · "+agent.Value).FontSize(TypeLabel).TextColor(p.InkMuted).Selectable().Wrap()
+
+											ui.Text(agent.Label+" · "+agent.Value).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted)).Selectable()
 										}
 									})
 								})
@@ -1428,9 +1577,10 @@ func askDialog(c *ui.Context, h Host, sh *ShellState, p Palette) {
 						}
 					})
 				})
-				ui.Row(c).FillWidth().Padding(Space5, panelPad, Space6, panelPad).Gap(Space4).Justify(ui.End).
-					BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).Children(func() {
-					ui.Button(c, "Cancel").Padding(Space3, Space7).Radius(controlRadius).TextColor(p.Ink).
+
+				ui.Row().Style(style.Width(style.Fill), style.Padding(Space5, panelPad, Space6, panelPad), style.Gap(Space4), style.Justify(style.End), style.BorderColor(p.Hairline), style.BorderWidth(1, 0, 0, 0)).Children(func() {
+
+					ui.Button("Cancel").Style(style.Padding(Space3, Space7), style.Radius(controlRadius), style.TextColor(p.Ink)).
 						Disabled(sh.AskBusy && h.Actions.CancelAsk == nil).
 						OnClick(func() {
 							if sh.AskBusy {
@@ -1440,8 +1590,10 @@ func askDialog(c *ui.Context, h Host, sh *ShellState, p Palette) {
 								return
 							}
 							sh.AskOpen = false
+							open.Set(false)
 						})
-					ui.PrimaryButton(c, "Run").Background(p.Ink).Padding(Space3, Space7).Disabled(sh.AskBusy).
+
+					ui.PrimaryButton("Run").Style(style.Background(p.Ink), style.Padding(Space3, Space7)).Disabled(sh.AskBusy).
 						OnClick(func() {
 							prompt := strings.TrimSpace(sh.AskPrompt)
 							if prompt == "" {
@@ -1468,6 +1620,7 @@ func askDialog(c *ui.Context, h Host, sh *ShellState, p Palette) {
 							}
 							sh.AskPrompt = ""
 							sh.AskOpen = false
+							open.Set(false)
 							if h.Actions.Ask != nil {
 								h.Actions.Ask(prompt)
 							}
@@ -1505,14 +1658,16 @@ func runCommand(h Host, sh *ShellState, cmd Command) {
 
 // PrimaryButton is the neutral primary action; always use it instead of
 // ui.PrimaryButton, whose fill follows the system accent.
-func PrimaryButton(c *ui.Context, label string, onClick func()) ui.Element {
-	return ui.PrimaryButton(c, label).Background(palette(c.Theme()).Ink).TextColor(palette(c.Theme()).OnInk).OnClick(onClick)
+func PrimaryButton(label string, onClick func()) ui.Element {
+	c := ui.Current()
+
+	return ui.PrimaryButton(label).Style(style.Background(palette(c.Theme()).Ink), style.TextColor(palette(c.Theme()).OnInk)).OnClick(onClick)
 }
 
 // AppearanceChoices edits the Preferences draft.
-func AppearanceChoices(c *ui.Context, selected *prefs.Appearance) {
-	p := palette(c.Theme())
-	ui.RadioGroup(c, func() {
+func AppearanceChoices(selectedSignal *ui.Signal[prefs.Appearance]) {
+	p := themedPalette
+	ui.RadioGroup(func() {
 		for _, option := range []struct {
 			name  string
 			value prefs.Appearance
@@ -1522,52 +1677,60 @@ func AppearanceChoices(c *ui.Context, selected *prefs.Appearance) {
 			{"Light", prefs.AppearanceLight},
 			{"Emerald", prefs.AppearanceEmerald},
 		} {
-			c.Key(option.value)
-			segment := ui.RadioBase(c, selected, option.value).Label(option.name).
-				Height(26).Padding(Space0, ButtonPadX).Radius(RadiusControl).AlignItems(ui.Center).Justify(ui.Center)
-			stateSurface(segment, p, *selected == option.value, segment.Hovered()).Children(func() {
-				ui.Text(c, option.name).FontSize(TypeControl).TextColor(p.Ink).SingleLine()
+
+			segment := ui.RadioBase(selectedSignal, option.value).Key(option.value).Label(option.name).
+				Style(style.Height(26), style.Padding(Space0, ButtonPadX), style.Radius(RadiusControl), style.Align(style.Center), style.Justify(style.Center))
+
+			stateSurfaceWhen(segment, p, func() bool { return selectedSignal.Get() == option.value }).Children(func() {
+
+				ui.Text(option.name).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.SingleLine(true))
 			})
 		}
-	}).Row().Gap(Space1).Padding(Space1).Radius(RadiusBubble).
-		Background(p.Sunken).Shrink(0).Label("Theme")
+	}).Style(style.Direction(style.Horizontal), style.Gap(Space1), style.Padding(Space1), style.Radius(RadiusBubble), style.Background(p.Sunken), style.NoShrink(true)).Label("Theme")
 }
 
-func CenterPage(c *ui.Context, index, title, subtitle string, primaryLabel string, onPrimary func()) {
-	CenterSteps(c, index, title, subtitle, nil, primaryLabel, onPrimary, nil)
+func CenterPage(index, title, subtitle string, primaryLabel string, onPrimary func()) {
+	CenterSteps(index, title, subtitle, nil, primaryLabel, onPrimary, nil)
 }
 
 // CenterSteps renders a center page with an optional setup
 // checklist (the setup screen) and optional secondary rows.
-func CenterSteps(c *ui.Context, index, title, subtitle string, steps []Step, primaryLabel string, onPrimary func(), secondary []struct {
+func CenterSteps(index, title, subtitle string, steps []Step, primaryLabel string, onPrimary func(), secondary []struct {
 	Label   string
 	OnClick func()
 }) {
+	c := ui.Current()
 	p := palette(c.Theme())
-	_, height := c.Size()
-	ui.Scroll(c).Fill().Children(func() {
+
+	height := c.Size().Get().Height
+	ui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 		// FillWidth capped at contentMaxWidth: a fixed 560 column overflows
 		// its parent in a narrow window, as the first real run showed.
-		ui.Column(c).FillWidth().MinHeight(max(0, height-titleBarHeight-statusBarHeight)).Center().Padding(Space16, Space12).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(contentMaxWidth).Gap(Space6).AlignItems(ui.Start).Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(Space4).Children(func() {
-					ui.Row(c).Width(30).Height(30).Center().Radius(RadiusControl).Background(p.Surface).
-						BorderWidth(1).BorderColor(p.Edge).Children(func() {
-						ui.Text(c, brand.Monogram).Font(MonoFont).FontSize(TypeInput).FontWeight(600).TextColor(p.InkStrong)
+
+		ui.Column().Style(style.Width(style.Fill), style.MinHeight(max(0, height-titleBarHeight-statusBarHeight)), style.Align(style.Center), style.Justify(style.Center), style.Padding(Space16, Space12)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentMaxWidth), style.Gap(Space6), style.Align(style.Start)).Children(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(Space4)).Children(func() {
+
+					ui.Row().Style(style.Width(30), style.Height(30), style.Align(style.Center), style.Justify(style.Center), style.Radius(RadiusControl), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Edge)).Children(func() {
+
+						ui.Text(brand.Monogram).Style(style.Font(MonoFont), style.FontSize(TypeInput), style.FontWeight(600), style.TextColor(p.InkStrong))
 					})
-					ui.Text(c, brand.Name).Font(MonoFont).FontSize(DisplayTitle).FontWeight(600).LetterSpacing(-0.6).TextColor(p.InkStrong)
-					ui.Box(c).Grow(1)
+
+					ui.Text(brand.Name).Style(style.Font(MonoFont), style.FontSize(DisplayTitle), style.FontWeight(600), style.LetterSpacing(-0.6), style.TextColor(p.InkStrong))
+					ui.Box().Style(style.Grow(1))
 					if index != "" {
-						badge(c, p, index, p.Accent)
+						badge(p, index, p.Accent)
 					}
 				})
-				ui.Text(c, title).Font(SansFont).FontSize(DisplayTitle).FontWeight(500).LetterSpacing(-0.6).TextColor(p.InkStrong)
+
+				ui.Text(title).Style(style.Font(SansFont), style.FontSize(DisplayTitle), style.FontWeight(500), style.LetterSpacing(-0.6), style.TextColor(p.InkStrong))
 				if subtitle != "" {
-					ui.Text(c, subtitle).FontSize(TypeTitle).TextColor(p.InkMuted)
+
+					ui.Text(subtitle).Style(style.FontSize(TypeTitle), style.TextColor(p.InkMuted))
 				}
 				if len(steps) > 0 {
-					ui.Column(c).FillWidth().Padding(Space8, Space0, Space0, Space0).Children(func() {
-						hairlineH(c, p)
+					ui.Column().Style(style.Width(style.Fill), style.Padding(Space8, Space0, Space0, Space0)).Children(func() {
+						hairlineH(p)
 						for i, st := range steps {
 							st := st
 							numCol := p.InkMuted
@@ -1579,28 +1742,34 @@ func CenterSteps(c *ui.Context, index, title, subtitle string, steps []Step, pri
 							case "failed":
 								numCol = p.Danger
 							}
-							ui.Row(c).FillWidth().Padding(Space5, Space0).AlignItems(ui.Center).Gap(Space7).
-								BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).
+
+							ui.Row().Style(style.Width(style.Fill), style.Padding(Space5, Space0), style.Align(style.Center), style.Gap(Space7), style.BorderColor(p.Hairline), style.BorderWidth(0, 0, 1, 0)).
 								Children(func() {
-									mono(ui.Text(c, fmt.Sprintf("%02d", i+1))).FontSize(TypeLabel).TextColor(numCol)
-									ui.Text(c, st.Title).FontSize(TypeInput).FontWeight(500).TextColor(p.InkStrong)
-									ui.Box(c).Grow(1)
+
+									mono(ui.Textf("%02d", i+1)).Style(style.FontSize(TypeLabel), style.TextColor(numCol))
+
+									ui.Text(st.Title).Style(style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.InkStrong))
+									ui.Box().Style(style.Grow(1))
 									if st.Note != "" {
-										ui.Text(c, st.Note).FontSize(TypeControl).TextColor(p.InkMuted).SingleLine()
+
+										ui.Text(st.Note).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted), style.SingleLine(true))
 									}
 								})
 						}
 					})
 				}
+
 				if primaryLabel != "" && onPrimary != nil {
-					ui.PrimaryButton(c, primaryLabel).Background(p.Ink).TextColor(p.OnInk).OnClick(onPrimary)
+
+					ui.PrimaryButton(primaryLabel).Style(style.Background(p.Ink), style.TextColor(p.OnInk)).OnClick(onPrimary)
 				}
 				for _, s := range secondary {
 					s := s
 					if s.OnClick == nil {
 						continue
 					}
-					ui.Button(c, s.Label).Padding(Space3, Space7).Radius(controlRadius).TextColor(p.Ink).OnClick(s.OnClick)
+
+					ui.Button(s.Label).Style(style.Padding(Space3, Space7), style.Radius(controlRadius), style.TextColor(p.Ink)).OnClick(s.OnClick)
 				}
 			})
 		})
@@ -1608,30 +1777,34 @@ func CenterSteps(c *ui.Context, index, title, subtitle string, steps []Step, pri
 }
 
 // RecentGrid is the picker's list of recent project folders.
-func RecentGrid(c *ui.Context, recents []string, onOpen func(path string)) {
+func RecentGrid(recents []string, onOpen func(path string)) {
+	c := ui.Current()
 	p := palette(c.Theme())
-	ui.Column(c).FillWidth().MaxWidth(contentMaxWidth).Gap(Space2).Children(func() {
+	ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentMaxWidth), style.Gap(Space2)).Children(func() {
 		for i, path := range recents {
 			if i >= 6 {
 				break
 			}
 			path := path
-			c.Key(path)
-			row := ui.ButtonBase(c).Label("Open recent "+path).FillWidth().Padding(Space5, Space6).Gap(Space5).Radius(RadiusChip).Background(p.Surface).BorderWidth(1).BorderColor(p.Hairline).Tooltip(ProjectSubtitle(path)).OnClick(func() {
+
+			row := ui.ButtonBase().Key(path).Label("Open recent "+path).Style(style.Width(style.Fill), style.Padding(Space5, Space6), style.Gap(Space5), style.Radius(RadiusChip), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline)).Tooltip(ProjectSubtitle(path)).OnClick(func() {
 				if onOpen != nil {
 					onOpen(path)
 				}
 			})
-			if row.Hovered() {
-				row.Background(p.SurfaceHi)
-			}
+
+			stateSurface(row, p, false)
 			row.Children(func() {
-				ui.Icon(c, IconExplorer).FontSize(IconXL).TextColor(p.InkMuted)
-				ui.Column(c).Grow(1).MinWidth(0).Gap(Space1).Children(func() {
-					ui.Text(c, filepath.Base(path)).FontSize(TypeInput).FontWeight(500).TextColor(p.InkStrong).SingleLine()
-					mono(ui.Text(c, ProjectSubtitle(path))).FontSize(TypeBadge).TextColor(p.InkMuted).SingleLine()
+
+				ui.Icon(IconExplorer).Style(style.FontSize(IconXL), style.TextColor(p.InkMuted))
+				ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(Space1)).Children(func() {
+
+					ui.Text(filepath.Base(path)).Style(style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.InkStrong), style.SingleLine(true))
+
+					mono(ui.Text(ProjectSubtitle(path))).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted), style.SingleLine(true))
 				})
-				ui.Icon(c, IconChevron).FontSize(IconSmall).TextColor(p.InkMuted)
+
+				ui.Icon(IconChevron).Style(style.FontSize(IconSmall), style.TextColor(p.InkMuted))
 			})
 		}
 	})

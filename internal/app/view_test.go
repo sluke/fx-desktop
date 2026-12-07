@@ -17,7 +17,7 @@ func TestPickerViewRenders(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
 	c.fxVersion = "fx v0.0.13"
-	ts := ui.NewTester(c.pickerView, 1280, 800)
+	ts := ui.NewTester(c.pickerView, float32(1280), float32(800))
 	for _, want := range []string{"Fenghuang — Open a project", "FH", "Choose folder…", "fx v0.0.13"} {
 		if !ts.HasText(want) {
 			t.Errorf("picker is missing %q\nhave: %v", want, ts.Texts())
@@ -26,7 +26,7 @@ func TestPickerViewRenders(t *testing.T) {
 	for _, name := range []string{"one", "two", "three", "four", "five", "six"} {
 		c.projects.Touch(filepath.Join(t.TempDir(), name))
 	}
-	narrow := ui.NewTester(c.pickerView, 640, 480)
+	narrow := ui.NewTester(c.pickerView, float32(640), float32(480))
 	if r, ok := narrow.Find("Choose folder…"); !ok || r.Y < 52 || r.Y+r.H > 456 {
 		t.Fatalf("primary action hidden in a short picker: %+v, found=%v", r, ok)
 	}
@@ -36,7 +36,7 @@ func TestPickerViewRenders(t *testing.T) {
 func TestPickerViewWithoutVersion(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
-	ts := ui.NewTester(c.pickerView, 1280, 800)
+	ts := ui.NewTester(c.pickerView, float32(1280), float32(800))
 	if !ts.HasText("Select a folder to run the fx agent") {
 		t.Errorf("lede: %v", ts.Texts())
 	}
@@ -47,7 +47,7 @@ func TestPickerViewWithoutVersion(t *testing.T) {
 func TestPickerChooseFolderDefersNativeDialog(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
-	ts := ui.NewTester(c.pickerView, 1280, 800)
+	ts := ui.NewTester(c.pickerView, float32(1280), float32(800))
 	ts.Click("Choose folder…")
 	if !ts.HasText("Open a project") {
 		t.Fatal("picker disappeared while the dialog was only queued")
@@ -58,7 +58,7 @@ func TestPickerMissingRecentDefersErrorDialog(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
 	c.projects.Touch(filepath.Join(t.TempDir(), "missing-project"))
-	ts := ui.NewTester(c.pickerView, 1280, 800)
+	ts := ui.NewTester(c.pickerView, float32(1280), float32(800))
 	ts.Click("missing-project")
 	if !ts.HasText("Open a project") {
 		t.Fatal("picker must remain available until the native action runs")
@@ -83,8 +83,8 @@ func TestSessionButtonsDeferNativeDialogs(t *testing.T) {
 			c := NewCoordinator()
 			s := &ProjectWindow{coord: c, project: tc.data.ProjectPath, shell: chrome.DefaultShell()}
 			s.shell.ReviewOpen = tc.review
-			ts := ui.NewTester(func(ctx *ui.Context) {
-				chrome.Frame(ctx, chrome.Host{
+			ts := ui.NewTester(func() {
+				chrome.Frame(chrome.Host{
 					Shell: &s.shell, Actions: c.sessionActions(s), Data: tc.data,
 					Review: chrome.ReviewData{
 						Open:      tc.review,
@@ -105,7 +105,7 @@ func TestSessionButtonsDeferNativeDialogs(t *testing.T) {
 func TestWelcomeViewRendersInstallStep(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
-	ts := ui.NewTester(c.welcomeView, 1280, 800)
+	ts := ui.NewTester(c.welcomeView, float32(1280), float32(800))
 	for _, want := range []string{"Fenghuang — Setup", "Fenghuang", "FH", "Install the fx CLI", "Download fx", "Documentation"} {
 		if !ts.HasText(want) {
 			t.Errorf("welcome is missing %q\nhave: %v", want, ts.Texts())
@@ -118,7 +118,7 @@ func TestWelcomeViewRendersBusyState(t *testing.T) {
 	c := NewCoordinator()
 	c.welcomeState.busy = true
 	c.welcomeState.status = "Downloading…"
-	ts := ui.NewTester(c.welcomeView, 1280, 800)
+	ts := ui.NewTester(c.welcomeView, float32(1280), float32(800))
 	if !ts.HasText("Downloading…") {
 		t.Errorf("busy status: %v", ts.Texts())
 	}
@@ -134,7 +134,7 @@ func TestWelcomeViewExplainsBrokenBinary(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
 	c.fxBroken = true
-	ts := ui.NewTester(c.welcomeView, 1280, 800)
+	ts := ui.NewTester(c.welcomeView, float32(1280), float32(800))
 	for _, want := range []string{"Repair the fx CLI", "could not be started", "Download fx"} {
 		if !ts.HasText(want) {
 			t.Errorf("repair screen is missing %q\nhave: %v", want, ts.Texts())
@@ -148,7 +148,7 @@ func TestWelcomeViewExplainsBrokenBinary(t *testing.T) {
 func TestPrefsViewRendersEverySection(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
-	ts := ui.NewTester(c.prefsView, 640, 720)
+	ts := ui.NewTester(c.prefsView, float32(640), float32(720))
 	for _, want := range []string{
 		"Preferences",
 		"Default project folder", "Font family", "Font size", "Appearance",
@@ -168,7 +168,7 @@ func TestPrefsViewRendersEverySection(t *testing.T) {
 func TestPrefsViewFitsMinimumWindow(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
-	ts := ui.NewTester(c.prefsView, 520, 480)
+	ts := ui.NewTester(c.prefsView, float32(520), float32(480))
 	for _, label := range []string{"Save", "Revert"} {
 		r, ok := ts.Find(label)
 		if !ok || r.X < 0 || r.Y < 0 || r.X+r.W > 520.5 || r.Y+r.H > 480.5 {
@@ -191,8 +191,8 @@ func TestWelcomeActionsReachableAtMinimumHeight(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
 	c.welcomeState.shell = chrome.DefaultShell()
-	ts := ui.NewTester(c.welcomeView, 720, 480)
-	ts.Scroll(360, 300, 0, 480)
+	ts := ui.NewTester(c.welcomeView, float32(720), float32(480))
+	ts.Scroll(ui.Point{X: 360, Y: 300}, 0, 480)
 	for _, label := range []string{"Download fx", "Documentation"} {
 		rect, ok := ts.Find(label)
 		if !ok || rect.H < 12 || rect.Y < 52 || rect.Y+rect.H > 456 {
@@ -208,7 +208,7 @@ func TestHistoryDismissCancelsOnlyRead(t *testing.T) {
 	}{
 		{"button", func(ts *ui.Tester) { _ = ts.Click("Close") }},
 		{"escape", func(ts *ui.Tester) { ts.Key(0, ui.KeyEscape) }},
-		{"backdrop", func(ts *ui.Tester) { ts.ClickAt(15, 350) }},
+		{"backdrop", func(ts *ui.Tester) { ts.ClickAt(ui.Point{X: 15, Y: 350}) }},
 	} {
 		t.Run(dismiss.name, func(t *testing.T) {
 			c := &Coordinator{}
@@ -220,9 +220,9 @@ func TestHistoryDismissCancelsOnlyRead(t *testing.T) {
 			if !started {
 				t.Fatal("fixture could not start the deletion gate")
 			}
-			ts := ui.NewTester(func(ctx *ui.Context) {
+			ts := ui.NewTester(func() {
 				_, _, _, h := s.optionalHosts(c)
-				chrome.Frame(ctx, chrome.Host{Shell: &s.shell, History: h, Actions: chrome.Actions{OpenHistory: func() {}}})
+				chrome.Frame(chrome.Host{Shell: &s.shell, History: h, Actions: chrome.Actions{OpenHistory: func() {}}})
 			}, 1280, 800)
 			dismiss.act(ts)
 			if s.shell.History.Open || readCtx.Err() == nil || !s.historyDelete.busy() {

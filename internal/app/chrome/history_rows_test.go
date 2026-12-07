@@ -5,8 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"fx-desktop/internal/history"
 )
 
@@ -52,9 +50,9 @@ func TestHistoryRowsAreBuiltOncePerDataAndDay(t *testing.T) {
 	h.History = HistoryHost{Run: func(string) {}, Now: now}
 	sh.History = HistoryState{Open: true}
 	sh.History.Apply(0, history.Result{Entries: historyEntries(60, now, "a")})
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 560)
+	ts, publish := testPublishedHost(&h, float32(720), float32(560))
 	for i := 0; i < 100; i++ {
-		ts.Frame()
+		publish()
 	}
 	if got := sh.History.rowCache.builds; got != 1 {
 		t.Fatalf("100 quiet frames built the rows %d times, want once", got)
@@ -63,14 +61,14 @@ func TestHistoryRowsAreBuiltOncePerDataAndDay(t *testing.T) {
 
 	// A later minute of the same day changes nothing the rows depend on.
 	h.History.Now = now.Add(7 * time.Minute)
-	ts.Frame()
+	publish()
 	if got := sh.History.rowCache.builds; got != 1 {
 		t.Fatalf("a later minute rebuilt the rows (%d builds)", got)
 	}
 
 	// Another page is a new publication.
 	sh.History.Apply(0, history.Result{Entries: []HistorySession{{ID: "newest", Title: "newest", UpdatedAtMS: now.Add(time.Minute).UnixMilli()}}})
-	ts.Frame()
+	publish()
 	if got := sh.History.rowCache.builds; got != 2 {
 		t.Fatalf("a new page left %d builds, want 2", got)
 	}
@@ -85,7 +83,7 @@ func TestHistoryRowsAreBuiltOncePerDataAndDay(t *testing.T) {
 	sh.History.Reset("", false)
 	replacement := historyEntries(count, now, "b")
 	sh.History.Apply(0, history.Result{Entries: replacement})
-	ts.Frame()
+	publish()
 	if got := sh.History.rowCache.builds; got < 3 {
 		t.Fatalf("a same-length replacement was served from the cache (%d builds)", got)
 	}
@@ -102,19 +100,19 @@ func TestHistoryRowsAreBuiltOncePerDataAndDay(t *testing.T) {
 	// Entries assigned directly, without a revision, are caught by identity.
 	builds := sh.History.rowCache.builds
 	sh.History.Entries = historyEntries(3, now, "c")
-	ts.Frame()
+	publish()
 	if sh.History.rowCache.builds != builds+1 || len(sh.History.rowCache.rows) != 4 {
 		t.Fatalf("directly assigned entries were not laid out: builds=%d rows=%d", sh.History.rowCache.builds-builds, len(sh.History.rowCache.rows))
 	}
 
 	// Closing the panel releases the rows; reopening lays them out again.
 	sh.History.Open = false
-	ts.Frame()
+	publish()
 	if sh.History.rowCache.rows != nil || sh.History.rowCache.valid {
 		t.Fatal("a closed panel kept its rows")
 	}
 	sh.History.Open = true
-	ts.Frame()
+	publish()
 	if len(sh.History.rowCache.rows) != 4 {
 		t.Fatal("a reopened panel did not lay its rows out")
 	}

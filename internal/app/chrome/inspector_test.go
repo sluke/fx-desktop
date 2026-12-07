@@ -1,7 +1,6 @@
 package chrome
 
 import (
-	"github.com/egoist/mygo/ui"
 	"testing"
 )
 
@@ -13,10 +12,10 @@ func TestFileRailTracksSessionContext(t *testing.T) {
 		name := "file-" + itoa(i)
 		h.Files.Rows = append(h.Files.Rows, FileRow{Name: name, Path: name, Abs: "/p/proj/" + name})
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	for _, used := range []int{100, 800} {
 		h.Agent.ContextUsed, h.Agent.ContextTotal = used, 1000
-		ts.Frame()
+		publish()
 		mustHave(t, ts, "Context & Memory", countText(used)+" / 1.0k tokens")
 		list, ok := ts.Find("Workspace files")
 		footer, found := ts.Find("Context & Memory")
@@ -27,11 +26,11 @@ func TestFileRailTracksSessionContext(t *testing.T) {
 	}
 	h.Agent.ContextTotal = 0
 	h.Agent.Tokens = "4.5M"
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Context & Memory", "Context usage unavailable", "Session tokens", "4.5M")
 	mustNotHave(t, ts, "800 / 1.0k tokens")
 	h.Agent.Tokens = ""
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Session tokens", "—")
 	mustNotHave(t, ts, "4.5M")
 }

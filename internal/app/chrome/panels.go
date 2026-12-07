@@ -3,23 +3,26 @@ package chrome
 import (
 	"path/filepath"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // sidebarPanel is the session rail: every session the app has open, sorted by
 // attention, with the workspace's changes beneath them. It replaces the old
 // five-panel navigation — for an agent client the sessions *are* the spine.
-func sidebarPanel(c *ui.Context, h Host, p Palette) {
-	ui.Row(c).Fill().Background(p.Window).Children(func() {
-		iconRail(c, h, p)
-		ui.Column(c).Grow(1).MinWidth(0).Fill().Background(p.Surface).Children(func() {
-			railHeader(c, h, p)
-			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Padding(Space0, Space4).Children(func() {
-				railList(c, h, p)
+func sidebarPanel(h Host, p Palette) {
+
+	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(p.Window)).Children(func() {
+		iconRail(h, p)
+
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Width(s.Fill), s.Height(s.Fill), s.Background(p.Surface)).Children(func() {
+			railHeader(h, p)
+			ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Padding(Space0, Space4)).Children(func() {
+				railList(h, p)
 				if h.Data.ProjectPath != "" {
-					changesEntry(c, h, p)
+					changesEntry(h, p)
 				}
-				savedSection(c, h, p)
+				savedSection(h, p)
 			})
 		})
 	})
@@ -29,35 +32,34 @@ func sidebarPanel(c *ui.Context, h Host, p Palette) {
 // button maps to an action the window already has; a button whose action is
 // nil is not drawn. The active destination is marked with the signal tone, a
 // 2px edge and a lifted surface — the one chromatic mark in the rail.
-func iconRail(c *ui.Context, h Host, p Palette) {
+func iconRail(h Host, p Palette) {
 	// Fill the row under the title bar rather than asking for the whole
 	// window height: the latter overflows by the title and status bars,
 	// and flex shrink then collapses the first and last buttons.
-	ui.Column(c).Width(iconRailWide).FillHeight().Shrink(0).
-		Background(p.Window).BorderWidth(0, 1, 0, 0).BorderColor(p.Hairline).
-		Padding(Space4, Space0).Gap(Space2).Children(func() {
+
+	ui.Column().Style(s.Width(iconRailWide), s.Height(s.Fill), s.NoShrink(true), s.Background(p.Window), s.BorderColor(p.Hairline), s.Padding(Space4, Space0), s.Gap(Space2), s.BorderWidth(0, 1, 0, 0)).Children(func() {
 		if h.Actions.NewSession != nil {
-			railButton(c, p, IconPlus, "New Session", "New Session (⌘T)", false, h.Actions.NewSession)
+			railButton(p, IconPlus, "New Session", "New Session (⌘T)", false, h.Actions.NewSession)
 		}
 		if h.Actions.ToggleReview != nil {
 			active := h.Shell != nil && h.Shell.ReviewOpen
-			railButton(c, p, IconChanges, "Changes", "Changes (⌘R)", active, h.Actions.ToggleReview)
+			railButton(p, IconChanges, "Changes", "Changes (⌘R)", active, h.Actions.ToggleReview)
 		}
 		if h.Actions.OpenHistory != nil {
 			active := h.Shell != nil && h.Shell.History.Open
-			railButton(c, p, IconClock, "History", "History", active, h.Actions.OpenHistory)
+			railButton(p, IconClock, "History", "History", active, h.Actions.OpenHistory)
 		}
 		if h.Actions.ManageWorkspace != nil {
 			active := h.Shell != nil && h.Shell.Tools.Open
-			railButton(c, p, IconTools, "Workspace tools", "Workspace tools", active, h.Actions.ManageWorkspace)
+			railButton(p, IconTools, "Workspace tools", "Workspace tools", active, h.Actions.ManageWorkspace)
 		}
 		if h.Actions.ToggleConsole != nil && len(h.Console.Runs) > 0 {
 			active := h.Shell != nil && h.Shell.ConsoleOpen
-			railButton(c, p, IconChevron, "Console", "Console", active, h.Actions.ToggleConsole)
+			railButton(p, IconChevron, "Console", "Console", active, h.Actions.ToggleConsole)
 		}
-		ui.Box(c).Grow(1)
+		ui.Box().Style(s.Grow(1))
 		if h.Actions.OpenPreferences != nil {
-			railButton(c, p, IconSettings, "Settings", "Settings (⌘,)", false, h.Actions.OpenPreferences)
+			railButton(p, IconSettings, "Settings", "Settings (⌘,)", false, h.Actions.OpenPreferences)
 		}
 	})
 }
@@ -65,60 +67,65 @@ func iconRail(c *ui.Context, h Host, p Palette) {
 // railButton is one destination in the rail. The tip carries the shortcut the
 // destination has, so the rail keeps that affordance now that the sidebar's
 // own Settings row is gone.
-func railButton(c *ui.Context, p Palette, icon *ui.SVG, label, tip string, active bool, action func()) {
+func railButton(p Palette, icon *ui.SVG, label, tip string, active bool, action func()) {
 	// The button is four DIPs narrower than the rail. A full-width surface
 	// painted over the rail's own separator reads as a block that has spilled
 	// into the sidebar beside it — the selected item has to stay inside the
 	// rail, with the hairline still visible next to it.
-	btn := ui.Button(c, "").Label(label).Tooltip(tip).Width(iconRailWide-4).Height(34).
-		Padding(Space0, Space0, Space0, Space1).Radius(RadiusNone).BorderWidth(0).Background(p.Window).OnClick(action)
+
+	btn := ui.Button("").Label(label).Tooltip(tip).Style(s.Width(iconRailWide-4), s.Height(34), s.Padding(Space0, Space0, Space0, Space1), s.Radius(RadiusNone), s.BorderWidth(0), s.Background(p.Window)).OnClick(action)
 	col := p.InkMuted
 	if active {
 		// The mock marks the active destination with a left edge; the top
 		// edge read as a stray rule between rail buttons. The edge sits on
 		// the window's own border, so the signal stays flush with the rail.
-		btn.Background(p.SurfaceHi).BorderWidth(0, 0, 0, 2).BorderColor(p.Accent).Padding(Space0)
+
+		btn.Style(s.Background(p.SurfaceHi)).Style(s.BorderWidth(0, 0, 0, 2)).Style(s.BorderColor(p.Accent), s.Padding(Space0))
 		col = p.Accent
 	}
 	btn.Children(func() {
-		ui.Row(c).FillWidth().Height(32).Center().Children(func() {
-			ui.Icon(c, icon).FontSize(IconXL).TextColor(col)
+		ui.Row().Style(s.Width(s.Fill), s.Height(32), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+
+			ui.Icon(icon).Style(s.FontSize(IconXL), s.TextColor(col))
 		})
 	})
 }
 
 // railHeader is the New Session action, or the install block on a machine
 // that has no fx yet (the welcome window makes the same offer).
-func railHeader(c *ui.Context, h Host, p Palette) {
+func railHeader(h Host, p Palette) {
 	d := h.Data
-	ui.Column(c).FillWidth().Padding(Space5, Space5, Space4, Space5).Gap(Space4).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(Space5, Space5, Space4, Space5), s.Gap(Space4)).Children(func() {
 		switch {
 		case d.Welcome:
-			ui.Text(c, "Install fx").FontSize(TypeTitle).FontWeight(600).TextColor(p.InkStrong)
+
+			ui.Text("Install fx").Style(s.FontSize(TypeTitle), s.FontWeight(600), s.TextColor(p.InkStrong))
 			// "Download fx" is the one thing to do here; the button's
 			// label carries it, so no second line is needed.
 			if d.WelcomeBusy {
-				ui.Text(c, d.WelcomeText).FontSize(TypeControl).TextColor(p.InkMuted)
+
+				ui.Text(d.WelcomeText).Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted))
 			} else if d.OnInstall != nil {
-				ui.PrimaryButton(c, "Download fx").Background(p.Ink).TextColor(p.OnInk).FillWidth().OnClick(d.OnInstall)
+
+				ui.PrimaryButton("Download fx").Style(s.Background(p.Ink), s.TextColor(p.OnInk), s.Width(s.Fill)).OnClick(d.OnInstall)
 			}
 		case h.Actions.NewSession != nil:
-			navigationButton(c, p, IconPlus, "New Session", "⌘T", false, h.Actions.NewSession)
+			navigationButton(p, IconPlus, "New Session", "⌘T", false, h.Actions.NewSession)
 		}
 	})
 }
 
 // railList draws one row per session. SortSessionSummaries already ordered
 // them, so the top row is always the one that most wants the user.
-func railList(c *ui.Context, h Host, p Palette) {
+func railList(h Host, p Palette) {
 	if len(h.Sessions) == 0 {
-		sidebarEmptyState(c, p, IconClock, "No sessions yet")
+		sidebarEmptyState(p, IconClock, "No sessions yet")
 		return
 	}
-	sectionLabel(c, p, "Sessions", itoa(len(h.Sessions)))
+	sectionLabel(p, "Sessions", itoa(len(h.Sessions)))
 	for _, sum := range h.Sessions {
 		sum := sum
-		railRow(c, p, sum, sum.ID == h.Active, func() {
+		railRow(p, sum, sum.ID == h.Active, func() {
 			if sum.ID != h.Active && h.Actions.FocusSession != nil {
 				h.Actions.FocusSession(sum.ID)
 			}
@@ -127,25 +134,33 @@ func railList(c *ui.Context, h Host, p Palette) {
 }
 
 // railRow is one session: attention dot, title, context, right-hand meta.
-func railRow(c *ui.Context, p Palette, sum SessionSummary, active bool, onClick func()) {
-	row := ui.Row(c).FillWidth().Padding(Space3, panelPad).Radius(controlRadius).AlignItems(ui.Center).Gap(Space4)
+func railRow(p Palette, sum SessionSummary, active bool, onClick func()) {
+	row := ui.Row().Style(s.Width(s.Fill), s.Padding(Space3, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
 	if onClick != nil {
 		row.OnClick(onClick)
 	}
-	stateSurface(row, p, active, row.Hovered())
+
+	stateSurface(row, p, active)
 	row.Children(func() {
-		ui.Box(c).Width(7).Height(7).Radius(RadiusChip).Background(attentionColor(p, sum.Status)).Shrink(0)
-		ui.Column(c).Grow(1).MinWidth(0).Gap(Space1).Children(func() {
-			ui.Text(c, sum.Title).FontSize(TypeInput).TextColor(p.Ink).SingleLine()
+
+		ui.Box().Style(s.Width(7), s.Height(7), s.Radius(RadiusChip), s.Background(attentionColor(p, sum.Status)), s.NoShrink(true))
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(Space1)).Children(func() {
+
+			ui.Text(sum.Title).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.SingleLine(true))
+
 			if sub := railSubtitle(sum); sub != "" {
-				ui.Text(c, sub).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
+
+				ui.Text(sub).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true))
 			}
 		})
+
 		if meta := railMeta(sum); meta != "" {
-			ui.Text(c, meta).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine().Shrink(0)
+
+			ui.Text(meta).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
 		}
 		if sum.Unread {
-			ui.Box(c).Width(6).Height(6).Radius(RadiusChip).Background(p.Accent).Shrink(0)
+
+			ui.Box().Style(s.Width(6), s.Height(6), s.Radius(RadiusChip), s.Background(p.Accent), s.NoShrink(true))
 		}
 	})
 }
@@ -153,7 +168,7 @@ func railRow(c *ui.Context, p Palette, sum SessionSummary, active bool, onClick 
 // attentionColor maps a rail state to the palette. Each state has a tone of
 // its own: an approval is not a failure and not ordinary emphasis, so it
 // cannot borrow Danger or Accent without saying the wrong thing (§4.8).
-func attentionColor(p Palette, a Attention) ui.Color {
+func attentionColor(p Palette, a Attention) s.Color {
 	switch a {
 	case AttentionNeedsApproval:
 		return p.Warn
@@ -211,44 +226,45 @@ func railMeta(sum SessionSummary) string {
 // changed, and a way in. The file list and the working-tree actions moved to
 // the drawer (§4.3) — a change is something you read, not something you
 // scroll past in a sidebar.
-func changesEntry(c *ui.Context, h Host, p Palette) {
+func changesEntry(h Host, p Palette) {
 	if len(h.Data.Changes) == 0 {
-		hairlineH(c, p)
-		sectionLabel(c, p, "Changes", "")
+		hairlineH(p)
+		sectionLabel(p, "Changes", "")
 		if h.Data.ChangesIncomplete {
-			sidebarEmptyState(c, p, IconFile, "Change list incomplete")
+			sidebarEmptyState(p, IconFile, "Change list incomplete")
 			return
 		}
 		switch h.Data.Workspace {
 		case WorkspaceFailed:
-			sidebarEmptyState(c, p, IconAlert, "Could not read the workspace")
+			sidebarEmptyState(p, IconAlert, "Could not read the workspace")
 		case WorkspaceNotRepo:
 			// A fact about the workspace, said plainly: there is no git
 			// here, so there is no change list to read and the review
 			// drawer is not offered.
-			sidebarEmptyState(c, p, IconFile, "Not a git repository")
+			sidebarEmptyState(p, IconFile, "Not a git repository")
 		case WorkspaceRepo:
-			sidebarEmptyState(c, p, IconCheck, "Working tree clean")
+			sidebarEmptyState(p, IconCheck, "Working tree clean")
 		default:
-			sidebarEmptyState(c, p, IconFile, "Reading workspace…")
+			sidebarEmptyState(p, IconFile, "Reading workspace…")
 		}
 		return
 	}
-	hairlineH(c, p)
-	sectionLabel(c, p, "Changes", "")
-	row := ui.ButtonBase(c).Label("Review "+changesDetail(h)).FillWidth().
-		Padding(Space3, panelPad).Radius(controlRadius).AlignItems(ui.Center).Gap(Space4)
+	hairlineH(p)
+	sectionLabel(p, "Changes", "")
+	row := ui.ButtonBase().Label("Review "+changesDetail(h)).Style(s.Width(s.Fill), s.Padding(Space3, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
 	if h.Actions.ToggleReview != nil {
 		row.OnClick(h.Actions.ToggleReview)
 	}
-	if row.Hovered() {
-		row.Background(p.SurfaceHi)
-	}
+
+	stateSurface(row, p, false)
 	row.Children(func() {
-		ui.Icon(c, IconChanges).FontSize(IconMedium).TextColor(p.InkMuted)
-		ui.Text(c, changesDetail(h)).FontSize(TypeInput).TextColor(p.Ink).SingleLine().MinWidth(0)
-		ui.Box(c).Grow(1)
-		ui.Text(c, "⌘R").FontSize(TypeLabel).TextColor(p.InkMuted).Shrink(0)
+
+		ui.Icon(IconChanges).Style(s.FontSize(IconMedium), s.TextColor(p.InkMuted))
+
+		ui.Text(changesDetail(h)).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.SingleLine(true), s.MinWidth(0))
+		ui.Box().Style(s.Grow(1))
+
+		ui.Text("⌘R").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
 	})
 }
 
@@ -274,24 +290,28 @@ func changesDetail(h Host) string {
 
 // savedSection lists fx's saved conversations for the workspace; picking one
 // resumes it (session/load), the contract the old Sessions panel had.
-func savedSection(c *ui.Context, h Host, p Palette) {
+func savedSection(h Host, p Palette) {
 	if len(h.Data.Saved) == 0 && h.Actions.OpenHistory == nil {
 		return
 	}
-	hairlineH(c, p)
+	hairlineH(p)
 	collapsed := h.Shell != nil && h.Shell.HistoryCollapsed
-	ui.ButtonBase(c).Label("Toggle history").FillWidth().Padding(Space6, panelPad, Space3, panelPad).Gap(Space3).AlignItems(ui.Center).OnClick(func() {
+	ui.ButtonBase().Label("Toggle history").Style(s.Width(s.Fill), s.Padding(Space6, panelPad, Space3, panelPad), s.Gap(Space3), s.Align(s.Center)).OnClick(func() {
 		if h.Shell != nil {
 			h.Shell.HistoryCollapsed = !h.Shell.HistoryCollapsed
+			h.Shell.requestRefresh()
 		}
 	}).Children(func() {
 		mark := "▾"
 		if collapsed {
 			mark = "▸"
 		}
-		ui.Text(c, mark).FontSize(TypeLabel).TextColor(p.InkMuted)
-		ui.Text(c, "History").FontSize(TypeControl).FontWeight(500).TextColor(p.InkMuted)
-		ui.Text(c, itoa(min(5, len(h.Data.Saved)))+" recent").FontSize(TypeLabel).TextColor(p.InkMuted)
+
+		ui.Text(mark).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted))
+
+		ui.Text("History").Style(s.FontSize(TypeControl), s.FontWeight(500), s.TextColor(p.InkMuted))
+
+		ui.Text(itoa(min(5, len(h.Data.Saved)))+" recent").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted))
 	})
 	if !collapsed {
 		for _, sv := range h.Data.Saved[:min(5, len(h.Data.Saved))] {
@@ -304,18 +324,20 @@ func savedSection(c *ui.Context, h Host, p Palette) {
 			if sv.Turns > 0 {
 				meta = itoa(sv.Turns) + " turns"
 			}
-			sidebarRow(c, p, IconClock, title, meta, sv.Active, func() {
+			sidebarRow(p, IconClock, title, meta, sv.Active, func() {
 				if h.Actions.ResumeSession != nil {
 					h.Actions.ResumeSession(sv.ID, sv.Workspace)
 				}
 			})
 			if sv.When != "" {
-				ui.Text(c, sv.When).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine().Padding(Space0, Space0, Space2, panelPad+21)
+
+				ui.Text(sv.When).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.Padding(Space0, Space0, Space2, panelPad+21))
 			}
 		}
 	}
 	if h.Actions.OpenHistory != nil {
-		ui.Button(c, "View all…").Label("View all session history").FontSize(TypeControl).BorderWidth(0).Background(p.Surface).TextColor(p.InkMuted).Padding(Space3, panelPad).OnClick(h.Actions.OpenHistory)
+
+		ui.Button("View all…").Label("View all session history").Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted), s.Padding(Space3, panelPad)).OnClick(h.Actions.OpenHistory)
 	}
 }
 
@@ -338,32 +360,37 @@ func itoa(n int) string {
 }
 
 // sidebarRow is one clickable line of a secondary list: icon, label, meta.
-func sidebarRow(c *ui.Context, p Palette, icon *ui.SVG, label, meta string, active bool, onClick func()) {
+func sidebarRow(p Palette, icon *ui.SVG, label, meta string, active bool, onClick func()) {
 	fg := p.Ink
-	row := ui.Row(c).FillWidth().Padding(Space4, panelPad).Radius(controlRadius).AlignItems(ui.Center).Gap(Space4)
+	row := ui.Row().Style(s.Width(s.Fill), s.Padding(Space4, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
 	if onClick != nil {
 		row.OnClick(onClick)
 	}
-	stateSurface(row, p, active, row.Hovered())
+
+	stateSurface(row, p, active)
 
 	row.Children(func() {
+
 		if icon != nil {
-			ui.Icon(c, icon).FontSize(IconMedium).TextColor(p.InkMuted)
+
+			ui.Icon(icon).Style(s.FontSize(IconMedium), s.TextColor(p.InkMuted))
 		}
-		ui.Text(c, label).FontSize(TypeInput).TextColor(fg).SingleLine().MinWidth(0)
-		ui.Box(c).Grow(1)
+
+		ui.Text(label).Style(s.FontSize(TypeInput), s.TextColor(fg), s.SingleLine(true), s.MinWidth(0))
+		ui.Box().Style(s.Grow(1))
 		if meta != "" {
 			// Keep the right-hand value on one line: when a long title
 			// squeezed it, "12 turns" wrapped into two rows and made the
 			// list rhythm uneven.
-			ui.Text(c, meta).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine().Shrink(0)
+
+			ui.Text(meta).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
 		}
 	})
 }
 
 // markText colours a git status mark: modified in accent, added in the ok
 // tone, deleted in danger.
-func markText(c *ui.Context, p Palette, mark string) {
+func markText(p Palette, mark string) {
 	if mark == "" {
 		return
 	}
@@ -374,23 +401,28 @@ func markText(c *ui.Context, p Palette, mark string) {
 	case "D":
 		col = p.Danger
 	}
-	ui.Text(c, mark).FontSize(TypeLabel).FontWeight(600).TextColor(col)
+
+	ui.Text(mark).Style(s.FontSize(TypeLabel), s.FontWeight(600), s.TextColor(col))
 }
 
 // sidebarEmptyState is the rail's compact version: the icon and the note
 // have to share a narrow column, so the gutter is tighter and the icon can
 // never push a short phrase such as "Not a git repository" onto two lines.
-func sidebarEmptyState(c *ui.Context, p Palette, icon *ui.SVG, text string) {
-	ui.Row(c).FillWidth().Padding(Space6, Space6).AlignItems(ui.Center).Gap(Space3).Children(func() {
-		ui.Icon(c, icon).FontSize(IconMedium).TextColor(p.InkMuted).Shrink(0)
-		ui.Text(c, text).FontSize(TypeInput).TextColor(p.InkMuted).Grow(1).MinWidth(0)
+func sidebarEmptyState(p Palette, icon *ui.SVG, text string) {
+	ui.Row().Style(s.Width(s.Fill), s.Padding(Space6, Space6), s.Align(s.Center), s.Gap(Space3)).Children(func() {
+
+		ui.Icon(icon).Style(s.FontSize(IconMedium), s.TextColor(p.InkMuted), s.NoShrink(true))
+
+		ui.Text(text).Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted), s.Grow(1), s.MinWidth(0))
 	})
 }
 
 // emptyState answers every wide list that has nothing to show.
-func emptyState(c *ui.Context, p Palette, icon *ui.SVG, text string) {
-	ui.Row(c).FillWidth().Padding(Space8, panelPad).AlignItems(ui.Center).Gap(Space4).Children(func() {
-		ui.Icon(c, icon).FontSize(IconLarge).TextColor(p.InkMuted)
-		ui.Text(c, text).FontSize(TypeInput).TextColor(p.InkMuted)
+func emptyState(p Palette, icon *ui.SVG, text string) {
+	ui.Row().Style(s.Width(s.Fill), s.Padding(Space8, panelPad), s.Align(s.Center), s.Gap(Space4)).Children(func() {
+
+		ui.Icon(icon).Style(s.FontSize(IconLarge), s.TextColor(p.InkMuted))
+
+		ui.Text(text).Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted))
 	})
 }

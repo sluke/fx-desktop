@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,6 +99,38 @@ func TestGitStatusTruncationExcludesIncompleteRename(t *testing.T) {
 			t.Fatalf("complete rename was lost: %+v", info)
 		}
 	}
+}
+
+func FuzzGitNumstatCompleteRecords(f *testing.F) {
+	f.Add("0", "old.txt", "new.txt", uint16(5), uint16(3))
+	f.Add(" leading\tpath", "old\nname", "new \"name\"", uint16(0), uint16(1))
+	f.Add("same", "same", "same", uint16(65535), uint16(65535))
+	f.Fuzz(func(t *testing.T, plain, source, target string, added, deleted uint16) {
+		for _, path := range []string{plain, source, target} {
+			if len(path) == 0 || len(path) > 48 || strings.IndexByte(path, 0) >= 0 {
+				return
+			}
+		}
+		first := "1\t2\t" + plain + "\x00"
+		rename := fmt.Sprintf("%d\t%d\t\x00%s\x00%s\x00", added, deleted, source, target)
+		stream := []byte(first + rename)
+		for cut := range len(stream) + 1 {
+			truncated := cut < len(stream)
+			adds, dels, gotCut, err := parseGitNumstat(gitCommandResult{data: stream[:cut], truncated: truncated})
+			wantAdds, wantDels := map[string]int{}, map[string]int{}
+			if cut >= len(first) {
+				wantAdds[plain], wantDels[plain] = 1, 2
+			}
+			if !truncated {
+				wantAdds[target] += int(added)
+				wantDels[target] += int(deleted)
+			}
+			if err != nil || gotCut != truncated || !maps.Equal(adds, wantAdds) || !maps.Equal(dels, wantDels) {
+				t.Fatalf("cut %d/%d: adds=%v dels=%v truncated=%t err=%v; want adds=%v dels=%v truncated=%t",
+					cut, len(stream), adds, dels, gotCut, err, wantAdds, wantDels, truncated)
+			}
+		}
+	})
 }
 
 func TestReviewRenamedSourceRecreatedAsUntracked(t *testing.T) {

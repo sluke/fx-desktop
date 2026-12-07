@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -75,7 +76,7 @@ func TestWorkspaceToolsPagesAndDispatch(t *testing.T) {
 			sh.Tools = ManagementState{Open: true, Page: tc.page, Transport: "stdio", Period: "month", Ultra: "default"}
 			var got string
 			h.Management = ManagementHost{Run: func(action string) { got = action }}
-			ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 560)
+			ts := ui.NewTester(func() { Frame(h) }, float32(720), float32(560))
 			panel, ok := ts.Find("Workspace tools")
 			if !ok || panel.X < 0 || panel.Y < 0 || panel.X+panel.W > 720 || panel.Y+panel.H > 560 {
 				t.Fatalf("tools panel outside window: %+v", panel)
@@ -90,7 +91,7 @@ func TestWorkspaceToolsPagesAndDispatch(t *testing.T) {
 				if found && r.Y >= body.Y && r.Y+r.H <= body.Y+body.H {
 					break
 				}
-				ts.Scroll(body.X+body.W-5, body.Y+body.H/2, 0, 100)
+				ts.Scroll(ui.Point{X: body.X + body.W - 5, Y: body.Y + body.H/2}, 0, 100)
 				ts.Frame()
 			}
 			if err := ts.Click(tc.button); err != nil {
@@ -113,17 +114,17 @@ func TestWorkspaceToolsPagesAndDispatch(t *testing.T) {
 func TestWorkspaceToolsHideWithoutProjectAndResumeOwningWorkspace(t *testing.T) {
 	h, sh := testHost()
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	mustNotHave(t, ts, "Workspace tools…")
 	h.Actions.ManageWorkspace = noop
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Workspace tools…")
-	sh.PaletteOpen = false
+	ts.Key(0, ui.KeyEscape)
 	h.Actions.OpenHistory = noop
 	sh.History = HistoryState{Open: true, Loaded: true, Exhausted: true, Entries: []HistorySession{{ID: "saved", Title: "Saved", Workspace: "/other/workspace"}}}
 	var id, path string
 	h.History.Resume = func(i, p string) { id, path = i, p }
-	ts.Frame()
+	publish()
 	if err := ts.Click("Resume history saved"); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +153,7 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 		AllowScope: "local", AllowKind: "command", AllowPattern: "git status",
 		AllowRules: []AllowlistRule{{Scope: "local", Kind: "command", Category: "bash", Key: "git status", Label: "Command", Pattern: "git status"}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 560)
+	ts, publish := testPublishedHost(&h, float32(720), float32(560))
 	ts.Frame()
 	if err := ts.Click("Use model provider/model"); err != nil {
 		t.Fatal(err)
@@ -162,7 +163,7 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 	}
 
 	sh.Tools.Page = "MCP"
-	ts.Frame()
+	publish()
 	if err := ts.Click("Check server"); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +179,7 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 	mustNotHave(t, ts, "Reset trust")
 
 	sh.Tools.Page = "Rules"
-	ts.Frame()
+	publish()
 	if err := ts.Click("Add rule"); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +205,7 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 		if found && row.Y >= body.Y && row.Y+row.H <= body.Y+body.H {
 			break
 		}
-		ts.Scroll(body.X+body.W-5, body.Y+body.H/2, 0, 100)
+		ts.Scroll(ui.Point{X: body.X + body.W - 5, Y: body.Y + body.H/2}, 0, 100)
 		ts.Frame()
 	}
 	if err := ts.Click("Remove"); err != nil {
@@ -221,8 +222,8 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 	}
 
 	sh.Tools.Page = "Skills"
-	sh.Tools.BodyScroll.Y = 0
-	ts.Frame()
+	sh.Tools.BodyScroll.ScrollTo(0, 0)
+	publish()
 	if err := ts.Click("Refresh skills"); err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +238,7 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 	}
 
 	sh.Tools.Page = "Slack"
-	ts.Frame()
+	publish()
 	if err := ts.Click("Refresh status"); err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +247,7 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 	}
 
 	sh.Tools.Page = "GitHub"
-	ts.Frame()
+	publish()
 	if err := ts.Click("Run GitHub action"); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +256,7 @@ func TestWorkspaceToolsNewPagesRenderAndDispatch(t *testing.T) {
 	}
 
 	sh.Tools.Page = "Details"
-	ts.Frame()
+	publish()
 	if err := ts.Click("Run doctor"); err != nil {
 		t.Fatal(err)
 	}
@@ -277,14 +278,14 @@ func TestWorkspaceToolsRenderNativeMCPAndSessionViews(t *testing.T) {
 			Version:       "1.2", Command: "server", Tools: []MCPToolInfo{{Name: "read", Description: "Read a file"}},
 		},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 560)
+	ts, publish := testPublishedHost(&h, float32(720), float32(560))
 	ts.Frame()
 	mustHave(t, ts, "Configured servers")
 	mustHave(t, ts, "Checked server")
 	mustHave(t, ts, "Read a file")
 	// The server list sits below the sheet's scroll viewport; scroll to it
 	// before clicking, as a person would.
-	ts.Wheel(300, 400, 0, 800)
+	ts.Wheel(ui.Point{X: 300, Y: 400}, 0, 800, true, 0)
 	ts.Advance(2 * time.Second)
 	ts.Frame()
 	if err := ts.Click("Check local"); err != nil {
@@ -295,14 +296,14 @@ func TestWorkspaceToolsRenderNativeMCPAndSessionViews(t *testing.T) {
 	}
 
 	sh.Tools.Page = "Sessions"
-	sh.Tools.BodyScroll.Y = 0
+	sh.Tools.BodyScroll.ScrollTo(0, 0)
 	sh.Tools.SessionView = &SessionDetail{
 		ID: "thread-1", Created: "2026-10-31 10:00 CST", Language: "en",
 		HistoryLen: 2,
 		Updated:    "2026-10-31 10:01 CST",
 		Turns:      []SessionTurn{{Kind: "user", User: "hi", Images: 1}, {Kind: "assistant", Assistant: "hello", Tools: []string{"read"}}},
 	}
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Session detail")
 	mustHave(t, ts, "You: hi")
 	mustHave(t, ts, "Tools: read")
@@ -324,7 +325,7 @@ func TestWorkspaceToolsTabsVisibleAndSheetDoesNotJump(t *testing.T) {
 	host, sh := testHost()
 	host.Actions.ManageWorkspace = noop
 	sh.Tools = ManagementState{Open: true, Page: "Account"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, host) }, windowW, windowH)
+	ts := ui.NewTester(func() { Frame(host) }, float32(windowW), float32(windowH))
 	ts.Frame()
 
 	pages := []string{"Account", "MCP", "Folders", "Details", "Sessions", "Launch", "Models", "Rules", "Skills", "Slack", "GitHub"}
@@ -382,18 +383,18 @@ func TestWorkspaceToolsTabsVisibleAndSheetDoesNotJump(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts.Frame()
-	ts.Wheel(120, body.Y+20, 0, 800)
+	ts.Wheel(ui.Point{X: 120, Y: body.Y + 20}, 0, 800, true, 0)
 	ts.Advance(2 * time.Second)
 	ts.Frame()
-	if sh.Tools.BodyScroll.Y == 0 {
+	if sh.Tools.BodyScroll.Y() == 0 {
 		t.Fatal("expected the wheel to scroll the tools body")
 	}
 	if err := ts.Click("Tools: MCP"); err != nil {
 		t.Fatal(err)
 	}
 	ts.Frame()
-	if sh.Tools.BodyScroll.Y != 0 {
-		t.Fatalf("page switch kept scroll y=%v, want 0", sh.Tools.BodyScroll.Y)
+	if sh.Tools.BodyScroll.Y() != 0 {
+		t.Fatalf("page switch kept scroll y=%v, want 0", sh.Tools.BodyScroll.Y())
 	}
 }
 
@@ -409,7 +410,7 @@ func TestWorkspaceToolsTabsShareColumnGrid(t *testing.T) {
 			host, sh := testHost()
 			host.Actions.ManageWorkspace = noop
 			sh.Tools = ManagementState{Open: true, Page: "Account"}
-			ts := ui.NewTester(func(c *ui.Context) { Frame(c, host) }, windowW, 560)
+			ts := ui.NewTester(func() { Frame(host) }, float32(windowW), float32(560))
 			ts.Frame()
 			assertToolTabGrid(t, ts)
 		})
@@ -460,7 +461,7 @@ func TestWorkspaceToolsLabelsFollowTheTypeScale(t *testing.T) {
 	h.Appearance = "light"
 	h.Actions.ManageWorkspace = noop
 	sh.Tools = ManagementState{Open: true, Page: "Launch"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 800, 1100)
+	ts := ui.NewTester(func() { Frame(h) }, float32(800), float32(1100))
 	ts.SetDark(false)
 	ts.Frame()
 
@@ -510,11 +511,11 @@ func TestWorkspaceToolsRowButtonsFollowTheTypeScale(t *testing.T) {
 		Page:       "MCP",
 		MCPServers: []MCPServerInfo{{Name: "demo", Transport: "stdio", Status: "ok"}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) {
-		ui.Row(c).Children(func() {
-			Frame(c, h)
+	ts := ui.NewTester(func() {
+		ui.Row().Children(func() {
+			Frame(h)
 			// The reference is the compact 11px row button the pages use.
-			ui.Button(c, "ref-row").FontSize(11).Padding(3, 6)
+			ui.Button("ref-row").Style(s.FontSize(11), s.Padding(3, 6))
 		})
 	}, 800, 1100)
 	ts.SetDark(false)
@@ -537,19 +538,19 @@ func TestWorkspaceToolResults(t *testing.T) {
 	h, sh := testHost()
 	h.Actions.ManageWorkspace = noop
 	sh.Tools = ManagementState{Open: true, Page: "Details", Credits: "fixture balance"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	mustHave(t, ts, "fixture balance")
 	sh.Tools.Page = "Slack"
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "Not installed")
 	sh.Tools.SlackLoaded = true
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Not installed")
 	sh.Tools.Page = "GitHub"
 	sh.Tools.GitHub.Busy = true
 	calls := 0
 	h.Management.Run = func(string) { calls++ }
-	ts.Frame()
+	publish()
 	_ = ts.Click("Run GitHub action")
 	if calls != 0 {
 		t.Fatal("busy GitHub action dispatched again")

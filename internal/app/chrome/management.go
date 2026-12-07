@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"fx-desktop/internal/fxhome"
@@ -19,7 +20,7 @@ type ManagementState struct {
 	Page       string
 	// BodyScroll is the tools body's scroll offset. The page switch resets
 	// it, so a shorter page does not inherit the previous page's position.
-	BodyScroll    ui.ScrollState
+	BodyScroll    *ui.ScrollState
 	Output        string
 	Completion    string
 	Generation    uint64
@@ -219,36 +220,50 @@ func toolPageColumnWidth(windowWidth float32) float32 {
 	return max(float32(toolTabMinColumn), (inner-float32(columns-1)*toolTabGapX)/float32(columns))
 }
 
-func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p Palette) {
-	width, height := c.Size()
+const toolControlHeight = 30
+
+var toolRadioStyle = style.Of(style.FontSize(TypeControl), style.Height(toolControlHeight), style.Align(style.Center))
+
+func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
+	if state.BodyScroll == nil {
+		state.BodyScroll = ui.NewScrollState()
+	}
+	c := ui.Current()
+
+	width, height := c.Size().Get().Width, c.Size().Get().Height
 	if state.Page == "" {
 		state.Page = "Account"
 	}
 	tabColumnWidth := toolPageColumnWidth(width)
-	sheetWithHeight(c, &state.Open, p, "Workspace tools", height-48, func() {
-		ui.Column(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
-			ui.Row(c).FillWidth().Padding(Space5, Space7).AlignItems(ui.Center).Shrink(0).Children(func() {
-				sheetTitle(c, "Workspace tools", p.InkStrong)
-				ui.Box(c).Grow(1)
-				ui.Button(c, "Close").FontSize(TypeControl).BorderWidth(0).Background(p.Surface).TextColor(p.InkMuted).OnClick(func() {
-					state.Open = false
+	selectedPage := ui.NewSignal(state.Page)
+	selectPage := func(page string) {
+		state.Page = page
+		selectedPage.Set(page)
+		state.Output = ""
+		state.BodyScroll.ScrollTo(0, 0)
+	}
+	sheetWithSignal(&state.Open, p, "Workspace tools", height-48, func(open *ui.Signal[bool]) {
+		ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Padding(Space5, Space7), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+				sheetTitle("Workspace tools", p.InkStrong)
+				ui.Box().Style(style.Grow(1))
+
+				ui.Button("Close").Style(style.FontSize(TypeControl), style.BorderWidth(0), style.Background(p.Surface), style.TextColor(p.InkMuted)).OnClick(func() {
+					open.Set(false)
 					if h.Close != nil {
 						h.Close()
 					}
 				})
 			})
-			ui.Column(c).FillWidth().Padding(Space0, toolTabPaddingX, Space4, toolTabPaddingX).Gap(toolTabGapX).Shrink(0).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.Padding(Space0, toolTabPaddingX, Space4, toolTabPaddingX), style.Gap(toolTabGapX), style.NoShrink(true)).Children(func() {
+
 				for _, row := range toolPageRows {
-					ui.Row(c).FillWidth().Gap(toolTabGapX).Children(func() {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(toolTabGapX)).Children(func() {
 						for _, page := range row {
 							page := page
-							button := ui.Button(c, page).Label("Tools: "+page).Font(MonoFont).FontSize(TypeLabel).Padding(Space2, Space3).Width(tabColumnWidth).Shrink(0).BorderWidth(0).Radius(RadiusChip).Disabled(state.Busy).OnClick(func() {
-								state.Page = page
-								state.Output = ""
-								// A new page starts at its top; the old
-								// page's offset would otherwise land in
-								// the middle of a shorter page.
-								state.BodyScroll.X, state.BodyScroll.Y = 0, 0
+
+							button := ui.Button(page).Label("Tools: "+page).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.Padding(Space2, Space3), style.Width(tabColumnWidth), style.NoShrink(true), style.BorderWidth(0), style.Radius(RadiusChip)).Disabled(state.Busy).OnClick(func() {
+								selectPage(page)
 								if page == "Models" && len(state.Models) == 0 && h.Run != nil {
 									h.Run("models")
 								}
@@ -259,703 +274,836 @@ func managementDialog(c *ui.Context, state *ManagementState, h ManagementHost, p
 									h.Run("skills-load")
 								}
 							})
-							if state.Page == page {
-								button.Background(p.Sunken).TextColor(p.Accent)
-							} else {
-								button.Background(p.Window).TextColor(p.InkMuted)
-							}
+							stateSurfaceWhen(button, p, func() bool { return selectedPage.Get() == page })
+							button.Style(style.TextColor(func() style.Color {
+								if selectedPage.Get() == page {
+									return p.Accent
+								}
+								return p.InkMuted
+							}))
 						}
 					})
 				}
 			})
-			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("Workspace tool page").TrackScroll(&state.BodyScroll).Children(func() {
-				ui.Column(c).FillWidth().Padding(Space4, Space7, Space7, Space7).Gap(Space5).Children(func() {
+			ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Label("Workspace tool page").TrackScroll(state.BodyScroll).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Padding(Space4, Space7, Space7, Space7), style.Gap(Space5)).Children(func() {
 					// statusLine is only for what fx reported or what it is
 					// doing. The pages carry no standing prose: controls,
 					// their labels and the badges below say what they do.
-					statusLine := func(text string) { ui.Text(c, text).FontSize(TypeControl).TextColor(p.InkMuted).Wrap() }
+					statusLine := func(text string) {
+
+						ui.Text(text).Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
+					}
 					// badge is a short, structured fact about a setting —
 					// when it takes effect — not an instruction sentence.
 					badge := func(text string) {
-						ui.Row(c).AlignItems(ui.Center).Padding(InlinePadY, InlinePadX).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-							mono(ui.Text(c, text)).FontSize(TypeBadge).TextColor(p.Accent).SingleLine()
+
+						ui.Row().Style(style.Align(style.Center), style.Padding(InlinePadY, InlinePadX), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+
+							mono(ui.Text(text)).Style(style.FontSize(TypeBadge), style.TextColor(p.Accent), style.SingleLine(true))
 						})
 					}
 					// section names a group of controls. It is the design's
 					// structural caption (labelText): one size for every
 					// caption on the sheet, so the page reads as one form.
 					section := func(text string) {
-						ui.Row(c).FillWidth().Padding(Space1, Space0, Space0, Space0).Children(func() {
-							labelText(c, strings.ToUpper(text), p.InkFaint)
+						ui.Row().Style(style.Width(style.Fill), style.Padding(Space1, Space0, Space0, Space0)).Children(func() {
+							labelText(strings.ToUpper(text), p.InkFaint)
 						})
 					}
-					field := func(label string, value *string) {
-						ui.Column(c).FillWidth().Gap(Space2).Children(func() {
-							labelText(c, label, p.InkMuted)
-							ui.TextInput(c, value).Label(label).FontSize(TypeInput).FillWidth().Disabled(state.Busy)
+					field := func(label string, value *string) *ui.Signal[string] {
+						input := bindFormValue(value)
+						ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
+							labelText(label, p.InkMuted)
+							ui.TextInput(input).Label(label).Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy)
 						})
+						return input
 					}
 					button := func(label, action string) {
-						ui.Button(c, label).FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Run == nil).OnClick(func() {
+						ui.Button(label).Style(style.FontSize(TypeControl), style.Height(toolControlHeight), style.Padding(ButtonPadY, ButtonPadX)).Disabled(state.Busy || h.Run == nil).OnClick(func() {
 							if !state.Busy && h.Run != nil {
 								h.Run(action)
 							}
 						})
 					}
 					check := func(label string, value *bool) {
-						ui.Checkbox(c, value, label).FontSize(TypeControl).Disabled(state.Busy)
+						ui.Checkbox(bindFormValue(value), label).Style(style.FontSize(TypeControl)).Disabled(state.Busy)
 					}
 					factRow := func(label, value string) {
 						if value == "" {
 							value = "—"
 						}
-						ui.Row(c).FillWidth().Gap(Space5).Children(func() {
-							ui.Text(c, label).FontSize(TypeLabel).TextColor(p.InkMuted).Width(116)
-							ui.Text(c, value).FontSize(TypeControl).TextColor(p.Ink).Wrap().Selectable()
+						ui.Row().Style(style.Width(style.Fill), style.Gap(Space5)).Children(func() {
+
+							ui.Text(label).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Width(116))
+
+							ui.Text(value).Style(style.FontSize(TypeControl), style.TextColor(p.Ink)).Selectable()
 						})
 					}
 					credits := func() {
 						if state.Credits != "" {
-							ui.Scroll(c).FillWidth().MaxHeight(100).Children(func() {
-								ui.Text(c, state.Credits).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap().Selectable().Padding(Space4, Space5).Background(p.Sunken)
+							ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(100)).Children(func() {
+
+								ui.Text(state.Credits).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Padding(Space4, Space5), style.Background(p.Sunken)).Selectable()
 							})
 						}
 					}
+
 					if state.Output != "" {
-						ui.Scroll(c).FillWidth().MaxHeight(150).Label("Workspace tool output").Children(func() {
-							ui.Text(c, state.Output).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap().Selectable().Padding(Space4, Space5).Background(p.Sunken)
+						ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(150)).Label("Workspace tool output").Children(func() {
+
+							ui.Text(state.Output).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Padding(Space4, Space5), style.Background(p.Sunken)).Selectable()
 						})
 					}
-					switch state.Page {
-					case "Account":
-						section("Provider")
-						ui.RadioGroup(c, func() {
-							for _, provider := range []string{"", "vercel", "codex", "grok"} {
-								label := provider
-								if label == "" {
-									label = "Default"
+
+					ui.DynamicOn(selectedPage.Get, func(page string) {
+						switch page {
+						case "Account":
+							section("Provider")
+							ui.RadioGroup(func() {
+								choiceProvider := bindFormValue(&state.Provider)
+								for _, provider := range []string{"", "vercel", "codex", "grok"} {
+									label := provider
+									if label == "" {
+										label = "Default"
+									}
+									// A radio list set larger than the fields
+									// beside it reads as another panel.
+
+									ui.Radio(choiceProvider, provider, label).Style(style.FontSize(TypeControl))
 								}
-								// A radio list set larger than the fields
-								// beside it reads as another panel.
-								ui.Radio(c, &state.Provider, provider, label).FontSize(TypeControl)
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Sign in", "login"); button("Sign out", "logout") })
+							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Configure Gateway key", "gateway-key"); button("Choose team", "teams") })
+							ui.Box().Style(style.Height(1))
+							field("Default provider for new conversations", &state.ProviderDefault)
+							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Set default provider", "provider-set") })
+							section("Credits")
+							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Refresh credits", "credits") })
+							credits()
+						case "MCP":
+							badge("Applies to new sessions")
+							section("Servers")
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("List servers", "mcp-list")
+								button("Check server", "mcp-show")
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Add Slack", "mcp-add-slack")
+								button("Approve all project servers", "mcp-approve-all")
+							})
+							section("Add server")
+							field("Server name", &state.Name)
+							choiceTransport := bindFormValue(&state.Transport)
+							ui.RadioGroup(func() {
+
+								ui.Radio(choiceTransport, "stdio", "stdio").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceTransport, "http", "HTTP").Style(style.FontSize(TypeControl))
+							})
+							ui.Show(func() bool { return choiceTransport.Get() == "http" }, func() {
+								field("Server URL", &state.URL)
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+									labelText("HTTP headers", p.InkMuted)
+
+									ui.TextArea(bindFormValue(&state.Headers)).Placeholder("K=V, one per line").Lines(1, 3).Label("HTTP headers").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy)
+								})
+							}, func() {
+								field("Server executable", &state.Command)
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+									labelText("Server arguments", p.InkMuted)
+									// The format belongs in the empty control,
+									// not in a paragraph above it.
+
+									ui.TextArea(bindFormValue(&state.Arguments)).Placeholder("one argument per line · spaces preserved").Lines(1, 3).Label("Server arguments").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy)
+								})
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+									labelText("Environment", p.InkMuted)
+
+									ui.TextArea(bindFormValue(&state.Environment)).Placeholder("K=V, one per line").Lines(1, 3).Label("Environment").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy)
+								})
+							})
+							check("Write to this project's .mcp.json", &state.MCPProject)
+							check("Save without signing in", &state.MCPNoLogin)
+							check("Show sign-in link in terminal", &state.MCPNoBrowser)
+							ui.RadioGroup(func() {
+								choiceMCPScope := bindFormValue(&state.MCPScope)
+
+								ui.Radio(choiceMCPScope, "", "Auto scope").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceMCPScope, "global", "Global").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceMCPScope, "project", "Project").Style(style.FontSize(TypeControl))
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Add server", "mcp-add")
+								button("Sign in server", "mcp-login")
+								button("Sign out server", "mcp-logout")
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Remove server", "mcp-remove")
+								button("Approve server", "mcp-approve")
+								button("Reject server", "mcp-reject")
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Share stdio server", "mcp-share")
+								button("Isolate stdio server", "mcp-isolate")
+							})
+							if state.MCPProblem != "" {
+								statusLine(state.MCPProblem)
 							}
-						})
-						ui.Row(c).Gap(Space4).Children(func() { button("Sign in", "login"); button("Sign out", "logout") })
-						ui.Row(c).Gap(Space4).Children(func() { button("Configure Gateway key", "gateway-key"); button("Choose team", "teams") })
-						ui.Box(c).Height(1)
-						field("Default provider for new conversations", &state.ProviderDefault)
-						ui.Row(c).Gap(Space4).Children(func() { button("Set default provider", "provider-set") })
-						section("Credits")
-						ui.Row(c).Gap(Space4).Children(func() { button("Refresh credits", "credits") })
-						credits()
-					case "MCP":
-						badge("Applies to new sessions")
-						section("Servers")
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("List servers", "mcp-list")
-							button("Check server", "mcp-show")
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Add Slack", "mcp-add-slack")
-							button("Approve all project servers", "mcp-approve-all")
-						})
-						section("Add server")
-						field("Server name", &state.Name)
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.Transport, "stdio", "stdio").FontSize(TypeControl)
-							ui.Radio(c, &state.Transport, "http", "HTTP").FontSize(TypeControl)
-						})
-						if state.Transport == "http" {
-							field("Server URL", &state.URL)
-							ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-								labelText(c, "HTTP headers", p.InkMuted)
-								ui.TextArea(c, &state.Headers).Label("HTTP headers").FontSize(TypeInput).Placeholder("K=V, one per line").Lines(1, 3).FillWidth().Disabled(state.Busy)
-							})
-						} else {
-							field("Server executable", &state.Command)
-							ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-								labelText(c, "Server arguments", p.InkMuted)
-								// The format belongs in the empty control,
-								// not in a paragraph above it.
-								ui.TextArea(c, &state.Arguments).Label("Server arguments").FontSize(TypeInput).Placeholder("one argument per line · spaces preserved").Lines(1, 3).FillWidth().Disabled(state.Busy)
-							})
-							ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-								labelText(c, "Environment", p.InkMuted)
-								ui.TextArea(c, &state.Environment).Label("Environment").FontSize(TypeInput).Placeholder("K=V, one per line").Lines(1, 3).FillWidth().Disabled(state.Busy)
-							})
-						}
-						check("Write to this project's .mcp.json", &state.MCPProject)
-						check("Save without signing in", &state.MCPNoLogin)
-						check("Show sign-in link in terminal", &state.MCPNoBrowser)
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.MCPScope, "", "Auto scope").FontSize(TypeControl)
-							ui.Radio(c, &state.MCPScope, "global", "Global").FontSize(TypeControl)
-							ui.Radio(c, &state.MCPScope, "project", "Project").FontSize(TypeControl)
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Add server", "mcp-add")
-							button("Sign in server", "mcp-login")
-							button("Sign out server", "mcp-logout")
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Remove server", "mcp-remove")
-							button("Approve server", "mcp-approve")
-							button("Reject server", "mcp-reject")
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Share stdio server", "mcp-share")
-							button("Isolate stdio server", "mcp-isolate")
-						})
-						if state.MCPProblem != "" {
-							statusLine(state.MCPProblem)
-						}
-						if len(state.MCPServers) > 0 {
-							ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-								labelText(c, "Configured servers", p.InkMuted)
-								ui.Scroll(c).FillWidth().MaxHeight(220).Children(func() {
-									ui.Column(c).FillWidth().Gap(Space2).Children(func() {
-										for _, server := range state.MCPServers {
-											server := server
-											ui.Column(c).FillWidth().Gap(Space1).Padding(Space3, Space4).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-												ui.Row(c).FillWidth().Gap(Space3).AlignItems(ui.Center).Children(func() {
-													ui.Text(c, server.Name).Font(MonoFont).FontSize(TypeControl).TextColor(p.Ink).Grow(1).MinWidth(0).SingleLine()
-													ui.Text(c, server.Transport).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
-													ui.Text(c, valueOrDash(server.Status)).Font(MonoFont).FontSize(TypeLabel).TextColor(mcpStatusColor(p, server.Status)).SingleLine()
-													ui.Button(c, "Check "+server.Name).FontSize(TypeControl).Padding(InlinePadY, InlinePadX).Disabled(state.Busy || h.Run == nil).OnClick(func() {
-														state.Name = server.Name
-														if h.Run != nil {
-															h.Run("mcp-show")
-														}
+							if len(state.MCPServers) > 0 {
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+									labelText("Configured servers", p.InkMuted)
+									ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(220)).Children(func() {
+										ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
+											for _, server := range state.MCPServers {
+												server := server
+
+												ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+													ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
+
+														ui.Text(server.Name).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+
+														ui.Text(server.Transport).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+
+														ui.Text(valueOrDash(server.Status)).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(mcpStatusColor(p, server.Status)), style.SingleLine(true))
+														ui.Button("Check "+server.Name).Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(state.Busy || h.Run == nil).OnClick(func() {
+															state.Name = server.Name
+															if h.Run != nil {
+																h.Run("mcp-show")
+															}
+														})
 													})
+													if server.Source != "" || server.File != "" {
+
+														ui.Text(strings.TrimSpace(server.Source+" · "+server.File)).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+													}
+													if server.Error != "" {
+
+														ui.Text(server.Error).Style(style.FontSize(TypeLabel), style.TextColor(p.Danger))
+													}
 												})
-												if server.Source != "" || server.File != "" {
-													ui.Text(c, strings.TrimSpace(server.Source+" · "+server.File)).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
-												}
-												if server.Error != "" {
-													ui.Text(c, server.Error).FontSize(TypeLabel).TextColor(p.Danger).Wrap()
-												}
-											})
-										}
-									})
-								})
-							})
-						}
-						if d := state.MCPDetail; d != nil {
-							ui.Column(c).FillWidth().Gap(Space2).Padding(Space4, Space5).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-								mono(ui.Text(c, "Checked server")).FontSize(TypeLabel).TextColor(p.Accent)
-								factRow("Name", d.Name)
-								factRow("Status", d.Status)
-								factRow("Transport", d.Transport)
-								factRow("Source", d.Source)
-								factRow("File", d.File)
-								factRow("Version", d.Version)
-								factRow("URL", d.URL)
-								factRow("Command", d.Command)
-								factRow("Error", d.Error)
-								factRow("Tools", fmt.Sprintf("%d", len(d.Tools)))
-								for _, tool := range d.Tools {
-									ui.Row(c).FillWidth().Gap(Space4).Children(func() {
-										ui.Text(c, tool.Name).Font(MonoFont).FontSize(TypeLabel).TextColor(p.Ink).Width(140).SingleLine()
-										ui.Text(c, tool.Description).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap().Grow(1).MinWidth(0)
-									})
-								}
-							})
-						}
-					case "Folders":
-						badge("Applies to new sessions")
-						field("Additional directory", &state.Directory)
-						ui.Button(c, "Choose directory…").FontSize(TypeControl).Disabled(state.Busy || h.PickDirectory == nil).OnClick(func() {
-							if h.PickDirectory != nil {
-								h.PickDirectory()
-							}
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("List directories", "workspace-list")
-							button("Add directory", "workspace-add")
-							button("Remove directory", "workspace-remove")
-						})
-						button("Clear additional directories", "workspace-clear")
-					case "Details":
-						section("Status")
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.Period, "today", "Today").FontSize(TypeControl)
-							ui.Radio(c, &state.Period, "7d", "7 days").FontSize(TypeControl)
-							ui.Radio(c, &state.Period, "month", "Month").FontSize(TypeControl)
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Refresh details", "details")
-							button("Run doctor", "doctor")
-							button("Refresh credits", "credits")
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Deep diagnosis", "doctor-deep")
-							button("Clean old session files", "doctor-fix")
-						})
-						credits()
-						ui.Button(c, "Open diagnostics folder").FontSize(TypeControl).Disabled(h.OpenPath == nil).OnClick(func() {
-							if h.OpenPath != nil {
-								if root, err := fxhome.Root(); err == nil {
-									h.OpenPath(filepath.Join(root, "diagnostics"))
-								}
-							}
-						})
-						ui.Button(c, "Open last crash report").FontSize(TypeControl).Disabled(h.OpenPath == nil).OnClick(func() {
-							if h.OpenPath != nil {
-								if root, err := fxhome.Root(); err == nil {
-									h.OpenPath(filepath.Join(root, "diagnostics", "last-crash.jsonl"))
-								}
-							}
-						})
-						for _, section := range state.Details {
-							ui.Column(c).FillWidth().Gap(Space2).Padding(Space4, Space5).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-								mono(ui.Text(c, section.Title)).FontSize(TypeLabel).TextColor(p.Accent)
-								for _, item := range section.Facts {
-									factRow(item.Label, item.Value)
-								}
-								if section.Text != "" {
-									ui.Text(c, section.Text).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap().Selectable()
-								}
-							})
-						}
-						for _, check := range state.Doctor {
-							ui.Row(c).FillWidth().Gap(Space4).Children(func() {
-								label := strings.ToUpper(check.Status)
-								if label == "" {
-									label = "CHECK"
-								}
-								tone := p.InkMuted
-								switch check.Status {
-								case "ok":
-									tone = p.OK
-								case "warn":
-									tone = p.Warn
-								case "fail":
-									tone = p.Danger
-								}
-								ui.Text(c, label).Font(MonoFont).FontSize(TypeLabel).TextColor(tone).Width(44)
-								ui.Text(c, check.Name).FontSize(TypeControl).TextColor(p.Ink).Width(100)
-								ui.Text(c, check.Detail).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap()
-							})
-						}
-						ui.Box(c).Height(1)
-						section("Release channel")
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.Channel, "stable", "Stable").FontSize(TypeControl)
-							ui.Radio(c, &state.Channel, "dev", "Dev").FontSize(TypeControl)
-						})
-						button("Upgrade on this channel", "upgrade-channel")
-						section("Shell completion")
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.CompletionShell, "bash", "Bash").FontSize(TypeControl)
-							ui.Radio(c, &state.CompletionShell, "zsh", "Zsh").FontSize(TypeControl)
-							ui.Radio(c, &state.CompletionShell, "fish", "Fish").FontSize(TypeControl)
-						})
-						button("Generate completion", "completion")
-						if state.Completion != "" {
-							script := state.Completion
-							services := c.Services()
-							ui.Button(c, "Copy completion script").FontSize(TypeControl).OnClick(func() {
-								services.WriteClipboard(script)
-							})
-						}
-					case "Sessions":
-						section("Saved sessions")
-						button("Browse history…", "sessions")
-						field("Session id", &state.SessionID)
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Inspect session", "session-inspect")
-							button("Recover corrupt session", "session-recover")
-							button("Fork session", "session-fork")
-						})
-						if state.ForkID != "" {
-							id, workspace := state.ForkID, state.ForkWorkspace
-							ui.Button(c, "Open fork").FontSize(TypeControl).Disabled(state.Busy || h.Resume == nil).OnClick(func() {
-								if !state.Busy && h.Resume != nil {
-									h.Resume(id, workspace)
-								}
-							})
-						}
-						field("Tail turns", &state.Tail)
-						check("Include other workspaces", &state.LiveAll)
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Show live sessions", "sessions-live")
-							button("Read session tail", "session-tail")
-							button("Refresh profiles", "profiles")
-						})
-						if state.LiveProblem != "" {
-							statusLine(state.LiveProblem)
-						}
-						for _, agent := range state.Live {
-							agent := agent
-							label := strings.Repeat("  ", agent.Depth)
-							if agent.Name != "" {
-								label += agent.Name
-							} else if agent.Title != "" {
-								label += agent.Title
-							} else {
-								label += agent.CLIRef
-							}
-							stateName := agent.State
-							if stateName == "" {
-								stateName = "未提供"
-							}
-							if agent.PID != nil {
-								stateName += fmt.Sprintf(" · PID %d", *agent.PID)
-							}
-							if agent.Ambiguous {
-								stateName += " · " + agent.Note
-							}
-							ui.Row(c).FillWidth().Gap(Space3).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, label).FontSize(TypeControl).TextColor(p.Ink).Grow(1).MinWidth(0).SingleLine()
-								ui.Text(c, stateName).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
-								ui.Button(c, "Select").Label("Select "+agent.UIKey).FontSize(TypeControl).Padding(InlinePadY, InlinePadX).Disabled(agent.CLIRef == "" || agent.Ambiguous).OnClick(func() {
-									// A disabled control must not dispatch either:
-									// the check here is the behaviour, not only
-									// the greyed-out look.
-									if agent.CLIRef == "" || agent.Ambiguous {
-										return
-									}
-									state.SessionID = agent.CLIRef
-								})
-							})
-						}
-						for _, profile := range state.Profiles {
-							ui.Column(c).FillWidth().Gap(Space1).Padding(Space3, Space4).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-								ui.Text(c, profile.Name+" · "+profile.Source).FontSize(TypeControl).TextColor(p.Ink).SingleLine()
-								if profile.Description != "" {
-									ui.Text(c, profile.Description).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap()
-								}
-								if profile.RepoPermissionIgnored {
-									ui.Text(c, "Workspace profiles cannot set a permission mode.").FontSize(TypeLabel).TextColor(p.Warn).Wrap()
-								} else if profile.Permission != "" {
-									ui.Text(c, "Permission "+profile.Permission).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
-								}
-								if profile.Problem != "" {
-									ui.Text(c, profile.Problem).FontSize(TypeLabel).TextColor(p.Danger).Wrap()
-								}
-							})
-						}
-						ui.Box(c).Height(1)
-						section("Conversion")
-						button("Convert old sessions", "sessions-convert")
-						if state.SessionProblem != "" {
-							statusLine(state.SessionProblem)
-						}
-						if d := state.SessionView; d != nil {
-							ui.Column(c).FillWidth().Gap(Space2).Padding(Space4, Space5).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-								mono(ui.Text(c, "Session detail")).FontSize(TypeLabel).TextColor(p.Accent)
-								factRow("ID", d.ID)
-								factRow("Created", d.Created)
-								factRow("Updated", d.Updated)
-								factRow("Turns", fmt.Sprintf("%d", d.HistoryLen))
-								factRow("Language", d.Language)
-							})
-							if len(d.Turns) > 0 {
-								ui.Scroll(c).FillWidth().MaxHeight(260).Children(func() {
-									ui.Column(c).FillWidth().Gap(Space2).Children(func() {
-										for i, turn := range d.Turns {
-											turn := turn
-											ui.Column(c).FillWidth().Gap(Space1).Padding(Space3, Space4).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-												label := fmt.Sprintf("%d · %s", i+1, valueOrDash(turn.Kind))
-												if turn.Images > 0 {
-													label += fmt.Sprintf(" · %d image(s)", turn.Images)
-												}
-												labelText(c, label, p.InkMuted)
-												if turn.User != "" {
-													ui.Text(c, "You: "+turn.User).FontSize(TypeLabel).TextColor(p.Ink).Wrap()
-												}
-												if turn.Assistant != "" {
-													ui.Text(c, turn.Assistant).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap()
-												}
-												if len(turn.Tools) > 0 {
-													ui.Text(c, "Tools: "+strings.Join(turn.Tools, ", ")).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap()
-												}
-											})
-										}
-									})
-								})
-							}
-						}
-					case "Models":
-						field("Filter models", &state.ModelQuery)
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Refresh models", "models")
-							button("Clear filter", "models-clear")
-						})
-						if state.ModelsProblem != "" {
-							statusLine(state.ModelsProblem)
-						}
-						query := strings.ToLower(strings.TrimSpace(state.ModelQuery))
-						shown := 0
-						ui.Scroll(c).FillWidth().MaxHeight(280).Children(func() {
-							ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-								for _, model := range state.Models {
-									if query != "" && !strings.Contains(strings.ToLower(model.ID), query) && !strings.Contains(strings.ToLower(model.Source), query) {
-										continue
-									}
-									shown++
-									model := model
-									ui.ButtonBase(c).FillWidth().Padding(Space2, Space3).Radius(RadiusChip).Label("Use model " + model.ID).OnClick(func() {
-										state.Model = model.ID
-										state.Page = "Launch"
-									}).Children(func() {
-										ui.Text(c, model.ID).Font(MonoFont).FontSize(TypeControl).TextColor(p.Ink).SingleLine()
-										ui.Box(c).Grow(1)
-										ui.Text(c, model.Source).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
-									})
-								}
-								if shown == 0 {
-									ui.Text(c, "No models match the filter.").FontSize(TypeControl).TextColor(p.InkMuted)
-								}
-							})
-						})
-						ui.Text(c, fmt.Sprintf("%d shown", shown)).FontSize(TypeLabel).TextColor(p.InkMuted)
-					case "Launch":
-						badge("Applies to new sessions")
-						button("Start new conversation", "launch")
-						section("Overrides")
-						field("Provider override", &state.ProviderOverride)
-						field("Model override", &state.Model)
-						ui.Column(c).FillWidth().Gap(Space2).Children(func() {
-							labelText(c, "Reasoning effort", p.InkMuted)
-							ui.TextInput(c, &state.Effort).Label("Reasoning effort").Placeholder("auto · minimal · low · medium · high · xhigh").FontSize(TypeInput).FillWidth().Disabled(state.Busy)
-						})
-						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-							labelText(c, "Additional directories", p.InkMuted)
-							ui.TextArea(c, &state.AddDirs).Label("Additional directories").FontSize(TypeInput).Placeholder("one absolute path per line").Lines(1, 3).FillWidth().Disabled(state.Busy)
-						})
-						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-							labelText(c, "Context limit overrides", p.InkMuted)
-							ui.TextArea(c, &state.ContextLimits).Label("Context limit overrides").FontSize(TypeInput).Placeholder("NAME=BYTES|off, one per line").Lines(1, 3).FillWidth().Disabled(state.Busy)
-						})
-						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-							labelText(c, "Fast mode", p.InkMuted)
-							ui.RadioGroup(c, func() {
-								ui.Radio(c, &state.Fast, "default", "Default").FontSize(TypeControl)
-								ui.Radio(c, &state.Fast, "on", "On").FontSize(TypeControl)
-								ui.Radio(c, &state.Fast, "off", "Off").FontSize(TypeControl)
-							})
-						})
-						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-							labelText(c, "Ultra mode", p.InkMuted)
-							ui.RadioGroup(c, func() {
-								ui.Radio(c, &state.Ultra, "default", "Default").FontSize(TypeControl)
-								ui.Radio(c, &state.Ultra, "on", "On").FontSize(TypeControl)
-								ui.Radio(c, &state.Ultra, "off", "Off").FontSize(TypeControl)
-							})
-						})
-						check("Do not load additional directories", &state.NoAdditionalDirs)
-						field("ACP log path", &state.LogPath)
-						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-							labelText(c, "Append session instructions", p.InkMuted)
-							ui.TextArea(c, &state.SessionInstructions).Label("Append session instructions").FontSize(TypeInput).Lines(1, 3).FillWidth().Disabled(state.Busy)
-						})
-						button("Start with these options", "launch")
-						section("Interactive fx")
-						field("Agent profile", &state.Profile)
-						field("Instances", &state.Instances)
-						button("Open fx terminal", "launch-terminal")
-					case "Rules":
-						// The file is a location, not an explanation: naming it
-						// beside the scope controls is enough.
-						labelText(c, fxSettingsLabel(), p.InkMuted).SingleLine()
-						badge("Applies to new sessions")
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.AllowScope, "local", "This workspace").FontSize(TypeControl)
-							ui.Radio(c, &state.AllowScope, "user", "All workspaces").FontSize(TypeControl)
-						})
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.AllowKind, "tool", "Tool").FontSize(TypeControl)
-							ui.Radio(c, &state.AllowKind, "command", "Command").FontSize(TypeControl)
-							ui.Radio(c, &state.AllowKind, "url", "URL").FontSize(TypeControl)
-							ui.Radio(c, &state.AllowKind, "domain", "Web fetch domain").FontSize(TypeControl)
-						})
-						if state.AllowKind == "tool" {
-							ui.RadioGroup(c, func() {
-								for _, tool := range []struct{ key, label string }{
-									{"read", "Read files"}, {"edit", "Edit files"},
-									{"glob", "Glob files"}, {"grep", "Grep files"}, {"skill", "Skills"},
-									{"subagent", "Subagents"}, {"web_fetch", "Web fetch"}, {"*", "All tools"},
-								} {
-									ui.Radio(c, &state.AllowTool, tool.key, tool.label).FontSize(TypeControl)
-								}
-							})
-						} else {
-							field("Command, URL or domain", &state.AllowPattern)
-						}
-						allow := func(action string) {
-							if state.Busy || h.Allowlist == nil {
-								return
-							}
-							h.Allowlist(action, state.AllowScope, state.AllowKind, state.AllowTool, state.AllowPattern)
-						}
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.AllowDecision, "", "Allow").FontSize(TypeControl)
-							ui.Radio(c, &state.AllowDecision, "ask", "Ask").FontSize(TypeControl)
-							ui.Radio(c, &state.AllowDecision, "deny", "Deny").FontSize(TypeControl)
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							ui.Button(c, "Add rule").FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() {
-								action := "add"
-								if state.AllowDecision == "ask" || state.AllowDecision == "deny" {
-									action += "-" + state.AllowDecision
-								}
-								allow(action)
-							})
-							ui.Button(c, "Remove selected").FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() { allow("remove") })
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							ui.Button(c, "Reset this kind").FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() { allow("reset") })
-							ui.Button(c, "Reset scope").FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() { allow("reset-all") })
-						})
-						if state.AllowProblem != "" {
-							statusLine(state.AllowProblem)
-						}
-						if len(state.AllowRules) == 0 {
-							statusLine("No rules")
-						} else {
-							ui.Scroll(c).FillWidth().MaxHeight(220).Children(func() {
-								ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-									for _, rule := range state.AllowRules {
-										rule := rule
-										ui.Row(c).FillWidth().Gap(Space4).AlignItems(ui.Center).Children(func() {
-											scope := "Global"
-											if rule.Scope == "local" {
-												scope = "Workspace"
 											}
-											ui.Text(c, scope).FontSize(TypeLabel).TextColor(p.InkMuted).Width(64)
-											ui.Text(c, rule.Label).FontSize(TypeLabel).TextColor(p.InkMuted).Width(120)
-											ui.Text(c, rule.Pattern).Font(MonoFont).FontSize(TypeLabel).TextColor(p.Ink).Wrap().Grow(1).MinWidth(0)
-											ui.Text(c, rule.Decision).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
-											ui.Button(c, "Remove").FontSize(TypeControl).Padding(InlinePadY, InlinePadX).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() {
-												if h.Allowlist != nil {
-													h.Allowlist(rule.RemoveRequest())
-												}
-											})
+										})
+									})
+								})
+							}
+							if d := state.MCPDetail; d != nil {
+
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space2), style.Padding(Space4, Space5), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+
+									mono(ui.Text("Checked server")).Style(style.FontSize(TypeLabel), style.TextColor(p.Accent))
+									factRow("Name", d.Name)
+									factRow("Status", d.Status)
+									factRow("Transport", d.Transport)
+									factRow("Source", d.Source)
+									factRow("File", d.File)
+									factRow("Version", d.Version)
+									factRow("URL", d.URL)
+									factRow("Command", d.Command)
+									factRow("Error", d.Error)
+									factRow("Tools", fmt.Sprintf("%d", len(d.Tools)))
+									for _, tool := range d.Tools {
+										ui.Row().Style(style.Width(style.Fill), style.Gap(Space4)).Children(func() {
+
+											ui.Text(tool.Name).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.Ink), style.Width(140), style.SingleLine(true))
+
+											ui.Text(tool.Description).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Grow(1), style.MinWidth(0))
 										})
 									}
 								})
-							})
-						}
-						section("Preferences")
-						field("Key", &state.ConfigKey)
-						field("Value", &state.ConfigValue)
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.ConfigScope, "", "All sources").FontSize(TypeControl)
-							ui.Radio(c, &state.ConfigScope, "global", "Global settings").FontSize(TypeControl)
-							ui.Radio(c, &state.ConfigScope, "workspace", "Workspace settings").FontSize(TypeControl)
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("List settings", "config-list")
-							button("Read setting", "config-get")
-							button("Save setting", "config-set")
-							button("Remove setting", "config-unset")
-						})
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("User schema", "config-schema")
-							button("Project schema", "config-schema-project")
-							button("Migrate legacy display settings", "settings-migrate")
-						})
-						section("Experimental workspace capture")
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Enable capture", "capture-on")
-							button("Disable capture", "capture-off")
-						})
-					case "Skills":
-						field("Filter skills", &state.SkillQuery)
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Refresh skills", "skills-load")
-							ui.Button(c, "Open workspace skills").FontSize(TypeControl).Disabled(state.Busy || h.OpenPath == nil || state.Project == "").OnClick(func() {
-								if h.OpenPath != nil {
-									h.OpenPath(filepath.Join(state.Project, ".fx", "skills"))
+							}
+						case "Folders":
+							badge("Applies to new sessions")
+							field("Additional directory", &state.Directory)
+							ui.Button("Choose directory…").Style(style.FontSize(TypeControl)).Disabled(state.Busy || h.PickDirectory == nil).OnClick(func() {
+								if h.PickDirectory != nil {
+									h.PickDirectory()
 								}
 							})
-						})
-						if state.SkillProblem != "" {
-							statusLine(state.SkillProblem)
-						}
-						query := strings.ToLower(strings.TrimSpace(state.SkillQuery))
-						shown := 0
-						ui.Scroll(c).FillWidth().MaxHeight(280).Children(func() {
-							ui.Column(c).FillWidth().Gap(Space3).Children(func() {
-								for _, skill := range state.Skills {
-									if query != "" && !strings.Contains(strings.ToLower(skill.Name), query) && !strings.Contains(strings.ToLower(skill.Description), query) {
-										continue
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("List directories", "workspace-list")
+								button("Add directory", "workspace-add")
+								button("Remove directory", "workspace-remove")
+							})
+							button("Clear additional directories", "workspace-clear")
+						case "Details":
+							section("Status")
+							ui.RadioGroup(func() {
+								choicePeriod := bindFormValue(&state.Period)
+
+								ui.Radio(choicePeriod, "today", "Today").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choicePeriod, "7d", "7 days").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choicePeriod, "month", "Month").Style(style.FontSize(TypeControl))
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Refresh details", "details")
+								button("Run doctor", "doctor")
+								button("Refresh credits", "credits")
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Deep diagnosis", "doctor-deep")
+								button("Clean old session files", "doctor-fix")
+							})
+							credits()
+							ui.Button("Open diagnostics folder").Style(style.FontSize(TypeControl)).Disabled(h.OpenPath == nil).OnClick(func() {
+								if h.OpenPath != nil {
+									if root, err := fxhome.Root(); err == nil {
+										h.OpenPath(filepath.Join(root, "diagnostics"))
 									}
-									shown++
-									skill := skill
-									ui.Column(c).FillWidth().Gap(Space1).Padding(Space3, Space4).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-										ui.Row(c).FillWidth().Gap(Space3).AlignItems(ui.Center).Children(func() {
-											ui.Text(c, skill.Name).FontSize(TypeControl).TextColor(p.Ink).Grow(1).MinWidth(0).SingleLine()
-											ui.Text(c, skill.Source).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).SingleLine()
-											ui.Button(c, "Open").FontSize(TypeControl).Padding(InlinePadY, InlinePadX).Disabled(h.OpenPath == nil).OnClick(func() {
-												if h.OpenPath != nil {
-													h.OpenPath(skill.Path)
-												}
-											})
-										})
-										if skill.Description != "" {
-											ui.Text(c, skill.Description).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap()
+								}
+							})
+							ui.Button("Open last crash report").Style(style.FontSize(TypeControl)).Disabled(h.OpenPath == nil).OnClick(func() {
+								if h.OpenPath != nil {
+									if root, err := fxhome.Root(); err == nil {
+										h.OpenPath(filepath.Join(root, "diagnostics", "last-crash.jsonl"))
+									}
+								}
+							})
+							for _, section := range state.Details {
+
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space2), style.Padding(Space4, Space5), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+
+									mono(ui.Text(section.Title)).Style(style.FontSize(TypeLabel), style.TextColor(p.Accent))
+									for _, item := range section.Facts {
+										factRow(item.Label, item.Value)
+									}
+									if section.Text != "" {
+
+										ui.Text(section.Text).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted)).Selectable()
+									}
+								})
+							}
+							for _, check := range state.Doctor {
+								ui.Row().Style(style.Width(style.Fill), style.Gap(Space4)).Children(func() {
+									label := strings.ToUpper(check.Status)
+									if label == "" {
+										label = "CHECK"
+									}
+									tone := p.InkMuted
+									switch check.Status {
+									case "ok":
+										tone = p.OK
+									case "warn":
+										tone = p.Warn
+									case "fail":
+										tone = p.Danger
+									}
+
+									ui.Text(label).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(tone), style.Width(44))
+
+									ui.Text(check.Name).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.Width(100))
+
+									ui.Text(check.Detail).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+								})
+							}
+							ui.Box().Style(style.Height(1))
+							section("Release channel")
+							ui.RadioGroup(func() {
+								choiceChannel := bindFormValue(&state.Channel)
+
+								ui.Radio(choiceChannel, "stable", "Stable").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceChannel, "dev", "Dev").Style(style.FontSize(TypeControl))
+							})
+							button("Upgrade on this channel", "upgrade-channel")
+							section("Shell completion")
+							ui.RadioGroup(func() {
+								choiceCompletionShell := bindFormValue(&state.CompletionShell)
+
+								ui.Radio(choiceCompletionShell, "bash", "Bash").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceCompletionShell, "zsh", "Zsh").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceCompletionShell, "fish", "Fish").Style(style.FontSize(TypeControl))
+							})
+							button("Generate completion", "completion")
+							if state.Completion != "" {
+								script := state.Completion
+
+								ui.Button("Copy completion script").Style(style.FontSize(TypeControl)).OnClick(func() {
+									c.Clipboard().SetText(script)
+								})
+							}
+						case "Sessions":
+							section("Saved sessions")
+							button("Browse history…", "sessions")
+							field("Session id", &state.SessionID)
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Inspect session", "session-inspect")
+								button("Recover corrupt session", "session-recover")
+								button("Fork session", "session-fork")
+							})
+							if state.ForkID != "" {
+								id, workspace := state.ForkID, state.ForkWorkspace
+								ui.Button("Open fork").Style(style.FontSize(TypeControl)).Disabled(state.Busy || h.Resume == nil).OnClick(func() {
+									if !state.Busy && h.Resume != nil {
+										h.Resume(id, workspace)
+									}
+								})
+							}
+							field("Tail turns", &state.Tail)
+							check("Include other workspaces", &state.LiveAll)
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Show live sessions", "sessions-live")
+								button("Read session tail", "session-tail")
+								button("Refresh profiles", "profiles")
+							})
+							if state.LiveProblem != "" {
+								statusLine(state.LiveProblem)
+							}
+							for _, agent := range state.Live {
+								agent := agent
+								label := strings.Repeat("  ", agent.Depth)
+								if agent.Name != "" {
+									label += agent.Name
+								} else if agent.Title != "" {
+									label += agent.Title
+								} else {
+									label += agent.CLIRef
+								}
+								stateName := agent.State
+								if stateName == "" {
+									stateName = "未提供"
+								}
+								if agent.PID != nil {
+									stateName += fmt.Sprintf(" · PID %d", *agent.PID)
+								}
+								if agent.Ambiguous {
+									stateName += " · " + agent.Note
+								}
+								ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
+
+									ui.Text(label).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+
+									ui.Text(stateName).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+									ui.Button("Select").Label("Select "+agent.UIKey).Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(agent.CLIRef == "" || agent.Ambiguous).OnClick(func() {
+										// A disabled control must not dispatch either:
+										// the check here is the behaviour, not only
+										// the greyed-out look.
+										if agent.CLIRef == "" || agent.Ambiguous {
+											return
 										}
+										state.SessionID = agent.CLIRef
+									})
+								})
+							}
+							for _, profile := range state.Profiles {
+
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+
+									ui.Text(profile.Name+" · "+profile.Source).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.SingleLine(true))
+									if profile.Description != "" {
+
+										ui.Text(profile.Description).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+									}
+									if profile.RepoPermissionIgnored {
+
+										ui.Text("Workspace profiles cannot set a permission mode.").Style(style.FontSize(TypeLabel), style.TextColor(p.Warn))
+									} else if profile.Permission != "" {
+
+										ui.Text("Permission "+profile.Permission).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+									}
+									if profile.Problem != "" {
+
+										ui.Text(profile.Problem).Style(style.FontSize(TypeLabel), style.TextColor(p.Danger))
+									}
+								})
+							}
+							ui.Box().Style(style.Height(1))
+							section("Conversion")
+							button("Convert old sessions", "sessions-convert")
+							if state.SessionProblem != "" {
+								statusLine(state.SessionProblem)
+							}
+							if d := state.SessionView; d != nil {
+
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space2), style.Padding(Space4, Space5), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+
+									mono(ui.Text("Session detail")).Style(style.FontSize(TypeLabel), style.TextColor(p.Accent))
+									factRow("ID", d.ID)
+									factRow("Created", d.Created)
+									factRow("Updated", d.Updated)
+									factRow("Turns", fmt.Sprintf("%d", d.HistoryLen))
+									factRow("Language", d.Language)
+								})
+								if len(d.Turns) > 0 {
+									ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(260)).Children(func() {
+										ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
+											for i, turn := range d.Turns {
+												turn := turn
+
+												ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+													label := fmt.Sprintf("%d · %s", i+1, valueOrDash(turn.Kind))
+													if turn.Images > 0 {
+														label += fmt.Sprintf(" · %d image(s)", turn.Images)
+													}
+													labelText(label, p.InkMuted)
+													if turn.User != "" {
+
+														ui.Text("You: "+turn.User).Style(style.FontSize(TypeLabel), style.TextColor(p.Ink))
+													}
+													if turn.Assistant != "" {
+
+														ui.Text(turn.Assistant).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+													}
+													if len(turn.Tools) > 0 {
+
+														ui.Text("Tools: "+strings.Join(turn.Tools, ", ")).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+													}
+												})
+											}
+										})
 									})
 								}
-								if shown == 0 {
-									ui.Text(c, "No skills match the filter.").FontSize(TypeControl).TextColor(p.InkMuted)
+							}
+						case "Models":
+							filter := field("Filter models", &state.ModelQuery)
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Refresh models", "models")
+								ui.Button("Clear filter").Style(style.FontSize(TypeControl), style.Padding(ButtonPadY, ButtonPadX)).Disabled(state.Busy || h.Run == nil).OnClick(func() {
+									if !state.Busy && h.Run != nil {
+										filter.Set("")
+										h.Run("models-clear")
+									}
+								})
+							})
+							if state.ModelsProblem != "" {
+								statusLine(state.ModelsProblem)
+							}
+							ui.DynamicOn(filter.Get, func(value string) {
+								query := strings.ToLower(strings.TrimSpace(value))
+								shown := 0
+								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(280)).Children(func() {
+									ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+										for _, model := range state.Models {
+											if query != "" && !strings.Contains(strings.ToLower(model.ID), query) && !strings.Contains(strings.ToLower(model.Source), query) {
+												continue
+											}
+											shown++
+											model := model
+											ui.ButtonBase().Style(style.Width(style.Fill), style.Padding(Space2, Space3), style.Radius(RadiusChip)).Label("Use model " + model.ID).OnClick(func() {
+												state.Model = model.ID
+												selectPage("Launch")
+											}).Children(func() {
+
+												ui.Text(model.ID).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(p.Ink), style.SingleLine(true))
+												ui.Box().Style(style.Grow(1))
+
+												ui.Text(model.Source).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+											})
+										}
+										if shown == 0 {
+
+											ui.Text("No models match the filter.").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
+										}
+									})
+								})
+
+								ui.Textf("%d shown", shown).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+							})
+						case "Launch":
+							badge("Applies to new sessions")
+							button("Start new conversation", "launch")
+							section("Overrides")
+							field("Provider override", &state.ProviderOverride)
+							field("Model override", &state.Model)
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
+								labelText("Reasoning effort", p.InkMuted)
+
+								ui.TextInput(bindFormValue(&state.Effort)).Placeholder("auto · minimal · low · medium · high · xhigh").Label("Reasoning effort").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy)
+							})
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+								labelText("Additional directories", p.InkMuted)
+
+								ui.TextArea(bindFormValue(&state.AddDirs)).Placeholder("one absolute path per line").Lines(1, 3).Label("Additional directories").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy)
+							})
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+								labelText("Context limit overrides", p.InkMuted)
+
+								ui.TextArea(bindFormValue(&state.ContextLimits)).Placeholder("NAME=BYTES|off, one per line").Lines(1, 3).Label("Context limit overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy)
+							})
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+								labelText("Fast mode", p.InkMuted)
+								ui.RadioGroup(func() {
+									choiceFast := bindFormValue(&state.Fast)
+
+									ui.Radio(choiceFast, "default", "Default").Style(toolRadioStyle)
+
+									ui.Radio(choiceFast, "on", "On").Style(toolRadioStyle)
+
+									ui.Radio(choiceFast, "off", "Off").Style(toolRadioStyle)
+								})
+							})
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+								labelText("Ultra mode", p.InkMuted)
+								ui.RadioGroup(func() {
+									choiceUltra := bindFormValue(&state.Ultra)
+
+									ui.Radio(choiceUltra, "default", "Default").Style(toolRadioStyle)
+
+									ui.Radio(choiceUltra, "on", "On").Style(toolRadioStyle)
+
+									ui.Radio(choiceUltra, "off", "Off").Style(toolRadioStyle)
+								})
+							})
+							check("Do not load additional directories", &state.NoAdditionalDirs)
+							field("ACP log path", &state.LogPath)
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+								labelText("Append session instructions", p.InkMuted)
+
+								ui.TextArea(bindFormValue(&state.SessionInstructions)).Lines(1, 3).Label("Append session instructions").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy)
+							})
+							button("Start with these options", "launch")
+							section("Interactive fx")
+							field("Agent profile", &state.Profile)
+							field("Instances", &state.Instances)
+							button("Open fx terminal", "launch-terminal")
+						case "Rules":
+							// The file is a location, not an explanation: naming it
+							// beside the scope controls is enough.
+							labelText(fxSettingsLabel(), p.InkMuted).Style(style.SingleLine(true))
+							badge("Applies to new sessions")
+							ui.RadioGroup(func() {
+								choiceAllowScope := bindFormValue(&state.AllowScope)
+
+								ui.Radio(choiceAllowScope, "local", "This workspace").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceAllowScope, "user", "All workspaces").Style(style.FontSize(TypeControl))
+							})
+							ui.RadioGroup(func() {
+								choiceAllowKind := bindFormValue(&state.AllowKind)
+
+								ui.Radio(choiceAllowKind, "tool", "Tool").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceAllowKind, "command", "Command").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceAllowKind, "url", "URL").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceAllowKind, "domain", "Web fetch domain").Style(style.FontSize(TypeControl))
+							})
+							if state.AllowKind == "tool" {
+								ui.RadioGroup(func() {
+									choiceAllowTool := bindFormValue(&state.AllowTool)
+									for _, tool := range []struct{ key, label string }{
+										{"read", "Read files"}, {"edit", "Edit files"},
+										{"glob", "Glob files"}, {"grep", "Grep files"}, {"skill", "Skills"},
+										{"subagent", "Subagents"}, {"web_fetch", "Web fetch"}, {"*", "All tools"},
+									} {
+
+										ui.Radio(choiceAllowTool, tool.key, tool.label).Style(style.FontSize(TypeControl))
+									}
+								})
+							} else {
+								field("Command, URL or domain", &state.AllowPattern)
+							}
+							allow := func(action string) {
+								if state.Busy || h.Allowlist == nil {
+									return
+								}
+								h.Allowlist(action, state.AllowScope, state.AllowKind, state.AllowTool, state.AllowPattern)
+							}
+							ui.RadioGroup(func() {
+								choiceAllowDecision := bindFormValue(&state.AllowDecision)
+
+								ui.Radio(choiceAllowDecision, "", "Allow").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceAllowDecision, "ask", "Ask").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceAllowDecision, "deny", "Deny").Style(style.FontSize(TypeControl))
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								ui.Button("Add rule").Style(style.FontSize(TypeControl), style.Padding(ButtonPadY, ButtonPadX)).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() {
+									action := "add"
+									if state.AllowDecision == "ask" || state.AllowDecision == "deny" {
+										action += "-" + state.AllowDecision
+									}
+									allow(action)
+								})
+								ui.Button("Remove selected").Style(style.FontSize(TypeControl), style.Padding(ButtonPadY, ButtonPadX)).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() { allow("remove") })
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								ui.Button("Reset this kind").Style(style.FontSize(TypeControl), style.Padding(ButtonPadY, ButtonPadX)).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() { allow("reset") })
+								ui.Button("Reset scope").Style(style.FontSize(TypeControl), style.Padding(ButtonPadY, ButtonPadX)).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() { allow("reset-all") })
+							})
+							if state.AllowProblem != "" {
+								statusLine(state.AllowProblem)
+							}
+							if len(state.AllowRules) == 0 {
+								statusLine("No rules")
+							} else {
+								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(220)).Children(func() {
+									ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+										for _, rule := range state.AllowRules {
+											rule := rule
+											ui.Row().Style(style.Width(style.Fill), style.Gap(Space4), style.Align(style.Center)).Children(func() {
+												scope := "Global"
+												if rule.Scope == "local" {
+													scope = "Workspace"
+												}
+
+												ui.Text(scope).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Width(64))
+
+												ui.Text(rule.Label).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Width(120))
+
+												ui.Text(rule.Pattern).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0))
+
+												ui.Text(rule.Decision).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+												ui.Button("Remove").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(state.Busy || h.Allowlist == nil).OnClick(func() {
+													if h.Allowlist != nil {
+														h.Allowlist(rule.RemoveRequest())
+													}
+												})
+											})
+										}
+									})
+								})
+							}
+							section("Preferences")
+							field("Key", &state.ConfigKey)
+							field("Value", &state.ConfigValue)
+							ui.RadioGroup(func() {
+								choiceConfigScope := bindFormValue(&state.ConfigScope)
+
+								ui.Radio(choiceConfigScope, "", "All sources").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceConfigScope, "global", "Global settings").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceConfigScope, "workspace", "Workspace settings").Style(style.FontSize(TypeControl))
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("List settings", "config-list")
+								button("Read setting", "config-get")
+								button("Save setting", "config-set")
+								button("Remove setting", "config-unset")
+							})
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("User schema", "config-schema")
+								button("Project schema", "config-schema-project")
+								button("Migrate legacy display settings", "settings-migrate")
+							})
+							section("Experimental workspace capture")
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Enable capture", "capture-on")
+								button("Disable capture", "capture-off")
+							})
+						case "Skills":
+							field("Filter skills", &state.SkillQuery)
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Refresh skills", "skills-load")
+								ui.Button("Open workspace skills").Style(style.FontSize(TypeControl)).Disabled(state.Busy || h.OpenPath == nil || state.Project == "").OnClick(func() {
+									if h.OpenPath != nil {
+										h.OpenPath(filepath.Join(state.Project, ".fx", "skills"))
+									}
+								})
+							})
+							if state.SkillProblem != "" {
+								statusLine(state.SkillProblem)
+							}
+							query := strings.ToLower(strings.TrimSpace(state.SkillQuery))
+							shown := 0
+							ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(280)).Children(func() {
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space3)).Children(func() {
+									for _, skill := range state.Skills {
+										if query != "" && !strings.Contains(strings.ToLower(skill.Name), query) && !strings.Contains(strings.ToLower(skill.Description), query) {
+											continue
+										}
+										shown++
+										skill := skill
+
+										ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+											ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
+
+												ui.Text(skill.Name).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+
+												ui.Text(skill.Source).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+												ui.Button("Open").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(h.OpenPath == nil).OnClick(func() {
+													if h.OpenPath != nil {
+														h.OpenPath(skill.Path)
+													}
+												})
+											})
+											if skill.Description != "" {
+
+												ui.Text(skill.Description).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+											}
+										})
+									}
+									if shown == 0 {
+
+										ui.Text("No skills match the filter.").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
+									}
+								})
+							})
+
+							ui.Textf("%d shown", shown).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+						case "Slack":
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Refresh status", "slack-status")
+								button("Install workspace bot", "slack-install")
+								button("Refresh tokens", "slack-refresh")
+							})
+							button("Add Slack MCP server", "mcp-add-slack")
+							if state.SlackProblem != "" {
+								statusLine(state.SlackProblem)
+							}
+							if !state.SlackLoaded {
+								break
+							}
+
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space2), style.Padding(Space4, Space5), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+								status := "Not installed"
+								if state.Slack.Installed {
+									status = "Installed"
+								}
+								factRow("State", status)
+								factRow("App id", state.Slack.AppID)
+								factRow("Team id", state.Slack.TeamID)
+								factRow("Bot user id", state.Slack.BotUserID)
+								factRow("Access expires", state.Slack.Expires)
+								factRow("Refresh expires", state.Slack.RefreshExpires)
+							})
+						case "GitHub":
+							ui.RadioGroup(func() {
+								choiceKind := bindFormValue(&state.GitHub.Kind)
+
+								ui.Radio(choiceKind, "pr", "Pull request").Style(style.FontSize(TypeControl))
+
+								ui.Radio(choiceKind, "issue", "Issue").Style(style.FontSize(TypeControl))
+							})
+
+							ui.TextArea(bindFormValue(&state.GitHub.Context)).Lines(2, 5).Label("Context (optional)").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(state.Busy || state.GitHub.Busy)
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+
+								ui.Checkbox(bindFormValue(&state.GitHub.Auto), "Let fx review permissions automatically").Style(style.FontSize(TypeControl)).Disabled(state.Busy || state.GitHub.Busy)
+
+								ui.Checkbox(bindFormValue(&state.GitHub.Create), "Publish with GitHub").Style(style.FontSize(TypeControl)).Disabled(state.Busy || state.GitHub.Busy)
+							})
+							ui.Button("Run GitHub action").Style(style.FontSize(TypeControl), style.Padding(ButtonPadY, ButtonPadX)).Disabled(state.Busy || state.GitHub.Busy || h.Run == nil).OnClick(func() {
+								if !state.Busy && !state.GitHub.Busy && h.Run != nil {
+									h.Run("github-run")
 								}
 							})
-						})
-						ui.Text(c, fmt.Sprintf("%d shown", shown)).FontSize(TypeLabel).TextColor(p.InkMuted)
-					case "Slack":
-						ui.Row(c).Gap(Space4).Children(func() {
-							button("Refresh status", "slack-status")
-							button("Install workspace bot", "slack-install")
-							button("Refresh tokens", "slack-refresh")
-						})
-						button("Add Slack MCP server", "mcp-add-slack")
-						if state.SlackProblem != "" {
-							statusLine(state.SlackProblem)
-						}
-						if !state.SlackLoaded {
-							break
-						}
-						ui.Column(c).FillWidth().Gap(Space2).Padding(Space4, Space5).Radius(RadiusChip).Background(p.Sunken).Children(func() {
-							status := "Not installed"
-							if state.Slack.Installed {
-								status = "Installed"
+							if state.GitHub.Busy {
+								statusLine("Running fx…")
 							}
-							factRow("State", status)
-							factRow("App id", state.Slack.AppID)
-							factRow("Team id", state.Slack.TeamID)
-							factRow("Bot user id", state.Slack.BotUserID)
-							factRow("Access expires", state.Slack.Expires)
-							factRow("Refresh expires", state.Slack.RefreshExpires)
-						})
-					case "GitHub":
-						ui.RadioGroup(c, func() {
-							ui.Radio(c, &state.GitHub.Kind, "pr", "Pull request").FontSize(TypeControl)
-							ui.Radio(c, &state.GitHub.Kind, "issue", "Issue").FontSize(TypeControl)
-						})
-						ui.TextArea(c, &state.GitHub.Context).Label("Context (optional)").FontSize(TypeInput).Lines(2, 5).FillWidth().Disabled(state.Busy || state.GitHub.Busy)
-						ui.Column(c).FillWidth().Gap(Space1).Children(func() {
-							ui.Checkbox(c, &state.GitHub.Auto, "Let fx review permissions automatically").FontSize(TypeControl).Disabled(state.Busy || state.GitHub.Busy)
-							ui.Checkbox(c, &state.GitHub.Create, "Publish with GitHub").FontSize(TypeControl).Disabled(state.Busy || state.GitHub.Busy)
-						})
-						ui.Button(c, "Run GitHub action").FontSize(TypeControl).Padding(ButtonPadY, ButtonPadX).Disabled(state.Busy || state.GitHub.Busy || h.Run == nil).OnClick(func() { h.Run("github-run") })
-						if state.GitHub.Busy {
-							statusLine("Running fx…")
+							if state.GitHub.Problem != "" {
+								statusLine(state.GitHub.Problem)
+							}
+							if state.GitHub.Output != "" {
+								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(180)).Label("GitHub action output").Children(func() {
+
+									ui.Text(state.GitHub.Output).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Padding(Space4, Space5), style.Background(p.Sunken)).Selectable()
+								})
+							}
 						}
-						if state.GitHub.Problem != "" {
-							statusLine(state.GitHub.Problem)
+						if state.Busy {
+							statusLine("Reading fx…")
 						}
-						if state.GitHub.Output != "" {
-							ui.Scroll(c).FillWidth().MaxHeight(180).Label("GitHub action output").Children(func() {
-								ui.Text(c, state.GitHub.Output).Font(MonoFont).FontSize(TypeLabel).TextColor(p.InkMuted).Wrap().Selectable().Padding(Space4, Space5).Background(p.Sunken)
-							})
-						}
-					}
-					if state.Busy {
-						statusLine("Reading fx…")
-					}
+					})
 				})
 			})
 		})
@@ -980,7 +1128,7 @@ func valueOrDash(value string) string {
 // mcpStatusColor keeps color semantic: failures are danger, servers waiting
 // on a connection are warn, healthy servers are OK, and unknown states stay
 // muted rather than inventing a tone.
-func mcpStatusColor(p Palette, status string) ui.Color {
+func mcpStatusColor(p Palette, status string) style.Color {
 	s := strings.ToLower(strings.TrimSpace(status))
 	switch {
 	case s == "ready" || s == "connected" || s == "ok" || s == "running":

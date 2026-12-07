@@ -13,7 +13,7 @@ func TestStatusWorkspacePathSwitchesAndFitsLongPaths(t *testing.T) {
 		h, _ := testHost()
 		calls := 0
 		h.Actions.OpenFolder = func() { calls++ }
-		ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, width, 800)
+		ts, publish := testPublishedHost(&h, float32(width), float32(800))
 		if err := ts.Click("Switch workspace (status bar)"); err != nil {
 			t.Fatal(err)
 		}
@@ -22,7 +22,7 @@ func TestStatusWorkspacePathSwitchesAndFitsLongPaths(t *testing.T) {
 		}
 		h.Data.ProjectPath = "/p/" + strings.Repeat("long folder/", 20) + "project"
 		h.StatusRight = []string{ProjectSubtitle(h.Data.ProjectPath)}
-		ts.Frame()
+		publish()
 		r, ok := ts.Find("Switch workspace (status bar)")
 		if !ok || r.W <= 0 || r.X < 0 || r.X+r.W > float32(width) || r.Y+r.H > 800 {
 			t.Fatalf("path outside bar: %+v", r)
@@ -32,7 +32,7 @@ func TestStatusWorkspacePathSwitchesAndFitsLongPaths(t *testing.T) {
 			t.Fatalf("path displaced status: version=%+v path=%+v", v, r)
 		}
 		h.Data.ProjectPath = ""
-		ts.Frame()
+		publish()
 		if _, ok := ts.Find("Switch workspace (status bar)"); ok {
 			t.Fatal("non-project text became a workspace action")
 		}
@@ -46,7 +46,7 @@ func TestComposerWorkspaceEntryReplacesPermissionSegments(t *testing.T) {
 				calls := 0
 				state := ConversationState{Draft: "keep this draft"}
 				h := ConversationHost{Ready: !busy, Busy: busy, ConfigChanging: busy, Configs: overflowConfigs(), Modes: fixtureModes(), Mode: "ask", SwitchWorkspace: func() { calls++ }}
-				ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, width, 700)
+				ts := ui.NewTester(func() { Conversation(&state, h) }, float32(width), float32(700))
 				ts.Frame()
 				ts.Frame()
 				mustHave(t, ts, "Ask")

@@ -15,7 +15,7 @@ func TestRegressionR9_PrefsToggleOffSurvivesRestartThroughUI(t *testing.T) {
 	testutil.IsolateHome(t)
 	c := NewCoordinator()
 	c.prefsState.p = c.prefs
-	ts := ui.NewTester(c.prefsView, 520, 560)
+	ts := ui.NewTester(c.prefsView, float32(520), float32(560))
 	if !c.prefsState.p.TrackRecentProjects || !c.prefsState.p.RestoreLastProject {
 		t.Fatalf("unexpected defaults: %+v", c.prefsState.p)
 	}
@@ -29,7 +29,7 @@ func TestRegressionR9_PrefsToggleOffSurvivesRestartThroughUI(t *testing.T) {
 		clicked := false
 		for x := float32(505); x > 440 && !clicked; x -= 6 {
 			before := c.prefsState.p
-			ts.ClickAt(x, r.Y+r.H/2)
+			ts.ClickAt(ui.Point{X: x, Y: r.Y + r.H/2})
 			clicked = c.prefsState.p != before
 		}
 		if !clicked {
@@ -68,7 +68,7 @@ func TestRegressionR9_PrefsSaveKeepsLastProjectWrittenMeanwhile(t *testing.T) {
 	}
 	// showPreferences: c.prefsState.p = c.prefs
 	c.prefsState.p = c.prefs
-	ts := ui.NewTester(c.prefsView, 520, 560)
+	ts := ui.NewTester(c.prefsView, float32(520), float32(560))
 	// openProjectWithFlags (coordinator.go:606-607) while Preferences is open.
 	c.prefs.LastProject = "/work/B"
 	if err := c.prefs.Save(); err != nil {

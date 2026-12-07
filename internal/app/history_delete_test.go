@@ -346,7 +346,7 @@ func TestHistoryDeleteCallbackEndsOnlyItsOwnOperation(t *testing.T) {
 	}
 	current, ok := r.s.beginHistoryDelete()
 	if !ok || current == old {
-		t.Fatalf("operations share an identity: %d and %d", old, current)
+		t.Fatalf("operations share an identity: %p and %p", old, current)
 	}
 	if _, again := r.s.beginHistoryDelete(); again {
 		t.Fatal("two operations were admitted at once")
@@ -355,7 +355,7 @@ func TestHistoryDeleteCallbackEndsOnlyItsOwnOperation(t *testing.T) {
 	if _, _, alerts, _ := r.counts(); alerts != 0 {
 		t.Fatal("a stale callback displayed an error during the newer operation")
 	}
-	if r.s.endHistoryDelete(old) || r.s.endHistoryDelete(0) {
+	if r.s.endHistoryDelete(old) || r.s.endHistoryDelete(nil) {
 		t.Fatal("a stale callback ended the newer operation")
 	}
 	if !r.s.historyDelete.busy() || !r.s.shell.History.Deleting {
@@ -411,4 +411,47 @@ func TestHistoryDeleteSurvivesWindowClose(t *testing.T) {
 	}
 	fn()
 	r.mustBeIdle()
+}
+
+// The model numbers admitted operations by their position in the trace.
+// Production uses opaque tickets, so the oracle does not share identity
+// generation or transition code with the implementation.
+func FuzzHistoryDeleteOwnership(f *testing.F) {
+	f.Add([]byte{0, 0, 1, 0, 1, 2, 3, 1})
+	f.Add([]byte{0, 2, 3, 0, 3, 1})
+	f.Fuzz(func(t *testing.T, trace []byte) {
+		if len(trace) > 4096 {
+			t.Skip()
+		}
+		var session ProjectWindow
+		issued := []*historyDeleteOperation{nil}
+		active := 0
+		for i, action := range trace {
+			if action%4 == 0 {
+				ticket, ok := session.beginHistoryDelete()
+				if ok != (active == 0) || ok != (ticket != nil) {
+					t.Fatalf("step %d: admission=%v with active=%d", i, ok, active)
+				}
+				if ok {
+					issued = append(issued, ticket)
+					active = len(issued) - 1
+				}
+			} else {
+				owner := int(action>>2) % len(issued)
+				if action%4 == 1 {
+					owner = active
+				}
+				accepted := session.endHistoryDelete(issued[owner])
+				if accepted != (owner != 0 && owner == active) {
+					t.Fatalf("step %d: completion=%v for %d with active=%d", i, accepted, owner, active)
+				}
+				if accepted {
+					active = 0
+				}
+			}
+			if busy := active != 0; session.historyDelete.busy() != busy || session.shell.History.Deleting != busy {
+				t.Fatalf("step %d: model and window disagree about ownership", i)
+			}
+		}
+	})
 }

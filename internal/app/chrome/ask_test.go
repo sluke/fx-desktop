@@ -25,7 +25,7 @@ func TestQuickAskBuildsTheNativeRequest(t *testing.T) {
 	sh.AskNoAdditionalDirs = true
 	var got AskRequest
 	h.Actions.AskAdvanced = func(req AskRequest) { got = req }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 560)
+	ts := ui.NewTester(func() { Frame(h) }, float32(720), float32(560))
 	ts.Frame()
 	if err := ts.Click("Run"); err != nil {
 		t.Fatal(err)
@@ -52,12 +52,12 @@ func TestQuickAskRendersResultAndBusyState(t *testing.T) {
 	sh.AskOutput = "The answer"
 	calls := 0
 	h.Actions.AskAdvanced = func(AskRequest) { calls++ }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 720, 560)
-	ts.Frame()
+	ts, publish := testPublishedHost(&h, float32(720), float32(560))
+	publish()
 	mustHave(t, ts, "The answer")
 	mustHave(t, ts, "Cancel")
 	sh.AskBusy = true
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Running fx ask…")
 	_ = ts.Click("Run")
 	if calls != 0 {

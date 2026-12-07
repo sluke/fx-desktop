@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -41,13 +42,17 @@ func TestConsoleDrawerHostsALiveTerminal(t *testing.T) {
 	defer term.Close()
 
 	h, sh := testHost()
+	mounts := 0
 	h.Console = ConsoleData{
 		Runs: []ConsoleRun{{ID: 1, Title: "probe", Command: "probe"}},
-		Body: func(c *ui.Context) { terminal.View(c, term).Fill() },
+		Body: func() {
+			mounts++
+			terminal.View(term).Style(s.Width(s.Fill), s.Height(s.Fill))
+		},
 	}
 	sh.ConsoleOpen = true
 	sh.ConsoleRun = 1
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 
 	// The process writing stdout, the terminal noticing the exit, and the
 	// drawer rendering the exit line are three separate events. Waiting for
@@ -101,9 +106,11 @@ func TestConsoleDrawerHostsALiveTerminal(t *testing.T) {
 	}
 
 	// ... and the tab reports the code the process reported.
-	h.Console.Runs[0].Exited = true
-	h.Console.Runs[0].Exit = 3
-	ts.Frame()
+	h.Console.Runs = []ConsoleRun{{ID: 1, Title: "probe", Command: "probe", Exited: true, Exit: 3}}
+	publish()
+	if mounts != 1 {
+		t.Fatalf("exit status remounted the terminal %d times", mounts)
+	}
 	if !ts.HasText("exited 3") {
 		t.Fatalf("the tab did not show the exit code\n%v", ts.Texts())
 	}
@@ -126,11 +133,11 @@ func TestConsoleDrawerTypesOnlyAfterAClick(t *testing.T) {
 	h, sh := testHost()
 	h.Console = ConsoleData{
 		Runs: []ConsoleRun{{ID: 1, Title: "probe"}},
-		Body: func(c *ui.Context) { terminal.View(c, term).Fill() },
+		Body: func() { terminal.View(term).Style(s.Width(s.Fill), s.Height(s.Fill)) },
 	}
 	sh.ConsoleOpen = true
 	sh.ConsoleRun = 1
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 
 	// No click: keystrokes are not the console's.

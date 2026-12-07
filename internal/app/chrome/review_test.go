@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -29,9 +30,22 @@ func reviewTestHost(d ReviewData) (Host, *ShellState) {
 // reviewTester renders the drawer through a pointer to the host so a test can
 // change what it is showing and redraw, the way the app loop does.
 func reviewTester(h *Host, sh *ShellState) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		reviewDrawer(c, *h, sh, palette(c.Theme()), reviewWide)
+	return ui.NewTester(func() {
+		c := ui.Current()
+		reviewDrawer(*h, sh, palette(c.Theme()), reviewWide)
 	}, 460, 720)
+}
+
+func testPublishedReview(h *Host, sh *ShellState) (*ui.Tester, func()) {
+	snapshot := ui.NewSignalFunc(*h, nil)
+	tester := ui.NewTester(func() {
+		c := ui.Current()
+		ui.Dynamic(func() { reviewDrawer(snapshot.Get(), sh, palette(c.Theme()), reviewWide) })
+	}, 460, 720)
+	return tester, func() {
+		snapshot.Set(*h)
+		tester.Frame()
+	}
 }
 
 func TestReviewDrawerShowsTheTallyFilesAndDiff(t *testing.T) {
@@ -137,22 +151,22 @@ func TestReviewDrawerClosesAndRefreshes(t *testing.T) {
 // workspace git never saw is not broken.
 func TestReviewDrawerSpeaksItsFourEmptyStates(t *testing.T) {
 	h, sh := reviewTestHost(ReviewData{Open: true})
-	ts := reviewTester(&h, sh)
+	ts, publish := testPublishedReview(&h, sh)
 	mustHave(t, ts, "Reading workspace…")
 
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceRepo, Branch: "main"}
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Working tree clean", "Clean · main")
 	mustNotHave(t, ts, "Not a git repository", "No file selected")
 
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceNotRepo}
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Not a git repository", "Not a git repository — nothing to review here")
 	mustNotHave(t, ts, "Could not read the workspace", "Working tree clean", "Nothing to commit",
 		"No file selected")
 
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceFailed}
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Could not read the workspace")
 	mustNotHave(t, ts, "Working tree clean", "Not a git repository", "Nothing to commit",
 		"No file selected")
@@ -160,19 +174,19 @@ func TestReviewDrawerSpeaksItsFourEmptyStates(t *testing.T) {
 
 func TestReviewDrawerMarksAnEmptyPaneWithoutInstructions(t *testing.T) {
 	h, sh := reviewTestHost(ReviewData{Open: true, Workspace: WorkspaceRepo, Changes: []Change{{Path: "a.go", Kind: "M"}}})
-	ts := reviewTester(&h, sh)
+	ts, publish := testPublishedReview(&h, sh)
 	mustHave(t, ts, "No file selected")
 
 	// A read in flight and a file with nothing to colour both have their own
 	// words; neither may look like an empty pane.
 	h.Review.Selected = "a.go"
 	h.Review.Busy = true
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Reading diff…")
 
 	h.Review.Busy = false
 	h.Review.Note = "No text changes to show in this file"
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "No text changes to show in this file")
 }
 
@@ -211,11 +225,11 @@ func TestReviewDrawerReportsUnreadLines(t *testing.T) {
 // message they need — and neither is offered on a clean tree.
 func TestReviewDrawerHidesTheCommitBoxOnACleanTree(t *testing.T) {
 	h, sh := reviewTestHost(ReviewData{Open: true, Workspace: WorkspaceRepo, Changes: []Change{{Path: "a.go", Kind: "M"}}})
-	ts := reviewTester(&h, sh)
+	ts, publish := testPublishedReview(&h, sh)
 	mustHave(t, ts, "Commit", "Stage all")
 
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceRepo}
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Nothing to commit")
 	mustNotHave(t, ts, "Stage all")
 }
@@ -234,7 +248,7 @@ func TestReviewCommitRowKeepsEveryControlWhole(t *testing.T) {
 			Diff:    []DiffLine{{Kind: DiffContext, Text: "@@ -1,2 +1,3 @@"}}}
 		h.Actions.Commit = noop
 		h.Actions.StageAll = noop
-		ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, w, 800)
+		ts := ui.NewTester(func() { Frame(h) }, float32(w), float32(800))
 		ts.Frame()
 		ts.Frame()
 
@@ -274,11 +288,11 @@ func TestFrameOnlyDrawsTheDrawerWhenItIsOpen(t *testing.T) {
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceRepo, Changes: h.Data.Changes, Selected: "a.go",
 		Diff: []DiffLine{{Kind: DiffAdd, Text: "+brand new line"}}}
 	sh.ReviewOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	mustHave(t, ts, "+brand new line")
 
 	sh.ReviewOpen = false
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "+brand new line")
 }
 
@@ -287,7 +301,7 @@ func TestRailEntryOpensTheReviewDrawer(t *testing.T) {
 	h, _ := testHost()
 	opened := 0
 	h.Actions.ToggleReview = func() { opened++ }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "1 changed · +4 −1")
 	if err := ts.Click("1 changed · +4 −1"); err != nil {
 		t.Fatal(err)
@@ -304,20 +318,20 @@ func TestRailChangesEntryWithoutAWorkspaceRead(t *testing.T) {
 	h, _ := testHost()
 	h.Data.Changes = nil
 	h.Data.Workspace = WorkspaceRepo
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	mustHave(t, ts, "Working tree clean")
 
 	h.Data.Workspace = WorkspaceFailed
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Could not read the workspace")
 
 	h.Data.Workspace = WorkspaceNotRepo
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Not a git repository")
 	mustNotHave(t, ts, "Could not read the workspace")
 
 	h.Data.Workspace = WorkspaceReading
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Reading workspace…")
 }
 
@@ -349,7 +363,7 @@ func TestReviewDrawerHonoursItsWidthBesideTheRail(t *testing.T) {
 	sh.ReviewOpen = true
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceRepo, Changes: h.Data.Changes, Selected: "a.go"}
 	const window = 900
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, window, 700)
+	ts := ui.NewTester(func() { Frame(h) }, float32(window), float32(700))
 
 	// The file list's first row is the drawer's own content, so it lands
 	// just inside the drawer's left edge — wherever the layout put that.
@@ -387,7 +401,7 @@ func TestFrameGivesWayToTheDrawerWhenBothPanesAreOpen(t *testing.T) {
 	sh.SidebarWidth = sidebarMaxWide
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceRepo, Changes: h.Data.Changes, Selected: "a.go"}
 	const window = 1100
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, window, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(window), float32(800))
 	ts.Frame()
 
 	drawer := clampReviewWidth(window - float32(sidebarMinWide))
@@ -444,16 +458,17 @@ func TestReviewCommitRowUsesTheAppTypeScale(t *testing.T) {
 		Changes:   []Change{{Path: "a.go", Kind: "M", Adds: 1}},
 		Selected:  "a.go",
 	})
-	ts := ui.NewTester(func(c *ui.Context) {
-		ApplyTheme(c, "light")
-		ui.Row(c).Children(func() {
-			reviewDrawer(c, h, sh, palette(c.Theme()), reviewWide)
+	ts := ui.NewTester(func() {
+		c := ui.Current()
+		ApplyTheme("light")
+		ui.Row().Children(func() {
+			reviewDrawer(h, sh, palette(c.Theme()), reviewWide)
 			// The reference controls are the app's working sizes: an
 			// 11px button (as every tools-page button) and a 12px
 			// input (as every form field).
-			ui.Column(c).Children(func() {
-				ui.Button(c, "ref-button").FontSize(11).Padding(6, 9)
-				ui.TextInput(c, new(string)).Label("ref-input").FontSize(12).FillWidth()
+			ui.Column().Children(func() {
+				ui.Button("ref-button").Style(s.FontSize(11), s.Padding(6, 9))
+				ui.TextInput(ui.NewSignal("")).Label("ref-input").Style(s.FontSize(12), s.Width(s.Fill))
 			})
 		})
 	}, 700, 720)
@@ -505,8 +520,10 @@ func TestReviewCommitRequiresAMessage(t *testing.T) {
 		t.Fatalf("empty commit message dispatched %d commit(s)", commits)
 	}
 
-	sh.CommitMsg = "tighten the design system"
-	ts.Frame()
+	if err := ts.Click("Commit message"); err != nil {
+		t.Fatal(err)
+	}
+	ts.Type("tighten the design system")
 	if err := ts.Click("Commit"); err != nil {
 		t.Fatalf("click enabled Commit: %v", err)
 	}
@@ -525,11 +542,11 @@ func TestReviewDrawerLabelsAnUnconfirmedSelection(t *testing.T) {
 		Diff: []DiffLine{{Kind: DiffAdd, Text: "+kept"}},
 	}
 	h, sh := reviewTestHost(d)
-	ts := reviewTester(&h, sh)
+	ts, publish := testPublishedReview(&h, sh)
 	mustHave(t, ts, "later.txt", reviewUnconfirmedNote, "+kept", "list incomplete")
 
 	h.Review.SelectedUnconfirmed = false
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, reviewUnconfirmedNote)
 	mustHave(t, ts, "later.txt", "+kept")
 }

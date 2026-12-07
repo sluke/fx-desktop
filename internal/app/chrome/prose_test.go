@@ -31,77 +31,80 @@ func explanatoryProse(s string) bool {
 
 type auditView struct {
 	name   string
-	render func(c *ui.Context)
+	render func()
 }
 
 func auditToolsView(page string) auditView {
-	return auditView{"tools/" + page, func(c *ui.Context) {
+	return auditView{"tools/" + page, func() {
 		h, sh := testHost()
 		h.Conversation = true
 		h.Actions.ManageWorkspace = noop
 		sh.Tools = ManagementState{Open: true, Page: page}
-		Frame(c, h)
+		Frame(h)
 	}}
 }
 
 func chromeAuditViews() []auditView {
 	views := []auditView{
-		{"conversation", func(c *ui.Context) {
+		{"conversation", func() {
 			state := ConversationState{}
-			Conversation(c, &state, ConversationHost{Ready: true, CanAttach: true, CanMention: true})
+			Conversation(&state, ConversationHost{Ready: true, CanAttach: true, CanMention: true})
 		}},
-		{"conversation/busy-with-image", func(c *ui.Context) {
+		{"conversation/busy-with-image", func() {
 			state := ConversationState{Attachments: []Attachment{{ID: 1, Name: "shot.png"}}}
-			Conversation(c, &state, ConversationHost{Ready: true, Busy: true, CanAttach: true, CanMention: true})
+			Conversation(&state, ConversationHost{Ready: true, Busy: true, CanAttach: true, CanMention: true})
 		}},
-		{"mention-picker", func(c *ui.Context) {
+		{"mention-picker", func() {
 			state := ConversationState{Draft: "@", MentionOpen: true}
 			h := ConversationHost{Ready: true, CanMention: true, MentionFiles: []MentionFile{{Name: "main.go", Path: "main.go"}}}
-			Conversation(c, &state, h)
+			Conversation(&state, h)
 		}},
-		{"palette", func(c *ui.Context) {
+		{"palette", func() {
 			h, sh := testHost()
 			sh.PaletteOpen = true
-			Frame(c, h)
+			Frame(h)
 		}},
-		{"quick-ask", func(c *ui.Context) {
+		{"quick-ask", func() {
 			h, sh := testHost()
 			h.Actions.Ask = func(string) {}
 			sh.AskOpen = true
-			Frame(c, h)
+			Frame(h)
 		}},
-		{"auth-card", func(c *ui.Context) {
-			AuthNoticeCard(c, AuthNotice{Help: "Run fx login."}, noop)
+		{"auth-card", func() {
+			AuthNoticeCard(AuthNotice{Help: "Run fx login."}, noop)
 		}},
-		{"advanced-settings", func(c *ui.Context) {
+		{"advanced-settings", func() {
+			c := ui.Current()
 			state := ConversationState{AdvancedOpen: true}
-			advancedSettings(c, &state, ConversationHost{Ready: true}, palette(c.Theme()))
+			advancedSettings(&state, ConversationHost{Ready: true}, palette(c.Theme()))
 		}},
-		{"console", func(c *ui.Context) {
+		{"console", func() {
+			c := ui.Current()
 			h, sh := consoleTestHost(ConsoleData{Runs: []ConsoleRun{{ID: 1, Title: "fx doctor"}},
-				Body: func(c *ui.Context) { ui.Text(c, "CONSOLE-BODY") }})
-			consoleDrawer(c, h, sh, palette(c.Theme()))
+				Body: func() { ui.Text("CONSOLE-BODY") }})
+			consoleDrawer(h, sh, palette(c.Theme()))
 		}},
-		{"review-empty", func(c *ui.Context) {
+		{"review-empty", func() {
+			c := ui.Current()
 			h, sh := reviewTestHost(ReviewData{Open: true, Workspace: WorkspaceRepo,
 				Changes: []Change{{Path: "a.go", Kind: "M"}}})
-			reviewDrawer(c, h, sh, palette(c.Theme()), reviewWide)
+			reviewDrawer(h, sh, palette(c.Theme()), reviewWide)
 		}},
-		{"history", func(c *ui.Context) {
+		{"history", func() {
 			h, sh := testHost()
 			h.Actions.OpenHistory = noop
 			sh.History.Open = true
-			Frame(c, h)
+			Frame(h)
 		}},
-		{"welcome", func(c *ui.Context) {
+		{"welcome", func() {
 			h, _ := testHost()
 			h.Data = SidebarData{Welcome: true, OnInstall: func() {}}
-			Frame(c, h)
+			Frame(h)
 		}},
-		{"start-screen", func(c *ui.Context) {
+		{"start-screen", func() {
 			h, _ := testHost()
 			h.CenterOnly = true
-			Frame(c, h)
+			Frame(h)
 		}},
 	}
 	for _, page := range []string{"Account", "MCP", "Folders", "Details", "Sessions", "Launch", "Models", "Rules", "Skills", "Slack", "GitHub"} {
@@ -115,7 +118,7 @@ func chromeAuditViews() []auditView {
 func TestChromeExplainsByLayoutNotProse(t *testing.T) {
 	for _, view := range chromeAuditViews() {
 		t.Run(view.name, func(t *testing.T) {
-			ts := ui.NewTester(view.render, 1000, 700)
+			ts := ui.NewTester(view.render, float32(1000), float32(700))
 			ts.Frame()
 			for _, text := range ts.Texts() {
 				for _, fragment := range bannedHintFragments {
@@ -142,7 +145,7 @@ func TestComposerAffordancesOpenWhatTheyShow(t *testing.T) {
 		OpenMentions: func() { opened++ },
 		PickImage:    func() { picked++ },
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 1000, 620)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(1000), float32(620))
 	ts.Frame()
 	if err := ts.Click("Attach image"); err != nil {
 		t.Fatal(err)
@@ -170,8 +173,8 @@ func TestComposerAffordancesOpenWhatTheyShow(t *testing.T) {
 
 func TestChromeUsesVisibleAffordancesInsteadOfHints(t *testing.T) {
 	state := ConversationState{}
-	ts := ui.NewTester(func(c *ui.Context) {
-		Conversation(c, &state, ConversationHost{Ready: true, CanAttach: true, CanMention: true,
+	ts := ui.NewTester(func() {
+		Conversation(&state, ConversationHost{Ready: true, CanAttach: true, CanMention: true,
 			PickImage: func() {}})
 	}, 1000, 620)
 	ts.Frame()
@@ -187,7 +190,7 @@ func TestChromeUsesVisibleAffordancesInsteadOfHints(t *testing.T) {
 		t.Fatalf("unequal attachment controls: %+v, %+v", mention, image)
 	}
 	for _, target := range []ui.Rect{mention, image} {
-		ts.Move(target.X+target.W/2, target.Y+target.H/2)
+		ts.MoveTo(ui.Point{X: target.X + target.W/2, Y: target.Y + target.H/2})
 		ts.Frame()
 		m, _ := ts.Find("Mention a file")
 		i, _ := ts.Find("Attach image")
@@ -197,7 +200,7 @@ func TestChromeUsesVisibleAffordancesInsteadOfHints(t *testing.T) {
 	}
 	picker := ConversationState{Draft: "@", MentionOpen: true}
 	pickerHost := ConversationHost{Ready: true, CanMention: true, MentionFiles: []MentionFile{{Name: "main.go", Path: "main.go"}}}
-	ts = ui.NewTester(func(c *ui.Context) { Conversation(c, &picker, pickerHost) }, 1000, 620)
+	ts = ui.NewTester(func() { Conversation(&picker, pickerHost) }, float32(1000), float32(620))
 	ts.Frame()
 	if _, ok := ts.Find("Insert selected file"); !ok {
 		t.Error("the highlighted file has no return mark")
@@ -206,7 +209,7 @@ func TestChromeUsesVisibleAffordancesInsteadOfHints(t *testing.T) {
 	h, sh := testHost()
 	sh.PaletteOpen = true
 	sh.PaletteHighlight = 0
-	ts = ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1000, 700)
+	ts = ui.NewTester(func() { Frame(h) }, float32(1000), float32(700))
 	ts.Frame()
 	if _, ok := ts.Find("Run selected command"); !ok {
 		t.Error("the highlighted command has no return mark")
@@ -217,7 +220,7 @@ func TestChromeUsesVisibleAffordancesInsteadOfHints(t *testing.T) {
 		h.Conversation = true
 		h.Actions.ManageWorkspace = noop
 		sh.Tools = ManagementState{Open: true, Page: page}
-		ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1000, 700)
+		ts := ui.NewTester(func() { Frame(h) }, float32(1000), float32(700))
 		ts.Frame()
 		if !ts.HasText("Applies to new sessions") {
 			t.Errorf("tools/%s has no badge for a deferred setting", page)

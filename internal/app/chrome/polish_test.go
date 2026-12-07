@@ -14,7 +14,7 @@ import (
 // sidebar's copy is gone and the shortcut moved into the rail's tooltip.
 func TestSettingsHasOneEntryInTheRail(t *testing.T) {
 	h, _ := testHost()
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	count := 0
 	for _, s := range ts.Texts() {
@@ -44,7 +44,7 @@ func TestRailButtonsKeepTheirHeight(t *testing.T) {
 	h.Actions.OpenHistory = noop
 	h.Actions.ManageWorkspace = noop
 	h.Actions.ToggleReview = nil
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 640, 480)
+	ts := ui.NewTester(func() { Frame(h) }, float32(640), float32(480))
 	ts.Frame()
 	for _, label := range []string{"New Session", "History", "Workspace tools", "Settings"} {
 		r, ok := ts.Find(label)
@@ -60,9 +60,10 @@ func TestRailButtonsKeepTheirHeight(t *testing.T) {
 // The active rail destination carries its signal edge on the left, like the
 // mock's border-l, not across the top of the button.
 func TestRailActiveMarkIsOnTheLeft(t *testing.T) {
-	ts := ui.NewTester(func(c *ui.Context) {
-		ApplyTheme(c, "dark")
-		railButton(c, palette(c.Theme()), IconTerminal, "Rail test", "Rail test", true, noop)
+	ts := ui.NewTester(func() {
+		c := ui.Current()
+		ApplyTheme("dark")
+		railButton(palette(c.Theme()), IconTerminal, "Rail test", "Rail test", true, noop)
 	}, iconRailWide, 34)
 	ts.SetDark(true)
 	ts.Frame()
@@ -85,9 +86,10 @@ func TestRailActiveSurfaceStaysInsideTheRail(t *testing.T) {
 	h, sh := testHost()
 	h.Actions.ToggleReview = noop
 	sh.ReviewOpen = true
-	ts := ui.NewTester(func(c *ui.Context) {
-		ApplyTheme(c, "light")
-		iconRail(c, h, palette(c.Theme()))
+	ts := ui.NewTester(func() {
+		c := ui.Current()
+		ApplyTheme("light")
+		iconRail(h, palette(c.Theme()))
 	}, iconRailWide, 200)
 	ts.SetDark(false)
 	ts.Frame()
@@ -112,7 +114,7 @@ func TestSheetScrimKeepsLightThemeLight(t *testing.T) {
 	h.Appearance = "light"
 	h.Actions.ManageWorkspace = noop
 	sh.Tools = ManagementState{Open: true, Page: "Account"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.SetDark(false)
 	ts.Frame()
 	if !ts.HasText("Workspace tools") {
@@ -132,7 +134,7 @@ func TestSidebarEmptyStateKeepsShortNoteOnOneLine(t *testing.T) {
 	h.Data.Workspace = WorkspaceNotRepo
 	h.Data.Saved = nil
 	h.Actions.OpenHistory = nil
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	note, ok := ts.Find("Not a git repository")
 	if !ok {
@@ -160,7 +162,7 @@ func TestWorkspaceToolsUsesAToolIconInTheRailAndPalette(t *testing.T) {
 	h, _ := testHost()
 	h.Appearance = "dark"
 	h.Actions.ManageWorkspace = noop
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 640, 480)
+	ts := ui.NewTester(func() { Frame(h) }, float32(640), float32(480))
 	ts.SetDark(true)
 	ts.Frame()
 	button, ok := ts.Find("Workspace tools")
@@ -173,9 +175,10 @@ func TestWorkspaceToolsUsesAToolIconInTheRailAndPalette(t *testing.T) {
 	// compare the drawn pixels: this checks what the rail actually draws,
 	// not just which constant the source mentions.
 	render := func(icon *ui.SVG) (*image.RGBA, ui.Rect) {
-		ref := ui.NewTester(func(c *ui.Context) {
-			ApplyTheme(c, "dark")
-			railButton(c, palette(c.Theme()), icon, "Workspace tools", "Workspace tools", false, noop)
+		ref := ui.NewTester(func() {
+			c := ui.Current()
+			ApplyTheme("dark")
+			railButton(palette(c.Theme()), icon, "Workspace tools", "Workspace tools", false, noop)
 		}, iconRailWide, 34)
 		ref.SetDark(true)
 		ref.Frame()

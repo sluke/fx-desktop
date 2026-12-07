@@ -5,6 +5,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -53,18 +54,20 @@ func TestAgentStripKeepsEveryShownBlockWhole(t *testing.T) {
 				Changes: []Change{{Path: "internal/app/chrome/layout.go", Kind: "M", Adds: 12, Dels: 3}}}
 			natural := map[string]float32{}
 			first := true
-			ts := ui.NewTester(func(c *ui.Context) {
+			ts := ui.NewTester(func() {
+
 				if first {
 					// The strip is drawn after Frame applies the shell's
 					// family; measure the same face it draws with.
-					ApplyTheme(c, "")
+					ApplyTheme("")
 					for text, size := range sizes {
-						natural[text], _ = c.MeasureText(0, ui.Span{Text: text, Size: size})
+
+						natural[text] = ui.ShapeText(text, style.Of(style.Font(MonoFont), style.FontSize(size)), 0).Width
 					}
 					first = false
 				}
-				Frame(c, h)
-			}, w, 800)
+				Frame(h)
+			}, float32(w), float32(800))
 			ts.Frame()
 			ts.Frame()
 			var shown []stripRect
@@ -116,19 +119,21 @@ func TestAgentStripShortensTheModelBeforeDroppingIt(t *testing.T) {
 	agentStripRoom = func(r float32) { room = r }
 	t.Cleanup(func() { agentStripRoom = nil })
 	first := true
-	ts := ui.NewTester(func(c *ui.Context) {
+	ts := ui.NewTester(func() {
+
 		if first {
-			ApplyTheme(c, "")
-			base = statWidth(c, "", a.Status) + statWidth(c, "Elapsed", a.Elapsed)
-			fullWidth = statWidth(c, "Model", a.Model)
-			tailWidth = statWidth(c, "Model", tail)
+			ApplyTheme("")
+			base = statWidth("", a.Status) + statWidth("Elapsed", a.Elapsed)
+			fullWidth = statWidth("Model", a.Model)
+			tailWidth = statWidth("Model", tail)
 			// The node Find returns is the value text, not the label+gap+padding
 			// block statWidth measures. Compare the text to the same text.
-			valueWidth, _ = c.MeasureText(0, ui.Span{Text: a.Model, Size: statValueSize})
+
+			valueWidth = ui.ShapeText(a.Model, style.Of(style.Font(MonoFont), style.FontSize(statValueSize)), 0).Width
 			first = false
 		}
-		Frame(c, h)
-	}, width, height)
+		Frame(h)
+	}, float32(width), float32(height))
 	ts.Frame()
 	ts.Frame()
 
@@ -179,14 +184,14 @@ func TestAgentStripFitShortensThenDropsByMeasuredRoom(t *testing.T) {
 	}
 	var fullFit, tailFit, dropped agentFit
 	var fullWidth, tailWidth, base float32
-	ts := ui.NewTester(func(c *ui.Context) {
-		ApplyTheme(c, "")
-		base = statWidth(c, "", a.Status) + statWidth(c, "Elapsed", a.Elapsed)
-		fullWidth = statWidth(c, "Model", a.Model)
-		tailWidth = statWidth(c, "Model", tail)
-		fullFit = fitAgent(c, a, base+fullWidth)
-		tailFit = fitAgent(c, a, base+fullWidth-1)
-		dropped = fitAgent(c, a, base+tailWidth-1)
+	ts := ui.NewTester(func() {
+		ApplyTheme("")
+		base = statWidth("", a.Status) + statWidth("Elapsed", a.Elapsed)
+		fullWidth = statWidth("Model", a.Model)
+		tailWidth = statWidth("Model", tail)
+		fullFit = fitAgent(a, base+fullWidth)
+		tailFit = fitAgent(a, base+fullWidth-1)
+		dropped = fitAgent(a, base+tailWidth-1)
 	}, 800, 800)
 	ts.Frame()
 	if tailWidth >= fullWidth {

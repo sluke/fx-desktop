@@ -203,7 +203,7 @@ func TestMentionPickerOffersFilesAndWritesThem(t *testing.T) {
 		OpenMentions: func() { opened++ },
 		Send:         func(s string, _ []Attachment) bool { sent = append(sent, s); return true },
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 800)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(800))
 	if err := ts.Click("Message fx"); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func TestMentionPickerTakesEnterInsteadOfSending(t *testing.T) {
 		MentionFiles: []MentionFile{{Path: "main.go", Name: "main.go"}, {Path: "README.md", Name: "README.md"}},
 		Send:         func(s string, _ []Attachment) bool { sent = append(sent, s); return true },
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 800)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(800))
 	if err := ts.Click("Message fx"); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestMentionPickerClosesWhenTheWordEnds(t *testing.T) {
 		CanMention:   true,
 		MentionFiles: []MentionFile{{Path: "main.go", Name: "main.go"}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 800)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(800))
 	if err := ts.Click("Message fx"); err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestMentionPickerClosesWhenTheWordEnds(t *testing.T) {
 func TestMentionPickerSaysWhatItIsWaitingFor(t *testing.T) {
 	state := ConversationState{}
 	h := ConversationHost{Ready: true, CanMention: true, MentionFiles: []MentionFile{{Path: "main.go", Name: "main.go"}}}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 800)
+	ts, publish := testPublishedConversation(&state, &h, float32(900), float32(800))
 	if err := ts.Click("Message fx"); err != nil {
 		t.Fatal(err)
 	}
@@ -332,12 +332,12 @@ func TestMentionPickerSaysWhatItIsWaitingFor(t *testing.T) {
 		t.Fatalf("a query that matches nothing says nothing: %v", ts.Texts())
 	}
 	h.MentionLoading = true
-	ts.Frame()
+	publish()
 	if !ts.HasText("Reading this project…") {
 		t.Fatalf("a picker still reading does not say so: %v", ts.Texts())
 	}
 	h.MentionLoading, h.MentionProblem = false, "This project's files could not be listed"
-	ts.Frame()
+	publish()
 	if !ts.HasText("This project's files could not be listed") {
 		t.Fatalf("a picker that failed does not say why: %v", ts.Texts())
 	}
@@ -352,7 +352,7 @@ func TestMentionPickerCompletesWhereTheCaretIs(t *testing.T) {
 		CanMention:   true,
 		MentionFiles: []MentionFile{{Path: "console.go", Name: "console.go"}, {Path: "main.go", Name: "main.go"}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 800)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(800))
 	if err := ts.Click("Message fx"); err != nil {
 		t.Fatal(err)
 	}

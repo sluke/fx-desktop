@@ -1,6 +1,9 @@
 package chrome
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
 
 // design.go is the executable design system. Every visual decision that an
 // app view is allowed to make is named here: type steps, icon sizes, spacing,
@@ -98,9 +101,18 @@ const (
 // input fields, never to an active row (T50). Every list that highlights a
 // row — rail, sidebar, history drawer, pickers — must come through here so
 // the app has one selected-row style instead of one per screen.
-func stateSurface(e ui.Element, p Palette, active, hovered bool) ui.Element {
-	if active || hovered {
-		return e.Background(p.SurfaceHi)
+func stateSurface(e ui.Element, p Palette, active bool) ui.Element {
+	if active {
+		e.Style(s.Background(p.SurfaceHi))
 	}
-	return e
+	return e.Style(s.Hover(s.Background(p.SurfaceHi)))
+}
+
+func stateSurfaceWhen(e ui.Element, p Palette, active func() bool) ui.Element {
+	return e.Style(s.Background(func() s.Color {
+		if active() {
+			return p.SurfaceHi
+		}
+		return s.Transparent
+	}), s.Hover(s.Background(p.SurfaceHi)))
 }

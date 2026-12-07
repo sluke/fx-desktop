@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -41,7 +42,7 @@ func (n AuthNotice) AuthSummary() string {
 }
 
 // WarnColor is the attention tone, for content the app draws itself.
-func WarnColor(c *ui.Context) ui.Color { return palette(c.Theme()).Warn }
+func WarnColor() s.Color { c := ui.Current(); return palette(c.Theme()).Warn }
 
 // authCardWidth matches the width of the center page it sits above, so the
 // guidance lines up with the page rather than floating wider than it.
@@ -49,27 +50,28 @@ const authCardWidth = 560
 
 // AuthNoticeCard draws fx's sign-in guidance: what fx says is missing, and
 // the only action the GUI can honestly offer — open the CLI that can sign in.
-func AuthNoticeCard(c *ui.Context, n AuthNotice, onSignIn func()) {
+func AuthNoticeCard(n AuthNotice, onSignIn func()) {
+	c := ui.Current()
 	if !n.NeedsSignIn() {
 		return
 	}
 	p := palette(c.Theme())
-	ui.Row(c).FillWidth().MaxWidth(authCardWidth).AlignItems(ui.Start).Gap(Space5).Padding(Space7, Space8).
-		Background(p.Surface).Radius(RadiusControl).
-		BorderWidth(1).BorderColor(p.Warn).
+
+	ui.Row().Style(s.Width(s.Fill), s.MaxWidth(authCardWidth), s.Align(s.Start), s.Gap(Space5), s.Padding(Space7, Space8), s.Background(p.Surface), s.Radius(RadiusControl), s.BorderWidth(1), s.BorderColor(p.Warn)).
 		Children(func() {
-			ui.Box(c).Width(8).Height(8).Radius(RadiusChip).Background(p.Warn).Shrink(0).Margin(4, 0, 0, 0)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(Space4).Children(func() {
-				strongText(c, "Sign in to fx", p.InkStrong)
+
+			ui.Box().Style(s.Width(8), s.Height(8), s.Radius(RadiusChip), s.Background(p.Warn), s.NoShrink(true), s.Margin(4, 0, 0, 0))
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(Space4)).Children(func() {
+				strongText("Sign in to fx", p.InkStrong)
 				// fx's sentence, exactly as fx wrote it: no GUI paraphrase
 				// can know which of the ways in the user still has.
-				ui.Text(c, strings.TrimSpace(n.Help)).FontSize(TypeInput).TextColor(p.InkMuted).
-					LineHeight(1.5).Wrap()
-				ui.Row(c).AlignItems(ui.Center).Gap(Space5).Children(func() {
+
+				ui.Text(strings.TrimSpace(n.Help)).Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted), s.LineHeight(1.5))
+				ui.Row().Style(s.Align(s.Center), s.Gap(Space5)).Children(func() {
 					// The button's "fx" and the CLI's own help above it
 					// say where sign-in goes; a caption under the button
 					// would explain the button instead.
-					PrimaryButton(c, "Sign in with fx…", onSignIn)
+					PrimaryButton("Sign in with fx…", onSignIn)
 				})
 			})
 		})

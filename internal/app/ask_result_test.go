@@ -59,13 +59,13 @@ func TestResolveAskOutcomeCoversStreamMetadata(t *testing.T) {
 	}{
 		{name: "normal json", streams: fxStreams{stdout: clean}, wantOutput: "the answer"},
 		{
-			name:    "stdout truncated",
-			streams: fxStreams{stdout: `{"output":"xxxxxxxx`, stdoutTruncated: true},
+			name:      "stdout truncated",
+			streams:   fxStreams{stdout: `{"output":"xxxxxxxx`, stdoutTruncated: true},
 			wantParts: []string{"cut off", "incomplete"}, noOutput: true,
 		},
 		{
-			name:    "valid json then truncated extra output",
-			streams: fxStreams{stdout: clean + "\ntrailing junk", stdoutTruncated: true},
+			name:       "valid json then truncated extra output",
+			streams:    fxStreams{stdout: clean + "\ntrailing junk", stdoutTruncated: true},
 			wantOutput: "the answer", wantParts: []string{"extra output", "incomplete"},
 		},
 		{
@@ -93,8 +93,8 @@ func TestResolveAskOutcomeCoversStreamMetadata(t *testing.T) {
 			wantParts: []string{"timed out"}, noOutput: true,
 		},
 		{
-			name: "auth failure keeps partial answer",
-			streams: fxStreams{stdout: `{"output":"half","auth_failure":{"source":"fx login","reason":"expired","http_status":401}}`},
+			name:       "auth failure keeps partial answer",
+			streams:    fxStreams{stdout: `{"output":"half","auth_failure":{"source":"fx login","reason":"expired","http_status":401}}`},
 			wantOutput: "half", wantParts: []string{"fx login", "expired", "HTTP 401"},
 		},
 	}

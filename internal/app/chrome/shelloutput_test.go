@@ -24,7 +24,7 @@ func TestExpandedShellCallShowsTheCommand(t *testing.T) {
 			Done:    true,
 		}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	ts.Frame()
 	if err := ts.Click("Running — completed"); err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestShellResultWarningsSitInTheFooter(t *testing.T) {
 			Done:    true,
 		}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	ts.Frame()
 	if err := ts.Click("Running — completed"); err != nil {
 		t.Fatal(err)

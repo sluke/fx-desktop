@@ -105,7 +105,7 @@ func TestExpandedJSONPayloadIsLaidOutAsData(t *testing.T) {
 			Text:   `{"command":"go test ./...","cwd":"/tmp"}`,
 		}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	ts.Frame()
 	if err := ts.Click("Bash — completed"); err != nil {
 		t.Fatal(err)
@@ -184,7 +184,7 @@ func TestLongJSONPayloadIsCappedInTheBlock(t *testing.T) {
 		Ready:    true,
 		Messages: []ChatMessage{{ID: 3, Role: "tool", Title: "Search", Status: "completed", Done: true, Text: text}},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 900, 700)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
 	ts.Frame()
 	if err := ts.Click("Search — completed"); err != nil {
 		t.Fatal(err)

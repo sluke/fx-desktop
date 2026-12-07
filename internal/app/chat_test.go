@@ -758,9 +758,12 @@ func TestChatRestoresUsageOnResume(t *testing.T) {
 // The same native view and callbacks used by the app complete an ACP turn.
 func TestChatViewProtocolRoundTrip(t *testing.T) {
 	testutil.IsolateHome(t)
-	chat := chatFixture(t)
-	session := &ProjectWindow{coord: NewCoordinator(), project: chat.project, chat: chat, started: time.Now(), shell: chrome.DefaultShell()}
-	ts := ui.NewTester(session.view, 1000, 800)
+	session := &ProjectWindow{coord: NewCoordinator(), started: time.Now(), shell: chrome.DefaultShell()}
+	chat := chatFixtureSetup(t, func(c *chatSession) {
+		c.changed = session.invalidate
+	})
+	session.chat, session.project = chat, chat.project
+	ts := ui.NewTester(session.mountView, 1000, 800)
 	if err := ts.Click("Message fx"); err != nil {
 		t.Fatal(err)
 	}

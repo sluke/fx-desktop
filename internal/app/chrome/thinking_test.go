@@ -19,7 +19,7 @@ func TestThinkingRowSitsInTheReadingColumn(t *testing.T) {
 			{ID: 1, Role: "user", Text: "你会怎么设计技能?", Done: true},
 		},
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Conversation(c, &state, h) }, 1000, 620)
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(1000), float32(620))
 	ts.Frame()
 	thinking, ok := ts.Find("Thinking…")
 	if !ok {

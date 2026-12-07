@@ -39,7 +39,7 @@ func TestCenterPageShowsSignInGuidance(t *testing.T) {
 	signedIn := 0
 	h.Actions.SignIn = func() { signedIn++ }
 
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	mustHave(t, ts, help, "Sign in with fx…")
 	if err := ts.Click("Sign in with fx…"); err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestCenterPageShowsSignInGuidance(t *testing.T) {
 
 	// Nothing is missing: no card, and no inventing a problem.
 	h.Auth = AuthNotice{Auth: "configured provider", Providers: []string{"magpie"}}
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "Sign in with fx…", help)
 }
 
@@ -60,18 +60,18 @@ func TestPaletteOffersSignInOnlyWhenWired(t *testing.T) {
 	h, sh := testHost()
 	sh.PaletteOpen = true
 	h.Actions.SignIn = func() {}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
 	mustHave(t, ts, "fx: Sign in")
 
 	h.Actions.SignIn = nil
-	ts.Frame()
+	publish()
 	mustNotHave(t, ts, "fx: Sign in")
 }
 
 // AuthNoticeCard is also usable on its own, without a shell around it.
 func TestAuthNoticeCardStandsAlone(t *testing.T) {
-	ts := ui.NewTester(func(c *ui.Context) {
-		AuthNoticeCard(c, AuthNotice{Help: "Run fx login."}, func() {})
+	ts := ui.NewTester(func() {
+		AuthNoticeCard(AuthNotice{Help: "Run fx login."}, func() {})
 	}, 800, 300)
 	mustHave(t, ts, "Sign in to fx", "Run fx login.", "Sign in with fx…")
 }

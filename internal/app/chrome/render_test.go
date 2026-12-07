@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -13,6 +14,17 @@ import (
 // noop stands in for a wired action: the rail guards on nil, so a host
 // without actions legitimately renders without its footer rows.
 func noop() {}
+
+// testPublishedHost drives the same retained frame as the workspace. A test
+// publishes model changes explicitly, while input events run on the tester.
+func testPublishedHost(h *Host, width, height float32) (*ui.Tester, func()) {
+	snapshot := ui.NewSignalFunc(*h, nil)
+	tester := ui.NewTester(func() { FrameFrom(snapshot.Get) }, width, height)
+	return tester, func() {
+		snapshot.Set(*h)
+		tester.Frame()
+	}
+}
 
 func testHost() (Host, *ShellState) {
 	sh := DefaultShell()
@@ -71,7 +83,7 @@ func testHost() (Host, *ShellState) {
 			Elapsed:    "04:12",
 		},
 		Shell: &sh,
-		Main:  func(c *ui.Context) { ui.Text(c, "TERMINALVIEW") },
+		Main:  func() { ui.Text("TERMINALVIEW") },
 	}
 	return h, &sh
 }
@@ -111,7 +123,7 @@ func mustNotHave(t *testing.T, ts *ui.Tester, unwanted ...string) {
 
 func TestFrameRendersEveryRegion(t *testing.T) {
 	h, _ := testHost()
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts,
 		"Sessions",    // rail section
 		"New Session", // rail header action
@@ -154,7 +166,7 @@ func TestRailLabelsEveryAttentionState(t *testing.T) {
 			Changes:   2,
 		})
 	}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, labels...)
 	// Idle is the unremarkable state: no word, no alarm.
 	if attentionLabel(AttentionIdle) != "" {
@@ -167,7 +179,7 @@ func TestRailLabelsEveryAttentionState(t *testing.T) {
 func TestPaletteDropsDeletedPanels(t *testing.T) {
 	h, sh := testHost()
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustNotHave(t, ts, "Show Explorer", "Show Search", "Show Changes", "Show Settings")
 	mustHave(t, ts, "Toggle Sidebar", "Focus next session needing you")
 }
@@ -177,13 +189,13 @@ func TestPaletteDropsDeletedPanels(t *testing.T) {
 func TestPermissionShowsWhenRelaxed(t *testing.T) {
 	h, _ := testHost()
 	h.Agent.Permission = "full-access"
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Permission", "full-access")
 }
 
 func TestFrameRendersInDark(t *testing.T) {
 	h, _ := testHost()
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.SetDark(true)
 	ts.Frame()
 	mustHave(t, ts, "Sessions", "Model", "TERMINALVIEW", "fx v0.0.13")
@@ -194,7 +206,7 @@ func TestFrameRendersInDark(t *testing.T) {
 func TestClosedSidebarHidesRail(t *testing.T) {
 	h, sh := testHost()
 	sh.SidebarOpen = false
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "TERMINALVIEW", "Model")
 	mustNotHave(t, ts, "Sessions", "Changes")
 }
@@ -202,7 +214,7 @@ func TestClosedSidebarHidesRail(t *testing.T) {
 func TestFrameHidesEmptyAgentStats(t *testing.T) {
 	h, _ := testHost()
 	h.Agent = Agent{Status: "Running"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Running", "TERMINALVIEW")
 	mustNotHave(t, ts, "Model", "Permission", "Tokens", "Spend")
 }
@@ -213,12 +225,12 @@ func TestFrameShowsContextUsageOnlyWhenKnown(t *testing.T) {
 	h, _ := testHost()
 	h.Agent.ContextUsed = 0
 	h.Agent.ContextTotal = 0
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1440, 800)
+	ts, publish := testPublishedHost(&h, float32(1440), float32(800))
 	mustNotHave(t, ts, "Context 0 / 0")
 
 	h.Agent.ContextUsed = 128000
 	h.Agent.ContextTotal = 200000
-	ts.Frame()
+	publish()
 	mustHave(t, ts, "Context 128.0k / 200.0k")
 }
 
@@ -245,7 +257,7 @@ func TestContextCaptionUsesTheSameUnitsAsTokens(t *testing.T) {
 	// And it is what the strip prints: no raw count survives beside Tokens.
 	h, _ := testHost()
 	h.Agent.ContextUsed, h.Agent.ContextTotal = 105244, 131072
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1440, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1440), float32(800))
 	mustHave(t, ts, "Context 105.2k / 131.1k", "128.4k")
 	mustNotHaveToken(t, ts, "105244", "131072")
 }
@@ -256,7 +268,7 @@ func TestChangesCleanWorkspaceIsNotLoading(t *testing.T) {
 	h, _ := testHost()
 	h.Data.Changes = nil
 	h.Data.Workspace = WorkspaceRepo
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Working tree clean")
 	mustNotHave(t, ts, "Reading workspace…")
 }
@@ -265,7 +277,7 @@ func TestChangesWorkspaceErrorIsExplicit(t *testing.T) {
 	h, _ := testHost()
 	h.Data.Changes = nil
 	h.Data.Workspace = WorkspaceFailed
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Could not read the workspace")
 	mustNotHave(t, ts, "Reading workspace…")
 }
@@ -277,7 +289,7 @@ func TestChangesNoRepositoryIsNotAnError(t *testing.T) {
 	h, _ := testHost()
 	h.Data.Changes = nil
 	h.Data.Workspace = WorkspaceNotRepo
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Not a git repository")
 	mustNotHave(t, ts, "Could not read the workspace", "Reading workspace…")
 }
@@ -286,14 +298,14 @@ func TestChangesNoRepositoryIsNotAnError(t *testing.T) {
 func TestFrameClampsSidebarWidth(t *testing.T) {
 	h, sh := testHost()
 	sh.SidebarWidth = 999
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	if sh.SidebarWidth != float32(sidebarMaxWide) {
 		t.Fatalf("sidebar width = %v, want %v", sh.SidebarWidth, sidebarMaxWide)
 	}
 
 	sh.SidebarWidth = 20
-	ts = ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts = ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	if sh.SidebarWidth != float32(sidebarMinWide) {
 		t.Fatalf("sidebar width = %v, want %v", sh.SidebarWidth, sidebarMinWide)
@@ -310,7 +322,7 @@ func TestHistoryMetaStaysOnOneLine(t *testing.T) {
 		When:  "2m ago",
 		Turns: 12,
 	}}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	r, ok := ts.Find("12 turns")
 	if !ok {
 		t.Fatalf("turn count not found\nhave: %v", ts.Texts())
@@ -326,7 +338,7 @@ func TestFrameRendersEmptyChangesAndSessions(t *testing.T) {
 	h.Data.Workspace = WorkspaceRepo
 	h.Data.Saved = nil
 	h.Sessions = nil
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Working tree clean", "No sessions yet")
 }
 
@@ -338,14 +350,14 @@ func TestFrameRendersWelcome(t *testing.T) {
 		OnInstall:   func() {},
 	}
 	h.Agent = Agent{}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Install fx", "Download fx")
 }
 
 func TestFrameRendersCommandPaletteWithBothGroups(t *testing.T) {
 	h, sh := testHost()
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Project & agent", "View", "Quick ask…", "Choose model…", "Toggle Sidebar")
 }
 
@@ -357,7 +369,7 @@ func TestFramePaletteHidesUnavailableCommands(t *testing.T) {
 	h.Actions.ChooseConfig = nil
 	h.Actions.ChooseModel = nil
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Toggle Sidebar")
 	mustNotHave(t, ts, "Quick ask…", "Choose model…")
 }
@@ -369,7 +381,7 @@ func TestFramePaletteHidesWorkspaceCommandsWithoutProject(t *testing.T) {
 	h, sh := testHost()
 	h.Data.ProjectPath = ""
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustNotHave(t, ts, "Continue last session", "fx: Draft a pull request", "fx: Draft an issue")
 	// Diagnostics are global: they stay available everywhere.
 	mustHave(t, ts, "fx: Run doctor", "Toggle Sidebar")
@@ -379,7 +391,7 @@ func TestFramePaletteFiltersByQuery(t *testing.T) {
 	h, sh := testHost()
 	sh.PaletteOpen = true
 	sh.PaletteQuery = "doctor"
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "fx: Run doctor")
 	mustNotHave(t, ts, "fx: Draft a pull request")
 }
@@ -387,13 +399,13 @@ func TestFramePaletteFiltersByQuery(t *testing.T) {
 func TestFrameRendersAskDialog(t *testing.T) {
 	h, sh := testHost()
 	sh.AskOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "Quick ask", "Run", "Cancel")
 }
 
 func TestCenterPageRenders(t *testing.T) {
-	ts := ui.NewTester(func(c *ui.Context) {
-		CenterPage(c, "02 / PROJECT", "Open a project", "Pick a folder.", "Choose folder…", func() {})
+	ts := ui.NewTester(func() {
+		CenterPage("02 / PROJECT", "Open a project", "Pick a folder.", "Choose folder…", func() {})
 	}, 1280, 800)
 	mustHave(t, ts, "FH", "Fenghuang", "Open a project", "Pick a folder.", "Choose folder…")
 }
@@ -405,7 +417,7 @@ func TestClickingRailRowFocusesSession(t *testing.T) {
 	h, _ := testHost()
 	var focused []string
 	h.Actions.FocusSession = func(id string) { focused = append(focused, id) }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	if err := ts.Click("other"); err != nil {
 		t.Fatalf("click session: %v", err)
 	}
@@ -424,7 +436,7 @@ func TestClickingSavedSessionResumes(t *testing.T) {
 	h, _ := testHost()
 	var resumed string
 	h.Actions.ResumeSession = func(id, workspace string) { resumed = id }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	if err := ts.Click("Rename the panel"); err != nil {
 		t.Fatalf("click saved session: %v", err)
 	}
@@ -448,7 +460,7 @@ func TestClickingSavedSessionFromAnotherWorkspaceResumesThere(t *testing.T) {
 	}}
 	var id, workspace string
 	h.Actions.ResumeSession = func(sid, ws string) { id, workspace = sid, ws }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	if err := ts.Click("Conversation from another project"); err != nil {
 		t.Fatalf("click saved session: %v", err)
 	}
@@ -465,7 +477,7 @@ func TestClickingPaletteRowRunsIt(t *testing.T) {
 	// Narrow the list first: rows below the scroll viewport cannot be
 	// clicked, and doctor sits far down an unfiltered palette.
 	sh.PaletteQuery = "doctor"
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	if err := ts.Click("fx: Run doctor"); err != nil {
 		t.Fatalf("click palette row: %v", err)
 	}
@@ -486,7 +498,7 @@ func TestClickingCommitFiresAction(t *testing.T) {
 	sh.CommitMsg = "refactor the shell"
 	sh.ReviewOpen = true
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceRepo, Changes: h.Data.Changes, Selected: "a.go"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	if err := ts.Click("Commit"); err != nil {
 		t.Fatalf("click Commit: %v", err)
 	}
@@ -499,7 +511,7 @@ func TestClickingNewSessionFiresAction(t *testing.T) {
 	h, _ := testHost()
 	opens := 0
 	h.Actions.NewSession = func() { opens++ }
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	if err := ts.Click("New Session"); err != nil {
 		t.Fatalf("click New Session: %v", err)
 	}
@@ -513,7 +525,7 @@ func TestClickingInstallFiresOnInstall(t *testing.T) {
 	installs := 0
 	h.Data = SidebarData{Welcome: true, OnInstall: func() { installs++ }}
 	h.Agent = Agent{}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	if err := ts.Click("Download fx"); err != nil {
 		t.Fatalf("click Download fx: %v", err)
 	}
@@ -525,7 +537,7 @@ func TestClickingInstallFiresOnInstall(t *testing.T) {
 func TestPaletteCoversBothAppearances(t *testing.T) {
 	light := palette(ui.LightTheme())
 	dark := palette(ui.DarkTheme())
-	for name, c := range map[string]ui.Color{
+	for name, c := range map[string]s.Color{
 		"light.Window": light.Window, "light.Surface": light.Surface, "light.Ink": light.Ink,
 		"light.Accent": light.Accent, "light.TermBG": light.TermBG,
 		"dark.Window": dark.Window, "dark.Surface": dark.Surface, "dark.Ink": dark.Ink,
@@ -536,7 +548,7 @@ func TestPaletteCoversBothAppearances(t *testing.T) {
 		}
 	}
 	// Neutral surfaces deliberately replace the old teal/brown brand.
-	if light.Window != ui.Hex("#FFFFFF") || light.Surface != ui.Hex("#F5F5F5") || dark.Window != ui.Hex("#090909") {
+	if light.Window != s.Hex("#FFFFFF") || light.Surface != s.Hex("#F5F5F5") || dark.Window != s.Hex("#090909") {
 		t.Fatal("unexpected neutral work surfaces")
 	}
 	if light.TermBG != light.Window || dark.TermBG != dark.Window {
@@ -549,7 +561,7 @@ func TestPaletteCoversBothAppearances(t *testing.T) {
 func TestCenterOnlyStripsRailAndSidebar(t *testing.T) {
 	h, _ := testHost()
 	h.CenterOnly = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "TERMINALVIEW")
 	mustNotHave(t, ts, "Sessions", "Changes", "New Session")
 	// the title bar drops the sidebar toggle too — there is no sidebar
@@ -565,7 +577,7 @@ func TestPaletteArrowsAndEnterRunTheHighlightedCommand(t *testing.T) {
 	var ran []string
 	h.Actions.RunCommand = func(id string) { ran = append(ran, id) }
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	rows := paletteGroupRows(h, "")
 	if len(rows) == 0 || len(rows[0].Rows) < 2 {
@@ -589,7 +601,7 @@ func TestPaletteArrowsAndEnterRunTheHighlightedCommand(t *testing.T) {
 func TestPaletteEscapeClosesIt(t *testing.T) {
 	h, sh := testHost()
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	ts.Key(0, ui.KeyEscape)
 	// Escape folds the command list first; the sheet follows it rather than
@@ -608,7 +620,7 @@ func TestPaletteTypingPreselectsFirstMatch(t *testing.T) {
 	var ran []string
 	h.Actions.RunCommand = func(id string) { ran = append(ran, id) }
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	ts.Type("doctor")
 	ts.Frame()
@@ -629,7 +641,7 @@ func TestPaletteIsOnePanel(t *testing.T) {
 	const windowW, windowH = 1280, 800
 	h, sh := testHost()
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, windowW, windowH)
+	ts := ui.NewTester(func() { Frame(h) }, float32(windowW), float32(windowH))
 	ts.Frame()
 
 	panel, ok := ts.Find("Command palette")
@@ -681,7 +693,7 @@ func TestPalettePanelFitsANarrowWindow(t *testing.T) {
 	const windowW, windowH = 600, 600
 	h, sh := testHost()
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, windowW, windowH)
+	ts := ui.NewTester(func() { Frame(h) }, float32(windowW), float32(windowH))
 	ts.Frame()
 
 	panel, ok := ts.Find("Command palette")
@@ -712,7 +724,7 @@ func TestPalettePanelFitsAnyWindow(t *testing.T) {
 		w, windowH := size[0], size[1]
 		h, sh := testHost()
 		OpenPalette(sh)
-		ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, w, windowH)
+		ts := ui.NewTester(func() { Frame(h) }, float32(w), float32(windowH))
 		ts.Frame()
 
 		panel, ok := ts.Find("Command palette")
@@ -749,7 +761,7 @@ func TestPaletteHeadingTravelsWithItsRows(t *testing.T) {
 	sh.PaletteOpen = true
 	// "toggle" matches two rows of the second group and nothing in the first.
 	sh.PaletteQuery = "toggle"
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	mustHave(t, ts, "View", "Toggle Sidebar", "Toggle Console")
 	mustNotHaveToken(t, ts, "Project & agent")
 }
@@ -759,7 +771,7 @@ func TestPaletteHeadingTravelsWithItsRows(t *testing.T) {
 func TestPaletteArrowsKeepTheHighlightedRowInView(t *testing.T) {
 	h, sh := testHost()
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 
 	groups := paletteGroupRows(h, "")
@@ -801,7 +813,7 @@ func TestPalettePointerMovesTheHighlight(t *testing.T) {
 	var ran []string
 	h.Actions.RunCommand = func(id string) { ran = append(ran, id) }
 	sh.PaletteOpen = true
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 
 	groups := paletteGroupRows(h, "")
@@ -813,7 +825,7 @@ func TestPalettePointerMovesTheHighlight(t *testing.T) {
 	if !ok {
 		t.Fatalf("nothing shows %q", third.Label)
 	}
-	ts.Move(r.X+r.W/2, r.Y+r.H/2)
+	ts.MoveTo(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
 	ts.Frame()
 	if sh.PaletteHighlight != 2 {
 		t.Fatalf("hovering the third row left the highlight at %d", sh.PaletteHighlight)
@@ -829,16 +841,15 @@ func TestPalettePointerMovesTheHighlight(t *testing.T) {
 // search instead of onto every command.
 func TestPaletteOpensCleanFromEitherEntryPoint(t *testing.T) {
 	h, sh := testHost()
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 
 	// Search something, run nothing, and put the palette away.
 	OpenPalette(sh)
-	sh.PaletteQuery = "doctor"
 	ts.Frame()
+	ts.Type("doctor")
 	mustHave(t, ts, "fx: Run doctor")
-	sh.PaletteOpen = false
-	ts.Frame()
+	ts.Key(0, ui.KeyEscape)
 
 	// The magnifier opens it again: every command, nothing preselected.
 	if err := ts.Click("Commands"); err != nil {
@@ -858,16 +869,16 @@ func TestPaletteOpensCleanFromEitherEntryPoint(t *testing.T) {
 func TestSetupActionsRespondAfterScrolling(t *testing.T) {
 	primary, docs := 0, 0
 	steps := []Step{{Title: "Resolve release"}, {Title: "Download asset"}, {Title: "Verify checksum"}, {Title: "Extract"}, {Title: "Pick a project"}}
-	ts := ui.NewTester(func(c *ui.Context) {
-		Frame(c, Host{CenterOnly: true, Main: func(c *ui.Context) {
-			CenterSteps(c, "", "Repair the fx CLI", strings.Repeat("The configured executable could not start. ", 12), steps,
+	ts := ui.NewTester(func() {
+		Frame(Host{CenterOnly: true, Main: func() {
+			CenterSteps("", "Repair the fx CLI", strings.Repeat("The configured executable could not start. ", 12), steps,
 				"Download fx", func() { primary++ }, []struct {
 					Label   string
 					OnClick func()
 				}{{"Documentation", func() { docs++ }}})
 		}})
 	}, 720, 480)
-	ts.Scroll(360, 300, 0, 640)
+	ts.Scroll(ui.Point{X: 360, Y: 300}, 0, 640)
 	if err := ts.Click("Download fx"); err != nil || primary != 1 {
 		t.Fatalf("download click: count=%d err=%v", primary, err)
 	}

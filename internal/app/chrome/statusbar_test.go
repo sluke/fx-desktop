@@ -23,7 +23,7 @@ func middots(ts *ui.Tester, want string) int {
 // segments, and one with nothing on its left reads as a stray dot.
 func TestStatusBarOnlySeparatesSegmentsItShows(t *testing.T) {
 	h, _ := testHost() // left: the version, highlighted: the tree, right: the path
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	if got := middots(ts, "·"); got != 1 {
 		t.Errorf("middots = %d, want 1 (version · tree): %v", got, ts.Texts())
@@ -46,7 +46,7 @@ func TestStatusBarOnlySeparatesSegmentsItShows(t *testing.T) {
 func TestStatusBarJoinsTheRightGroupsOwnSegments(t *testing.T) {
 	h, _ := testHost()
 	h.StatusRight = []string{"/p/proj", "2 recent"}
-	ts := ui.NewTester(func(c *ui.Context) { Frame(c, h) }, 1280, 800)
+	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
 	if got := middots(ts, "·"); got != 2 {
 		t.Errorf("middots = %d, want 2 (version · tree, path · recent): %v", got, ts.Texts())
