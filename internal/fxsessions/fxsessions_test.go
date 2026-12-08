@@ -196,3 +196,42 @@ func TestDeleteManyIgnoresLegacyV2Environment(t *testing.T) {
 		t.Fatalf("legacy v2 directory should be untouched: %v", err)
 	}
 }
+
+func TestDeleteManyRefusesReservedStoreNameAndReportsError(t *testing.T) {
+	home := testutil.IsolateHome(t)
+	writeFile(t, filepath.Join(home, ".fx", "sessions", "v2", "keep", "session.json"), "{}")
+
+	deleted, err := DeleteMany([]string{"v2"})
+	if err == nil {
+		t.Fatal("deleting reserved store name v2 must return an error")
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("reserved store name v2 must not be reported as deleted: %v", deleted)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".fx", "sessions", "v2", "keep", "session.json")); err != nil {
+		t.Fatalf("v2 substore was damaged: %v", err)
+	}
+}
+
+func TestDeleteManyDoesNotReportPartialDeleteOnFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	home := testutil.IsolateHome(t)
+	id := "dual-store"
+	writeFile(t, filepath.Join(home, ".fx", "sessions", "v2", id, "session.json"), "{}")
+	flatDir := filepath.Join(home, ".fx", "sessions", id)
+	writeFile(t, filepath.Join(flatDir, "session.json"), "{}")
+	if err := os.Chmod(flatDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(flatDir, 0o700) })
+
+	deleted, err := DeleteMany([]string{id})
+	if err == nil {
+		t.Fatal("expected an error when flat-store removal is blocked")
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("partially failed delete must not report %q as deleted: %v", id, deleted)
+	}
+}

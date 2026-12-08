@@ -146,6 +146,12 @@ func DeleteMany(ids []string) (deleted []string, err error) {
 		removed, failed := false, false
 		for _, dir := range storeDirs(base) {
 			if dir == base && reservedStoreNames[id] {
+				if !removed {
+					if _, err := os.Lstat(filepath.Join(dir, id)); err == nil {
+						problems = append(problems, fmt.Errorf("refusing to delete session %s: the id names the session store itself", id))
+						failed = true
+					}
+				}
 				continue
 			}
 			target := filepath.Join(dir, id)
@@ -170,7 +176,7 @@ func DeleteMany(ids []string) (deleted []string, err error) {
 			}
 			removed = true
 		}
-		if removed || !failed {
+		if !failed {
 			deleted = append(deleted, id)
 		}
 	}

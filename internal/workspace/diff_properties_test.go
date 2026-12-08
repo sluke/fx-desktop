@@ -20,6 +20,28 @@ func BenchmarkClassifyUnifiedDiff(b *testing.B) {
 	}
 }
 
+func BenchmarkCompareTextsLCS(b *testing.B) {
+	const n = 600
+	var oldB, newB strings.Builder
+	for i := 0; i < n; i++ {
+		if i%5 == 0 {
+			fmt.Fprintf(&oldB, "old-line-%d\n", i)
+			fmt.Fprintf(&newB, "new-line-%d\n", i)
+		} else {
+			fmt.Fprintf(&oldB, "shared-line-%d\n", i)
+			fmt.Fprintf(&newB, "shared-line-%d\n", i)
+		}
+	}
+	oldText, newText := oldB.String(), newB.String()
+	b.ReportAllocs()
+	for b.Loop() {
+		d := CompareTexts(oldText, newText)
+		if d.ComparisonSkipped || len(d.Lines) == 0 {
+			b.Fatal("unexpected skipped LCS comparison")
+		}
+	}
+}
+
 // splitForProperty is the reference line grammar. Only the final separator
 // is discarded, so interior and trailing blank records remain observable.
 func splitForProperty(text string) []string {

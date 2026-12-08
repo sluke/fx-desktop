@@ -24,19 +24,15 @@ func openContained(project, token string, limit int) (data []byte, tooBig bool, 
 	if err != nil {
 		return nil, false, err
 	}
-	info, err := os.Lstat(relPath)
-	if err != nil {
+	if _, err := os.Lstat(relPath); err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, errNotMention
 		}
 		return nil, false, err
 	}
-	real := relPath
-	if info.Mode()&os.ModeSymlink != 0 {
-		real, err = filepath.EvalSymlinks(relPath)
-		if err != nil {
-			return nil, false, &Refusal{fmt.Sprintf("@%s could not be read inside this project", token)}
-		}
+	real, err := filepath.EvalSymlinks(relPath)
+	if err != nil {
+		return nil, false, &Refusal{fmt.Sprintf("@%s could not be read inside this project", token)}
 	}
 	rel, err := filepath.Rel(root, real)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {

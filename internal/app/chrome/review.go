@@ -80,7 +80,7 @@ func reviewDrawer(host func() Host, sh *ShellState, p Palette) {
 			})
 			hairlineH(p)
 			ui.DynamicOn(func() string { return reviewWriteKey(host(), sh) }, func(string) {
-				reviewActions(host(), sh, p)
+				reviewActions(host, sh, p)
 			})
 		})
 }
@@ -103,12 +103,8 @@ func reviewDiffKey(h Host) string {
 
 func reviewWriteKey(h Host, sh *ShellState) string {
 	d := h.Review
-	busy := false
-	if sh != nil {
-		busy = sh.GitWriteBusy
-	}
-	return fmt.Sprintf("%d\x1e%d\x1e%t\x1e%t\x1e%t\x1e%t",
-		d.Workspace, len(d.Changes), d.ListTruncated, h.Actions.Commit != nil, h.Actions.StageAll != nil, busy)
+	return fmt.Sprintf("%d\x1e%t\x1e%t\x1e%t\x1e%t\x1e%t",
+		d.Workspace, len(d.Changes) > 0, d.ListTruncated, h.Actions.Commit != nil, h.Actions.StageAll != nil, sh != nil)
 }
 
 // reviewHeader is what the drawer is about: how much changed, in which
@@ -299,7 +295,8 @@ func reviewDiff(h Host, p Palette) {
 // reviewActions are the working-tree writes. Both stage the whole tree, so
 // both go through the confirmation the app asks for before touching git;
 // the drawer only offers them where there is something to commit.
-func reviewActions(h Host, sh *ShellState, p Palette) {
+func reviewActions(host func() Host, sh *ShellState, p Palette) {
+	h := host()
 	d := h.Review
 	// "Nothing to commit" is a statement about a tree git answered for.
 	// Where there is no tree — still reading, no repository, or unreadable
@@ -321,6 +318,14 @@ func reviewActions(h Host, sh *ShellState, p Palette) {
 		// separate panel.
 
 		message := bindFormValue(&sh.CommitMsg)
+		ui.Watch(func() string {
+			host()
+			return sh.CommitMsg
+		}, func(model, _ string) {
+			if message.Peek() != model {
+				message.Set(model)
+			}
+		})
 		ui.TextInput(message).Placeholder("Commit message…").Label("Commit message").Style(s.FontSize(TypeInput), s.Width(s.Fill))
 		ui.Row().Style(s.Width(s.Fill), s.Gap(Space4)).Children(func() {
 			// Grow, not FillWidth: FillWidth is width:100% — an absolute
@@ -334,19 +339,30 @@ func reviewActions(h Host, sh *ShellState, p Palette) {
 			// The app layer keeps its own confirmation/error guard as a
 			// second line of defence.
 			commitBlocked := func() bool {
-				return sh.GitWriteBusy || strings.TrimSpace(message.Get()) == "" || h.Actions.Commit == nil
+				latest := host()
+				return sh.GitWriteBusy || strings.TrimSpace(message.Get()) == "" || latest.Actions.Commit == nil
 			}
 
 			ui.Button("Commit").Style(s.Background(p.Accent), s.TextColor(p.OnInk), s.FontSize(TypeControl), s.Padding(ButtonPadY, ButtonPadX), s.Grow(1), s.MinWidth(0), s.NoShrink(true)).Disabled(commitBlocked).
 				OnClick(func() {
-					if sh.GitWriteBusy || strings.TrimSpace(sh.CommitMsg) == "" || h.Actions.Commit == nil {
+					latest := host()
+					if sh.GitWriteBusy || strings.TrimSpace(sh.CommitMsg) == "" || latest.Actions.Commit == nil {
 						return
 					}
-					h.Actions.Commit()
+					latest.Actions.Commit()
 				})
 			if h.Actions.StageAll != nil {
 
-				ui.Button("Stage all").Style(s.FontSize(TypeControl), s.Padding(ButtonPadY, ButtonPadX), s.Radius(controlRadius), s.TextColor(p.Ink), s.NoShrink(true)).Disabled(sh.GitWriteBusy).OnClick(h.Actions.StageAll)
+				ui.Button("Stage all").Style(s.FontSize(TypeControl), s.Padding(ButtonPadY, ButtonPadX), s.Radius(controlRadius), s.TextColor(p.Ink), s.NoShrink(true)).Disabled(func() bool {
+					latest := host()
+					return sh.GitWriteBusy || latest.Actions.StageAll == nil
+				}).OnClick(func() {
+					latest := host()
+					if sh.GitWriteBusy || latest.Actions.StageAll == nil {
+						return
+					}
+					latest.Actions.StageAll()
+				})
 			}
 		})
 	})

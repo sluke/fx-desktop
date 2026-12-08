@@ -526,45 +526,191 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 		h := read()
 		return sh.ConsoleOpen && h.Actions.ToggleConsole != nil
 	}
+	theme := func() themeKey {
+		read()
+		return currentThemeKey(ctx.Theme())
+	}
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(background)).Children(func() {
-		ui.Dynamic(func() { titleBar(read(), colors(), sh) })
+		ui.DynamicOn(func() titleBarKey {
+			return titleBarDynamicKey(read(), sh, ctx.Size().Get().Width, theme())
+		}, func(titleBarKey) {
+			titleBar(read(), colors(), sh)
+		})
 		ui.Show(func() bool {
 			return !showConsole() || !sh.ConsoleExpanded
 		}, func() {
-			frameBodyFrom(read, colors, sh, func() bool {
-				read()
-				return ctx.Theme().Dark
-			}, redraw.Get)
+			frameBodyFrom(read, colors, sh, theme, redraw.Get)
 		})
 		ui.Show(showConsole, func() { consoleDrawerFrom(read, colors, sh) })
-		ui.Dynamic(func() { statusBar(read(), colors()) })
+		ui.DynamicOn(func() string {
+			return statusBarDynamicKey(read(), theme())
+		}, func(string) {
+			statusBar(read(), colors())
+		})
 	})
 	ui.Show(paletteOpen.Get, func() {
 		commandPalette(read, sh, colors)
 	})
-	ui.Dynamic(func() {
-		h, p := read(), colors()
-		if sh.AskOpen && (h.Actions.AskAdvanced != nil || h.Actions.Ask != nil) {
-			askDialog(h, sh, p)
+	ui.DynamicOn(func() string {
+		return askDialogDynamicKey(read(), sh, ctx.Size().Get().Height, theme())
+	}, func(key string) {
+		if key == "closed" {
+			return
 		}
-		if sh.Tools.Open && h.Actions.ManageWorkspace != nil {
-			managementDialog(&sh.Tools, h.Management, p)
+		askDialog(read(), sh, colors())
+	})
+	ui.DynamicOn(func() string {
+		sz := ctx.Size().Get()
+		return managementDialogDynamicKey(read(), sh, sz.Width, sz.Height, theme())
+	}, func(key string) {
+		if key == "closed" {
+			return
 		}
-		if sh.History.Open && h.Actions.OpenHistory != nil {
-			historyDialog(&sh.History, h.History, p)
-		} else {
+		managementDialog(&sh.Tools, read().Management, colors())
+	})
+	ui.DynamicOn(func() string {
+		return historyDialogDynamicKey(read(), sh, ctx.Size().Get().Height, theme())
+	}, func(key string) {
+		if key == "closed" {
 			sh.History.releaseRows()
+			return
 		}
+		historyDialog(&sh.History, read().History, colors())
 	})
 }
 
-func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, dark func() bool, shellRedraw func() uint64) {
+type themeKey struct {
+	dark bool
+	bg   style.Color
+}
+
+func currentThemeKey(t *ui.Theme) themeKey {
+	if t == nil {
+		return themeKey{}
+	}
+	return themeKey{dark: t.Dark, bg: t.Background}
+}
+
+type titleBarKey struct {
+	theme           themeKey
+	title           string
+	subtitle        string
+	centerOnly      bool
+	conversation    bool
+	reviewOpen      bool
+	inspectorOpen   bool
+	showSubtitle    bool
+	showFilesButton bool
+	hasToggleFiles  bool
+}
+
+func titleBarDynamicKey(h Host, sh *ShellState, width float32, theme themeKey) titleBarKey {
+	showFiles := false
+	if !h.CenterOnly && !sh.ReviewOpen {
+		probe := ShellState{InspectorOpen: true}
+		showFiles = inspectorWidth(width, h, &probe) > 0
+	}
+	return titleBarKey{
+		theme:           theme,
+		title:           h.Title,
+		subtitle:        h.Subtitle,
+		centerOnly:      h.CenterOnly,
+		conversation:    h.Conversation,
+		reviewOpen:      sh.ReviewOpen,
+		inspectorOpen:   sh.InspectorOpen,
+		showSubtitle:    h.Subtitle != "" && !h.CenterOnly && width >= 900,
+		showFilesButton: showFiles,
+		hasToggleFiles:  h.Actions.ToggleInspector != nil,
+	}
+}
+
+func statusBarDynamicKey(h Host, theme themeKey) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "t=%t:%d:%d:%d:%d\x1ehi=%s\x1ep=%s\x1eof=%t\x1erev=%t\x1econ=%t:%t",
+		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
+		h.StatusHi, h.Data.ProjectPath, h.Actions.OpenFolder != nil,
+		h.Actions.ToggleReview != nil,
+		len(h.Console.Runs) > 0 && h.Actions.ToggleConsole != nil,
+		consoleRunning(h.Console))
+	b.WriteByte('\x1f')
+	for _, s := range h.StatusLeft {
+		b.WriteString(s)
+		b.WriteByte('\x1e')
+	}
+	b.WriteByte('\x1f')
+	for _, s := range h.StatusRight {
+		b.WriteString(s)
+		b.WriteByte('\x1e')
+	}
+	return b.String()
+}
+
+func askDialogDynamicKey(h Host, sh *ShellState, height float32, theme themeKey) string {
+	if !sh.AskOpen || (h.Actions.AskAdvanced == nil && h.Actions.Ask == nil) {
+		return "closed"
+	}
+	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%s\x1e%s\x1e%s\x1e%t\x1e%t\x1e%d",
+		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
+		sh.AskBusy, sh.AskProblem, sh.AskOutput, sh.AskMeta,
+		h.Actions.AskAdvanced != nil, h.Actions.Ask != nil, int(height))
+}
+
+func managementDialogDynamicKey(h Host, sh *ShellState, width, height float32, theme themeKey) string {
+	if !sh.Tools.Open || h.Actions.ManageWorkspace == nil {
+		return "closed"
+	}
+	t := &sh.Tools
+	mcpName, mcpTools := "", 0
+	if t.MCPDetail != nil {
+		mcpName, mcpTools = t.MCPDetail.Name, len(t.MCPDetail.Tools)
+	}
+	sessKey := ""
+	if t.SessionView != nil {
+		sessKey = fmt.Sprintf("%s:%s:%d:%d", t.SessionView.ID, t.SessionView.Updated, t.SessionView.HistoryLen, len(t.SessionView.Turns))
+	}
+	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%s\x1e%s\x1e%d\x1e%s\x1e%s\x1e%d:%d:%s\x1e%t:%v:%s\x1e%d:%s\x1e%d:%s:%s:%d\x1e%s:%s\x1e%d:%s\x1e%d\x1e%d:%s\x1e%d:%s\x1e%s\x1e%t:%t:%t:%t\x1e%d:%d",
+		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
+		t.Busy, t.Page, t.Project, t.Generation, t.Output, t.Completion,
+		len(t.Details), len(t.Doctor), t.Credits,
+		t.SlackLoaded, t.Slack, t.SlackProblem,
+		len(t.Models), t.ModelsProblem,
+		len(t.MCPServers), t.MCPProblem, mcpName, mcpTools,
+		sessKey, t.SessionProblem,
+		len(t.Live), t.LiveProblem,
+		len(t.Profiles),
+		len(t.AllowRules), t.AllowProblem,
+		len(t.Skills), t.SkillProblem,
+		t.Directory,
+		h.Management.Run != nil, h.Management.Allowlist != nil, h.Management.PickDirectory != nil, h.Management.Resume != nil,
+		int(width), int(height))
+}
+
+func historyDialogDynamicKey(h Host, sh *ShellState, height float32, theme themeKey) string {
+	if !sh.History.Open || h.Actions.OpenHistory == nil {
+		return "closed"
+	}
+	hs := &sh.History
+	firstID, lastID := "", ""
+	var firstAt, lastAt int64
+	if n := len(hs.Entries); n > 0 {
+		firstID, firstAt = hs.Entries[0].ID, hs.Entries[0].UpdatedAtMS
+		lastID, lastAt = hs.Entries[n-1].ID, hs.Entries[n-1].UpdatedAtMS
+	}
+	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t:%t\x1e%s\x1e%t\x1e%d:%d:%t\x1e%s\x1e%s\x1e%d:%s:%d:%s:%d\x1e%s:%d\x1e%t\x1e%d",
+		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
+		hs.Busy, hs.Deleting, hs.Query, hs.All, hs.Generation, hs.Scanned, hs.HasMore(),
+		hs.Problem, hs.ResumeProblem,
+		len(hs.Entries), firstID, firstAt, lastID, lastAt,
+		h.History.ActiveID, len(h.History.Live), h.History.Run != nil, int(height))
+}
+
+func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, theme func() themeKey, shellRedraw func() uint64) {
 	ui.DynamicOn(func() frameLayoutKey {
 		shellRedraw()
 		h := read()
 		return frameLayoutKey{
-			centerOnly: h.CenterOnly, sidebarOpen: sh.SidebarOpen, reviewOpen: sh.ReviewOpen,
-			dark: dark(),
+			centerOnly: h.CenterOnly, sidebarOpen: sh.SidebarOpen,
+			theme: theme(),
 		}
 	}, func(frameLayoutKey) {
 		frameBody(read, colors(), sh)
@@ -574,8 +720,7 @@ func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, dark
 type frameLayoutKey struct {
 	centerOnly  bool
 	sidebarOpen bool
-	reviewOpen  bool
-	dark        bool
+	theme       themeKey
 }
 
 func frameBody(host func() Host, p Palette, sh *ShellState) {
@@ -604,7 +749,7 @@ func frameBody(host func() Host, p Palette, sh *ShellState) {
 			// The drawer sits beside the work rather than over it: the
 			// change under review stays readable while the agent keeps
 			// going in the conversation next to it.
-			ui.Show(func() bool { return sh.ReviewOpen }, func() {
+			ui.Show(func() bool { host(); return sh.ReviewOpen }, func() {
 				reviewDrawer(host, sh, p)
 			})
 			ui.Show(func() bool {
@@ -1134,10 +1279,8 @@ func statusBar(h Host, p Palette) {
 					}
 					sep = true
 
-					width := c.Size().Get().Width
-
 					ui.Button("").Label("Switch workspace (status bar)").Tooltip(h.Data.ProjectPath+"\nSwitch workspace (⌘O)").
-						Style(style.Height(statusBarHeight-2), style.MaxWidth(width/3), style.MinWidth(0), style.Overflow(style.ClipX), style.Padding(Space0, Space2), style.BorderWidth(0), style.Background(p.Window), style.Radius(RadiusChip)).OnClick(h.Actions.OpenFolder).
+						Style(style.Height(statusBarHeight-2), style.MaxWidth(func() float32 { return c.Size().Get().Width / 3 }), style.MinWidth(0), style.Overflow(style.ClipX), style.Padding(Space0, Space2), style.BorderWidth(0), style.Background(p.Window), style.Radius(RadiusChip)).OnClick(h.Actions.OpenFolder).
 						Children(func() {
 
 							mono(ui.Text(s)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted), style.SingleLine(true), style.MinWidth(0))

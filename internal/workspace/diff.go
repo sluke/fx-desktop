@@ -179,20 +179,23 @@ func validUTF8Prefix(s string) string {
 // the table says moves the comparison forward.
 func lcsDiff(a, b []string) []DiffLine {
 	n, m := len(a), len(b)
-	// table[i][j] = length of the LCS of a[i:] and b[j:].
-	table := make([][]int, n+1)
-	for i := range table {
-		table[i] = make([]int, m+1)
-	}
+	stride := m + 1
+	// table[i*stride+j] = length of the LCS of a[i:] and b[j:].
+	// MaxDiffLines is 4000 (< 65535), so uint16 holds every LCS length in one
+	// flat allocation instead of n+1 separate int row slices.
+	table := make([]uint16, (n+1)*stride)
 	for i := n - 1; i >= 0; i-- {
+		row := i * stride
+		next := row + stride
+		ai := a[i]
 		for j := m - 1; j >= 0; j-- {
 			switch {
-			case a[i] == b[j]:
-				table[i][j] = table[i+1][j+1] + 1
-			case table[i+1][j] >= table[i][j+1]:
-				table[i][j] = table[i+1][j]
+			case ai == b[j]:
+				table[row+j] = table[next+j+1] + 1
+			case table[next+j] >= table[row+j+1]:
+				table[row+j] = table[next+j]
 			default:
-				table[i][j] = table[i][j+1]
+				table[row+j] = table[row+j+1]
 			}
 		}
 	}
@@ -200,12 +203,13 @@ func lcsDiff(a, b []string) []DiffLine {
 	out := make([]DiffLine, 0, n+m)
 	i, j := 0, 0
 	for i < n && j < m {
+		row := i * stride
 		switch {
 		case a[i] == b[j]:
 			out = append(out, DiffLine{Kind: DiffContext, Text: a[i]})
 			i++
 			j++
-		case table[i+1][j] >= table[i][j+1]:
+		case table[row+stride+j] >= table[row+j+1]:
 			out = append(out, DiffLine{Kind: DiffDel, Text: a[i]})
 			i++
 		default:

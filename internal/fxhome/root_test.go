@@ -94,3 +94,32 @@ func TestDefaultRootErrorNamesItsSource(t *testing.T) {
 		t.Fatalf("default error does not name its source: %v", err)
 	}
 }
+
+// A symlink (or case-variant spelling on case-insensitive volumes) that
+// resolves to HOME or the filesystem root must still be refused by os.SameFile.
+func TestRootRejectsSameFileAsHomeOrFilesystemRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink privileges vary on Windows")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	linkDir := t.TempDir()
+
+	homeLink := filepath.Join(linkDir, "home-link")
+	if err := os.Symlink(home, homeLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FX_HOME", homeLink)
+	if _, err := Root(); err == nil {
+		t.Fatal("symlink to HOME was accepted as FX_HOME")
+	}
+
+	rootLink := filepath.Join(linkDir, "root-link")
+	if err := os.Symlink("/", rootLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FX_HOME", rootLink)
+	if _, err := Root(); err == nil {
+		t.Fatal("symlink to filesystem root was accepted as FX_HOME")
+	}
+}

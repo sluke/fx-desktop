@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,8 +56,9 @@ type Client struct {
 	exitErr error
 	onEvent func(Packet)
 
-	doneOnce sync.Once
-	exitOnce sync.Once
+	doneOnce     sync.Once
+	exitOnce     sync.Once
+	shuttingDown atomic.Bool
 
 	writes    chan writeJob
 	writeOnce sync.Once
@@ -132,8 +134,16 @@ func (c *Client) performWrite(job writeJob) {
 			return
 		default:
 		}
+		if c.shuttingDown.Load() {
+			finished <- ErrClosed
+			return
+		}
 		_, err := c.input.Write(job.data)
 		if err != nil {
+			if c.shuttingDown.Load() {
+				finished <- ErrClosed
+				return
+			}
 			c.finish(err)
 		}
 		finished <- err
@@ -148,7 +158,10 @@ func (c *Client) performWrite(job writeJob) {
 		job.done <- err
 	case <-job.ctx.Done():
 		// A partial frame may have reached the peer; the connection is dead.
-		c.finish(ErrClosed)
+		// During polite Shutdown, let the grace timer decide when to kill fx.
+		if !c.shuttingDown.Load() {
+			c.finish(ErrClosed)
+		}
 		job.done <- job.ctx.Err()
 		<-finished
 	case <-c.done:
@@ -158,6 +171,9 @@ func (c *Client) performWrite(job writeJob) {
 }
 
 func (c *Client) enqueueWrite(ctx context.Context, data []byte, started chan struct{}) error {
+	if c.shuttingDown.Load() {
+		return ErrClosed
+	}
 	c.startWritePump()
 	job := writeJob{data: data, ctx: ctx, done: make(chan error, 1), started: started}
 	select {
@@ -341,6 +357,7 @@ func (c *Client) markExited(err error) {
 //
 // The caller runs this off the app loop.
 func (c *Client) Shutdown(ctx context.Context, grace time.Duration) error {
+	c.shuttingDown.Store(true)
 	c.input.Close()
 	polite := time.NewTimer(grace)
 	defer polite.Stop()

@@ -74,7 +74,28 @@ func resolve(value, source string) (string, error) {
 		// store.
 		return "", fmt.Errorf("%s %q: %w", source, value, err)
 	}
+	if err == nil {
+		// Case-insensitive volumes (macOS APFS) and firmlinks can spell the
+		// filesystem root or home folder differently from os.UserHomeDir even
+		// after EvalSymlinks. Compare underlying file identity when it exists.
+		if rootInfo, rerr := os.Stat(filesystemRootFor(root)); rerr == nil && os.SameFile(info, rootInfo) {
+			return "", fmt.Errorf("%s must not reach the filesystem root, got %q", source, value)
+		}
+		if home != "" {
+			if homeInfo, herr := os.Stat(home); herr == nil && os.SameFile(info, homeInfo) {
+				return "", fmt.Errorf("%s must not be the home folder, got %q", source, value)
+			}
+		}
+	}
 	return root, nil
+}
+
+func filesystemRootFor(p string) string {
+	vol := filepath.VolumeName(p)
+	if vol != "" {
+		return vol + string(filepath.Separator)
+	}
+	return string(filepath.Separator)
 }
 
 // homePaths returns the home folder and, when it exists, its resolved form.

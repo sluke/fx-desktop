@@ -2,6 +2,7 @@ package fxconfig
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -35,5 +36,21 @@ func TestSetRejectsReservedDeprecatedAndOutOfRange(t *testing.T) {
 	}
 	if _, err := SetArgs("fast_mode", "yes"); err == nil {
 		t.Fatal("accepted a non-boolean")
+	}
+}
+
+func TestSetUnboundedMaxIntErrorAndLeadingDashString(t *testing.T) {
+	_, err := SetArgs("max_tool_result_bytes", "512")
+	if err == nil {
+		t.Fatal("accepted max_tool_result_bytes below minimum")
+	}
+	if strings.Contains(err.Error(), "to 0") || !strings.Contains(err.Error(), "at least 1024") {
+		t.Fatalf("unexpected unbounded-max error wording: %v", err)
+	}
+	if _, err := SetArgs("theme", "--dark"); err == nil {
+		t.Fatal("accepted leading-dash string value")
+	}
+	if _, err := SetArgs("effort", "-high"); err == nil {
+		t.Fatal("accepted leading-dash effort value")
 	}
 }

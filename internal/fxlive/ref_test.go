@@ -94,3 +94,31 @@ func TestLiveMissingIDIsAmbiguous(t *testing.T) {
 		t.Fatalf("missing id became queryable: %+v", r.Agents)
 	}
 }
+
+// An unnamed subagent must not inherit its parent's CLI address, nor may its
+// nested children collapse across the missing segment to address the parent.
+func TestUnnamedSubagentDoesNotInheritParentPathOrRef(t *testing.T) {
+	doc := []byte(`{"sessions":[{"id":"sess1","agents":[{"title":"nameless","agents":[{"name":"leaf"}]}]}]}`)
+	r, err := Parse(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Agents) != 1 || len(r.Agents[0].Agents) != 1 {
+		t.Fatalf("unexpected tree: %+v", r.Agents)
+	}
+	root := r.Agents[0]
+	if root.CLIRef != "sess1" || root.Ambiguous {
+		t.Fatalf("root session should remain valid and unambiguous: %+v", root)
+	}
+	unnamed := root.Agents[0]
+	if unnamed.CLIRef != "" || !unnamed.Ambiguous {
+		t.Fatalf("unnamed subagent gained a CLI ref: %+v", unnamed)
+	}
+	if len(unnamed.Agents) != 1 {
+		t.Fatalf("nested child missing: %+v", unnamed)
+	}
+	leaf := unnamed.Agents[0]
+	if leaf.CLIRef != "" || !leaf.Ambiguous {
+		t.Fatalf("child of unnamed subagent fabricated a CLI ref: %+v", leaf)
+	}
+}

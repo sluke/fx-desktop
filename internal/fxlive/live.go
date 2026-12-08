@@ -257,20 +257,23 @@ func agentFrom(row map[string]json.RawMessage, parent string, depth int, b *pars
 		}
 	}
 	path := agent.ID
-	if parent != "" {
+	if depth > 0 {
 		name := agent.Name
 		if name == "" {
 			name = agent.ID
 		}
-		if name != "" {
+		if parent != "" && name != "" {
 			path = parent + "/" + name
 		} else {
-			path = parent
+			path = ""
 		}
 	}
 	agent.path = path
 	agent.CLIRef, agent.refProblem = cliRef(path)
-	if address := jsonString(row, "address"); parent != "" && address != "" && address != path {
+	if depth > 0 && path == "" {
+		agent.refProblem = "fx did not name this subagent"
+	}
+	if address := jsonString(row, "address"); depth > 0 && address != "" && address != path {
 		agent.CLIRef = ""
 		agent.refProblem = "fx reported an inconsistent agent address"
 	}
@@ -286,9 +289,6 @@ func agentFrom(row map[string]json.RawMessage, parent string, depth int, b *pars
 			break
 		}
 		base := path
-		if base == "" {
-			base = parent
-		}
 		for _, child := range nested {
 			next, ok := agentFrom(child, base, depth+1, b)
 			if !ok {

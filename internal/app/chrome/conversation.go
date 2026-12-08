@@ -40,10 +40,15 @@ type ChatPermission = conversation.Permission
 // DiffLine is one classified diff line: Kind is "context", "add" or "del".
 type DiffLine = workspace.DiffLine
 
+type transcriptRow struct {
+	id   uint64
+	role string
+}
+
 type ConversationState struct {
 	NoticesOpen bool
 	Draft       string
-	List        *ui.ListElement[ChatMessage, uint64]
+	List        *ui.ListElement[transcriptRow, uint64]
 	Markdown    markdown.Options
 	Expanded    map[uint64]bool
 	// DiffFolded records diffs the user collapsed. A diff shows by default,
@@ -200,10 +205,10 @@ func Conversation(state *ConversationState, h ConversationHost) {
 }
 
 func conversationBody(state *ConversationState, revision func() uint64, host func() ConversationHost) {
-	current := func() ConversationHost {
+	current := ui.NewMemoFunc(func() ConversationHost {
 		revision()
 		return host()
-	}
+	}, nil).Get
 	c := ui.Current()
 	p := palette(c.Theme())
 
@@ -319,17 +324,53 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 				})
 				return
 			}
-			messages := func() []ChatMessage {
-				revision()
-				msgs := host().Messages
+			var cachedRows []transcriptRow
+			rowsSig := ui.NewSignalFunc([]transcriptRow(nil), nil)
+			syncRows := func(msgs []ChatMessage) {
 				if state.List != nil && state.List.Valid() && !state.List.AtEnd() {
 					state.List.HoldPlace()
 				}
-				return msgs
+				if len(msgs) == len(cachedRows) {
+					same := true
+					if len(msgs) <= 64 {
+						for i, m := range msgs {
+							if cachedRows[i].id != m.ID || cachedRows[i].role != m.Role {
+								same = false
+								break
+							}
+						}
+					} else {
+						last := len(msgs) - 1
+						mid := last / 2
+						same = cachedRows[0].id == msgs[0].ID && cachedRows[0].role == msgs[0].Role &&
+							cachedRows[mid].id == msgs[mid].ID && cachedRows[mid].role == msgs[mid].Role &&
+							cachedRows[last].id == msgs[last].ID && cachedRows[last].role == msgs[last].Role
+					}
+					if same {
+						return
+					}
+				}
+				if len(msgs) > len(cachedRows) && (len(cachedRows) == 0 ||
+					(cachedRows[0].id == msgs[0].ID && cachedRows[len(cachedRows)-1].id == msgs[len(cachedRows)-1].ID)) {
+					for i := len(cachedRows); i < len(msgs); i++ {
+						cachedRows = append(cachedRows, transcriptRow{id: msgs[i].ID, role: msgs[i].Role})
+					}
+				} else {
+					cachedRows = make([]transcriptRow, len(msgs))
+					for i, m := range msgs {
+						cachedRows[i] = transcriptRow{id: m.ID, role: m.Role}
+					}
+				}
+				rowsSig.Set(cachedRows)
 			}
-			state.List = ui.List(messages, func(message ChatMessage) uint64 { return message.ID }, func(m ChatMessage, _ ui.ListRow) {
+			ui.Watch(revision, func(_, _ uint64) {
+				syncRows(current().Messages)
+			})
+			state.List = ui.List(rowsSig.Get, func(row transcriptRow) uint64 { return row.id }, func(row transcriptRow, r ui.ListRow) {
 				ui.Column().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
-					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space5)).Children(func() { conversationMessage(state, m, p) })
+					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space5)).Children(func() {
+						conversationMessageRow(state, current, row, r, p)
+					})
 				})
 			}).FollowEnd()
 			state.List.Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(Space16, Space12, Space10, Space12), style.Gap(Space12))
@@ -572,18 +613,18 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 								})
 						})
 					})
-					ui.DynamicOn(func() struct {
-						data uint64
-						men  uint64
-					} {
-						return struct {
-							data uint64
-							men  uint64
-						}{revision(), mentionRevision.Get()}
-					}, func(struct {
-						data uint64
-						men  uint64
-					}) {
+					ui.DynamicOn(func() string {
+						men := mentionRevision.Get()
+						if !state.MentionOpen {
+							return "closed"
+						}
+						h := current()
+						return fmt.Sprintf("open\x1e%d\x1e%t\x1e%t\x1e%s\x1e%d\x1e%s\x1e%d",
+							men, h.CanMention, h.MentionLoading, h.MentionProblem, h.MentionEpoch, state.MentionQuery, state.MentionActive)
+					}, func(key string) {
+						if key == "closed" {
+							return
+						}
 						mentionPicker(state, current(), p, accept)
 					})
 
@@ -611,10 +652,12 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 							width float32
 						} {
 							h := current()
+							configRevision.Get()
+							hasDraft := strings.TrimSpace(draft.Get()) != ""
 							return struct {
 								key   string
 								width float32
-							}{composerRowDynamicKey(h, state), rowSize.Get().Width}
+							}{composerRowDynamicKeyWithDraft(h, state, hasDraft), rowSize.Get().Width}
 						}, func(key struct {
 							key   string
 							width float32
@@ -680,11 +723,15 @@ func attachmentDynamicKey(attachments []Attachment) string {
 // composerRowDynamicKey fingerprints only what the composer's control row
 // renders. Pure transcript publishes leave it unchanged.
 func composerRowDynamicKey(h ConversationHost, state *ConversationState) string {
+	return composerRowDynamicKeyWithDraft(h, state, strings.TrimSpace(state.Draft) != "")
+}
+
+func composerRowDynamicKeyWithDraft(h ConversationHost, state *ConversationState, hasDraft bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "busy=%t\x1estop=%t\x1erec=%s\x1ethought=%s\x1eprep=%t\x1eperm=%t\x1eq=%d\x1eatt=%d\x1esteer=%t\x1ecfgchg=%t\x1eprob=%s\x1eready=%t\x1esw=%t\x1edraft=%t\x1e",
+	fmt.Fprintf(&b, "busy=%t\x1estop=%t\x1erec=%s\x1ethought=%s\x1eprep=%t\x1eperm=%t\x1eq=%d\x1eatt=%d\x1esteer=%t\x1ecfgchg=%t\x1eprob=%s\x1eready=%t\x1esw=%t\x1edraft=%t\x1ecfg=%s\x1e",
 		h.Busy, h.Stopping, h.Recovery, h.Thought, h.Preparing, h.Permission != nil, h.Queued,
 		len(state.Attachments), h.CanSteer, h.ConfigChanging, h.Problem, h.Ready, h.SwitchWorkspace != nil,
-		strings.TrimSpace(state.Draft) != "")
+		hasDraft, state.ConfigOpen)
 	for _, o := range selectableConfigs(h.Configs) {
 		fmt.Fprintf(&b, "%s\x1e%s\x1e%s\x1f", o.ID, configButtonLabel(o), o.CurrentValue)
 	}
@@ -1250,6 +1297,102 @@ func thinkingPending(h ConversationHost) bool {
 		}
 	}
 	return true
+}
+
+func findChatMessage(msgs []ChatMessage, id uint64, hint int) (ChatMessage, bool) {
+	if hint >= 0 && hint < len(msgs) && msgs[hint].ID == id {
+		return msgs[hint], true
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].ID == id {
+			return msgs[i], true
+		}
+	}
+	return ChatMessage{}, false
+}
+
+func chatMessageRowKey(m ChatMessage) string {
+	switch m.Role {
+	case "notice":
+		return m.Text
+	case "user":
+		if len(m.Images) == 0 {
+			return m.Text
+		}
+		var b strings.Builder
+		b.WriteString(m.Text)
+		for _, img := range m.Images {
+			b.WriteByte('\x1e')
+			b.WriteString(img)
+		}
+		return b.String()
+	default:
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s\x1e%s\x1e%s\x1e%s\x1e%t\x1e%d\x1e%d",
+			m.Title, m.Status, m.Text, m.Command, m.Done, m.Started.UnixNano(), m.Ended.UnixNano())
+		if m.Diff != nil {
+			fmt.Fprintf(&b, "\x1ediff=%s:%d:%t:%t", m.Diff.Path, len(m.Diff.Lines), m.Diff.Truncated, m.Diff.ComparisonSkipped)
+		}
+		if m.Shell != nil {
+			fmt.Fprintf(&b, "\x1eshell=%t:%t:%t:%t:%d:%s",
+				m.Shell.Truncated, m.Shell.Incomplete, m.Shell.Indeterminate, m.Shell.TimedOut, m.Shell.DurationMS, m.Shell.Signal)
+		}
+		return b.String()
+	}
+}
+
+func conversationMessageRow(state *ConversationState, current func() ConversationHost, row transcriptRow, r ui.ListRow, p Palette) {
+	if row.role == "user" || row.role == "tool" || row.role == "notice" {
+		ui.DynamicOn(func() string {
+			m, ok := findChatMessage(current().Messages, row.id, r.Index())
+			if !ok {
+				return ""
+			}
+			return chatMessageRowKey(m)
+		}, func(string) {
+			if m, ok := findChatMessage(current().Messages, row.id, r.Index()); ok {
+				conversationMessage(state, m, p)
+			}
+		})
+		return
+	}
+	c := ui.Current()
+	text := ui.NewMemo(func() string {
+		if m, ok := findChatMessage(current().Messages, row.id, r.Index()); ok {
+			return m.Text
+		}
+		return ""
+	})
+	done := ui.NewMemo(func() bool {
+		if m, ok := findChatMessage(current().Messages, row.id, r.Index()); ok {
+			return m.Done
+		}
+		return true
+	})
+	ui.Row().Style(style.Align(style.Center), style.Gap(Space3)).Children(func() {
+		signalDot(p.Accent, 6)
+		strongText("fx", p.InkStrong)
+	})
+	markdown.Stream(text.Get, done.Get, &state.Markdown).Style(style.Width(style.Fill))
+	ui.Show(func() bool { return done.Get() && text.Get() != "" }, func() {
+		copied := ui.NewSignal(false)
+		label := func() string {
+			if copied.Get() {
+				return "Copied"
+			}
+			return "Copy response"
+		}
+		ui.Row().Style(style.Width(style.Fill)).Children(func() {
+			cancel := func() {}
+			ui.OnCleanup(func() { cancel() })
+			ui.Button(label).Label(label).Style(style.FontSize(TypeLabel), style.BorderWidth(0), style.Background(p.Window), style.TextColor(p.InkMuted), style.Padding(Space2, Space0)).OnClick(func() {
+				c.Clipboard().SetText(text.Peek())
+				copied.Set(true)
+				cancel()
+				cancel = c.After(copyFeedbackDuration, func() { copied.Set(false) })
+			})
+		})
+	})
 }
 
 func conversationMessage(state *ConversationState, m ChatMessage, p Palette) {

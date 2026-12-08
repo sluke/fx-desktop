@@ -275,11 +275,7 @@ func readProfile(profile *Profile, repoRoot string) {
 	}
 
 	promptPath := filepath.Join(profile.Path, "prompt.md")
-	if problem := checkPromptSize(promptPath, workspace, repoRoot); problem != "" {
-		profile.Problem = problem
-		return
-	}
-	preview, found, _, problem := readBounded(promptPath, maxPromptPreviewBytes, workspace, repoRoot)
+	preview, found, _, problem := readBoundedCapped(promptPath, maxPromptPreviewBytes, maxPromptFileBytes, workspace, repoRoot)
 	if problem != "" {
 		profile.Problem = problem
 		return
@@ -290,35 +286,14 @@ func readProfile(profile *Profile, repoRoot string) {
 	profile.PromptPreview = strings.TrimSpace(string(validPrefix(preview)))
 }
 
-// checkPromptSize rejects a prompt fx would refuse before opening it for the
-// preview. A file that is not regular (a FIFO, a device) is rejected here
-// too, so the read below never blocks on something that has no end.
-func checkPromptSize(path string, workspace bool, repoRoot string) string {
-	info, err := os.Stat(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return ""
-		}
-		return "could not read prompt.md"
-	}
-	if !info.Mode().IsRegular() {
-		return "prompt.md must be a regular file"
-	}
-	if workspace {
-		if _, problem := contained(repoRoot, path); problem != "" {
-			return problem
-		}
-	}
-	if info.Size() > maxPromptFileBytes {
-		return "prompt.md is larger than fx accepts"
-	}
-	return ""
-}
-
 // readBounded reads at most limit+1 bytes, so the caller can tell "larger
 // than the limit" from "exactly the limit". It never reads a special file:
 // stat happens before open, and only a regular file is opened.
 func readBounded(path string, limit int64, workspace bool, repoRoot string) (data []byte, found bool, tooLarge bool, problem string) {
+	return readBoundedCapped(path, limit, 0, workspace, repoRoot)
+}
+
+func readBoundedCapped(path string, limit, maxFileSize int64, workspace bool, repoRoot string) (data []byte, found bool, tooLarge bool, problem string) {
 	name := filepath.Base(path)
 	if workspace {
 		if _, err := os.Lstat(path); err != nil {
@@ -341,6 +316,9 @@ func readBounded(path string, limit int64, workspace bool, repoRoot string) (dat
 	if !info.Mode().IsRegular() {
 		return nil, true, false, name + " must be a regular file"
 	}
+	if maxFileSize > 0 && info.Size() > maxFileSize {
+		return nil, true, false, name + " is larger than fx accepts"
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, true, false, "could not read " + name
@@ -354,6 +332,9 @@ func readBounded(path string, limit int64, workspace bool, repoRoot string) (dat
 	opened, err := f.Stat()
 	if err != nil || !opened.Mode().IsRegular() {
 		return nil, true, false, name + " must be a regular file"
+	}
+	if maxFileSize > 0 && opened.Size() > maxFileSize {
+		return nil, true, false, name + " is larger than fx accepts"
 	}
 	if workspace {
 		if _, issue := contained(repoRoot, path); issue != "" {
@@ -370,15 +351,11 @@ func readBounded(path string, limit int64, workspace bool, repoRoot string) (dat
 	return buf, true, false, ""
 }
 
-// contained resolves path and reports whether it stays inside root. Both
-// sides are resolved, so an ancestor directory link cannot hide an escape;
-// a link that resolves inside the repository is the same file and is
-// allowed (P4).
-func contained(root, path string) (string, string) {
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		resolvedRoot = root
-	}
+// contained resolves path and reports whether it stays inside resolvedRoot.
+// Callers pass the repository root already resolved once by resolveRoot so
+// scanning workspace profiles does not re-walk every ancestor component of the
+// repository root on each file check (P4).
+func contained(resolvedRoot, path string) (string, string) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", "a workspace profile must stay inside the repository"

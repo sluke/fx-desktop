@@ -91,6 +91,7 @@ func (state *ConversationState) refreshConfig() {
 // dismissed somewhere else.
 func toggleConfig(state *ConversationState, id string) {
 	defer state.refreshConfig()
+	state.AdvancedOpen = false
 	state.ConfigListOpen = false
 	if state.ConfigOpen == id {
 		state.ConfigOpen = ""
@@ -103,6 +104,7 @@ func toggleConfig(state *ConversationState, id string) {
 // closeConfig dismisses the open picker.
 func closeConfig(state *ConversationState) {
 	defer state.refreshConfig()
+	state.AdvancedOpen = false
 	state.ConfigListOpen = false
 	state.ConfigOpen = ""
 	state.ConfigQuery = ""

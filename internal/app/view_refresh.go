@@ -3,6 +3,7 @@ package app
 import (
 	"sync/atomic"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -11,6 +12,7 @@ type viewKey struct {
 	size     ui.Size
 	bar      ui.TitleBar
 	dark     bool
+	bg       style.Color
 }
 
 // shellKey is the window chrome that should remount its scaffold. Data
@@ -20,6 +22,7 @@ type viewKey struct {
 type shellKey struct {
 	bar  ui.TitleBar
 	dark bool
+	bg   style.Color
 }
 
 // viewRefresh publishes application snapshots on the native window's loop.
@@ -46,7 +49,8 @@ func (r *viewRefresh) bind() func() viewKey {
 	ui.OnCleanup(func() { r.mounted.CompareAndSwap(mount, nil) })
 	size, bar := ctx.Size(), ctx.TitleBar()
 	return func() viewKey {
-		return viewKey{mount.revision.Get(), size.Get(), bar.Get(), ctx.Theme().Dark}
+		t := ctx.Theme()
+		return viewKey{mount.revision.Get(), size.Get(), bar.Get(), t.Dark, t.Background}
 	}
 }
 
@@ -59,7 +63,8 @@ func (r *viewRefresh) bindShell() (shell func() shellKey, revision func() uint64
 	ui.OnCleanup(func() { r.mounted.CompareAndSwap(mount, nil) })
 	bar := ctx.TitleBar()
 	return func() shellKey {
-			return shellKey{bar.Get(), ctx.Theme().Dark}
+			t := ctx.Theme()
+			return shellKey{bar.Get(), t.Dark, t.Background}
 		}, mount.revision.Get
 }
 

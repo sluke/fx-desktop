@@ -138,6 +138,9 @@ func mentionNeedsQuotes(path string) bool {
 // path: an unclosed quote is still being typed and must not fall back to the
 // file named by its prefix. The same path named twice is read once.
 func MentionPaths(text string) []string {
+	if strings.IndexByte(text, '@') < 0 {
+		return nil
+	}
 	runes := []rune(text)
 	var paths []string
 	seen := map[string]bool{}
@@ -161,6 +164,9 @@ func MentionPaths(text string) []string {
 // returned range covers the whole token, while the query ends at the caret.
 // A quoted mention decodes escapes into the query.
 func MentionAt(text string, caret int) (query string, start, end int, ok bool) {
+	if strings.IndexByte(text, '@') < 0 {
+		return "", 0, 0, false
+	}
 	runes := []rune(text)
 	if caret < 0 {
 		caret = 0

@@ -220,3 +220,19 @@ func BenchmarkProfilePrompt(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkScanWorkspaceProfiles(b *testing.B) {
+	ws := b.TempDir()
+	for i := 0; i < 50; i++ {
+		dir := filepath.Join(ws, ".fx", "agents", "agent-"+strings.Repeat("a", i%8+1)+"-"+string(rune('a'+i%26))+string(rune('0'+i/26)))
+		writeProfileFixture(b, filepath.Join(dir, "profile.json"), `{"description":"workspace agent"}`)
+		writeProfileFixture(b, filepath.Join(dir, "prompt.md"), "You are a helpful agent.\n")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		res := ScanContext(context.Background(), "", ws)
+		if len(res.Profiles) < 50 {
+			b.Fatalf("profiles=%d, want >= 50", len(res.Profiles))
+		}
+	}
+}

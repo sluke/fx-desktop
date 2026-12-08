@@ -43,7 +43,7 @@ type GitHubForm struct {
 // A composite agent path is not a session id and must not be given to delete.
 func sessionReadArgs(ref, tail string) ([]string, error) {
 	ref = strings.TrimSpace(ref)
-	if !fxsessions.ValidRef(ref) {
+	if !fxsessions.ValidRef(ref) || strings.HasPrefix(ref, "-") {
 		return nil, fmt.Errorf("Enter a session id")
 	}
 	args := []string{"session", ref, "--json"}

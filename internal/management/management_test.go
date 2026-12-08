@@ -150,3 +150,13 @@ func TestMCPPairsRequireKeyValue(t *testing.T) {
 		t.Fatal("a line without K=V must be refused")
 	}
 }
+
+func TestSessionReadRejectsLeadingDashRef(t *testing.T) {
+	for _, action := range []string{"session-show", "session-tail", "session-inspect"} {
+		for _, ref := range []string{"-flag", "--json", "-abc/child"} {
+			if _, _, err := Command(action, Form{SessionID: ref}); err == nil {
+				t.Errorf("%s accepted leading-dash ref %q", action, ref)
+			}
+		}
+	}
+}

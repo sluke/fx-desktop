@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,4 +120,36 @@ func TestClientShutdownReportsAnUnconfirmedExit(t *testing.T) {
 		t.Fatal("an expired deadline must be reported, not swallowed")
 	}
 	c.Close()
+}
+
+// A write arriving during Shutdown's grace window must fail with ErrClosed
+// without escalating to finish/SIGKILL while the child is still flushing.
+func TestShutdownConcurrentWriteDoesNotPrematurelyKillChild(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "graceful.ok")
+	child := stubChild(t, "/bin/cat > /dev/null\n/bin/sleep 0.15\nprintf ok > '"+marker+"'\n")
+	c, err := Start(context.Background(), child, t.TempDir(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done <- c.Shutdown(ctx, 2*time.Second)
+	}()
+	// Hammer concurrent writes while Shutdown is closing stdin and waiting for
+	// the child to finish its graceful exit.
+	deadline := time.Now().Add(80 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if err := c.Notify("session/cancel", map[string]string{"sessionId": "s1"}); err != nil && !errors.Is(err, ErrClosed) {
+			t.Fatalf("unexpected Notify error during Shutdown: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("child was killed before finishing its graceful exit: %v", err)
+	}
 }

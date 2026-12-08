@@ -227,6 +227,7 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 // openConfig keeps palette configuration and inline configuration on one state.
 // An empty id opens the complete list, including the hidden permission mode.
 func (s *ProjectWindow) openConfig(configID string) {
+	s.chatUI.AdvancedOpen = false
 	s.chatUI.ConfigListOpen = configID == ""
 	s.chatUI.ConfigOpen = configID
 	s.chatUI.ConfigQuery = ""
@@ -479,6 +480,7 @@ func (c *Coordinator) commitChanges(s *ProjectWindow) {
 			}
 			if s.shell.CommitMsg == draft {
 				s.shell.CommitMsg = ""
+				s.invalidate()
 			}
 		})
 	}()

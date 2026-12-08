@@ -126,6 +126,9 @@ func checkValue(field field, value string) error {
 			return fmt.Errorf("Enter a whole number")
 		}
 		if field.has && (n < field.min || (field.max != 0 && n > field.max)) {
+			if field.max == 0 {
+				return fmt.Errorf("Enter a value of at least %d", field.min)
+			}
 			return fmt.Errorf("Enter a value from %d to %d", field.min, field.max)
 		}
 	case kindEnum:
@@ -135,6 +138,10 @@ func checkValue(field field, value string) error {
 			}
 		}
 		return fmt.Errorf("Enter one of %s", strings.Join(field.enum, ", "))
+	case kindString:
+		if strings.HasPrefix(value, "-") {
+			return fmt.Errorf("Enter a value that does not start with -")
+		}
 	}
 	return nil
 }
