@@ -64,7 +64,7 @@ The name **Fenghuang** comes from the first and fourth letters of `fx.sh`, count
 ## Requirements
 
 - Go 1.27.3+
-- MyGo v1.0.0-beta.2, pinned in `go.mod`; verify with `go tool mygo doctor`
+- MyGo v1.0.0-beta.6, pinned in `go.mod`; verify with `go tool mygo doctor`
 - Linux: GTK 3 for the MyGo runtime
 - Optional: an existing [fx](https://fx.sh/docs/getting-started/installation) install, or use the in-app installer
 
