@@ -240,10 +240,10 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 			draft.Set(model)
 		}
 	})
-	ui.Watch(func() int {
+	ui.Watch(func() string {
 		revision()
-		return len(state.Attachments)
-	}, func(_, _ int) {
+		return attachmentDynamicKey(state.Attachments)
+	}, func(_, _ string) {
 		attachRev.Update(func(v uint64) uint64 { return v + 1 })
 	})
 	send := func(text string) bool {
@@ -474,21 +474,16 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 					})
 				})
 				composer.Children(func() {
-					ui.DynamicOn(func() struct {
-						tick uint64
-						n    int
-					} {
+					ui.DynamicOn(func() string {
 						attachRev.Get()
-						return struct {
-							tick uint64
-							n    int
-						}{attachRev.Peek(), len(state.Attachments)}
-					}, func(key struct {
-						tick uint64
-						n    int
-					}) {
-						n := key.n
-						if n == 0 || !current().CanAttach {
+						revision()
+						h := current()
+						if !h.CanAttach {
+							return ""
+						}
+						return attachmentDynamicKey(state.Attachments)
+					}, func(key string) {
+						if key == "" || !current().CanAttach {
 							return
 						}
 						attachmentsRow(state, current(), p)
@@ -595,10 +590,15 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						mentionPicker(state, current(), p, accept)
 					})
 
-					if state.AttachError != "" {
-
-						ui.Text(state.AttachError).Style(style.FontSize(TypeControl), style.TextColor(p.Warn))
-					}
+					ui.DynamicOn(func() string {
+						revision()
+						return state.AttachError
+					}, func(msg string) {
+						if msg == "" {
+							return
+						}
+						ui.Text(msg).Style(style.FontSize(TypeControl), style.TextColor(p.Warn))
+					})
 					// What fits on the row is measured from the widths of the
 					// things that go on it — the workspace switch, each of fx's
 					// options, the status and the controls — against the row's
@@ -610,15 +610,16 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 					rowSize := row.Size()
 					row.Children(func() {
 						ui.DynamicOn(func() struct {
-							rev   uint64
+							key   string
 							width float32
 						} {
+							h := current()
 							return struct {
-								rev   uint64
+								key   string
 								width float32
-							}{revision(), rowSize.Get().Width}
+							}{composerRowDynamicKey(h, state), rowSize.Get().Width}
 						}, func(key struct {
-							rev   uint64
+							key   string
 							width float32
 						}) {
 							rowWidth := key.width
@@ -669,6 +670,32 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 			})
 		})
 	})
+}
+
+func attachmentDynamicKey(attachments []Attachment) string {
+	var b strings.Builder
+	for _, a := range attachments {
+		fmt.Fprintf(&b, "%d\x1e%s\x1f", a.ID, a.Name)
+	}
+	return b.String()
+}
+
+// composerRowDynamicKey fingerprints only what the composer's control row
+// renders. Pure transcript publishes leave it unchanged.
+func composerRowDynamicKey(h ConversationHost, state *ConversationState) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "busy=%t\x1estop=%t\x1erec=%s\x1ethought=%s\x1eprep=%t\x1eperm=%t\x1eq=%d\x1eatt=%d\x1esteer=%t\x1ecfgchg=%t\x1eprob=%s\x1eready=%t\x1esw=%t\x1edraft=%t\x1e",
+		h.Busy, h.Stopping, h.Recovery, h.Thought, h.Preparing, h.Permission != nil, h.Queued,
+		len(state.Attachments), h.CanSteer, h.ConfigChanging, h.Problem, h.Ready, h.SwitchWorkspace != nil,
+		strings.TrimSpace(state.Draft) != "")
+	for _, label := range configStripLabels(h.Configs) {
+		b.WriteString(label)
+		b.WriteByte('\x1e')
+	}
+	if mode, ok := ModeConfig(h.Configs); ok {
+		b.WriteString(permissionButtonLabel(mode))
+	}
+	return b.String()
 }
 
 func composerAttachmentButton(p Palette, label, tip string, click func()) ui.Element {

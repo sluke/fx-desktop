@@ -361,7 +361,7 @@ func sidebarDynamicKey(h Host) string {
 	}
 	b.WriteByte('|')
 	for _, sv := range d.Saved {
-		fmt.Fprintf(&b, "%s\x1e%s\x1e%d\x1e%s\x1e%t\x1f", sv.ID, sv.Title, sv.Turns, sv.When, sv.Active)
+		fmt.Fprintf(&b, "%s\x1e%s\x1e%d\x1e%s\x1e%s\x1e%t\x1f", sv.ID, sv.Title, sv.Turns, sv.When, sv.Workspace, sv.Active)
 	}
 	if h.Shell != nil {
 		fmt.Fprintf(&b, "|%t\x1e%t\x1e%t\x1e%t\x1e%t",

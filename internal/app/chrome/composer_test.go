@@ -31,3 +31,17 @@ func TestComposerStopAndSendButtonsLineUp(t *testing.T) {
 	mustHave(t, ts, "Stop response")
 	mustNotHave(t, ts, "Send message")
 }
+
+func TestComposerRowDynamicKeyStableForTranscriptOnly(t *testing.T) {
+	state := ConversationState{Draft: "hello"}
+	base := ConversationHost{
+		Ready: true, Configs: fixtureConfigs(), Modes: fixtureModes(), Mode: "ask",
+		Messages: []ChatMessage{{ID: 1, Role: "user", Text: "first", Done: true}},
+	}
+	key := composerRowDynamicKey(base, &state)
+	other := base
+	other.Messages = append(other.Messages, ChatMessage{ID: 2, Role: "assistant", Text: "reply", Done: true})
+	if got := composerRowDynamicKey(other, &state); got != key {
+		t.Fatalf("composer row key changed for transcript-only publish:\n%q\n%q", key, got)
+	}
+}

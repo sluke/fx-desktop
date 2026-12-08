@@ -15,8 +15,9 @@ type viewKey struct {
 
 // shellKey is the window chrome that should remount its scaffold. Data
 // revisions publish through revision alone and repaint through bindings.
+// Window size is excluded: layout regions bind ctx.Size() and remount through
+// frameLayoutKey without discarding composer inputs.
 type shellKey struct {
-	size ui.Size
 	bar  ui.TitleBar
 	dark bool
 }
@@ -56,9 +57,9 @@ func (r *viewRefresh) bindShell() (shell func() shellKey, revision func() uint64
 	mount := &mountedView{context: ctx, revision: ui.NewSignal(uint64(0))}
 	r.mounted.Store(mount)
 	ui.OnCleanup(func() { r.mounted.CompareAndSwap(mount, nil) })
-	size, bar := ctx.Size(), ctx.TitleBar()
+	bar := ctx.TitleBar()
 	return func() shellKey {
-			return shellKey{size.Get(), bar.Get(), ctx.Theme().Dark}
+			return shellKey{bar.Get(), ctx.Theme().Dark}
 		}, mount.revision.Get
 }
 
