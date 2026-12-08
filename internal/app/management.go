@@ -235,7 +235,7 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 		c.runManagementJob(s, action, nil)
 		return
 	}
-	args, confirm, err := managementCommand(action, *state)
+	args, confirm, err := management.CommandNoStat(action, state.Form)
 	if err != nil {
 		state.Output = err.Error()
 		s.invalidate()
@@ -257,6 +257,44 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 		s.invalidate()
 		return
 	}
+	// Verify additional directories off the UI thread so a slow or hung mount
+	// does not freeze the window before the confirmation prompt appears.
+	if (action == "launch" || action == "launch-terminal") && strings.TrimSpace(state.AddDirs) != "" {
+		form := state.Form
+		if form.Project == "" {
+			form.Project = s.project
+		}
+		state.Generation++
+		generation := state.Generation
+		state.Busy = true
+		state.Output = "Checking additional directories…"
+		s.invalidate()
+		go func() {
+			dirErr := management.ValidateDirectories(action, form)
+			s.dispatch(func() {
+				st := &s.shell.Tools
+				if st.Generation != generation {
+					return
+				}
+				st.Busy = false
+				if dirErr != nil {
+					st.Output = dirErr.Error()
+					s.invalidate()
+					return
+				}
+				if c.quitting() {
+					return
+				}
+				c.finishManagement(s, action, args, confirm, instructions)
+			})
+		}()
+		return
+	}
+	c.finishManagement(s, action, args, confirm, instructions)
+}
+
+func (c *Coordinator) finishManagement(s *ProjectWindow, action string, args []string, confirm bool, instructions string) {
+	state := &s.shell.Tools
 	if confirm {
 		message := "Run fx " + strings.Join(args, " ") + "?"
 		if action == "doctor-fix" {
@@ -274,10 +312,15 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 		if action == "mcp-add-slack" || action == "slack-install" {
 			message = "Configure Slack through fx? fx opens the Slack authorization flow in your browser."
 		}
+		state.Busy = true
 		result, err := mygo.Dialog.Message(mygo.MessageOptions{Parent: s.winSnapshot(), Type: mygo.MessageQuestion, Title: "Confirm workspace action", Message: message, Buttons: []string{"Cancel", "Continue"}, DefaultButton: 0, CancelButton: 0})
-		if err != nil || result.Button != 1 {
+		state.Busy = false
+		if err != nil || result.Button != 1 || c.quitting() {
 			return
 		}
+	}
+	if c.quitting() {
+		return
 	}
 	if w := s.winSnapshot(); w == nil || w.IsDestroyed() {
 		return
@@ -393,6 +436,7 @@ func (c *Coordinator) runGitHubAction(s *ProjectWindow) {
 		if state.GitHub.Kind == "issue" {
 			kind = "issue"
 		}
+		state.GitHub.Busy = true
 		result, err := mygo.Dialog.Message(mygo.MessageOptions{
 			Parent:        s.winSnapshot(),
 			Type:          mygo.MessageWarning,
@@ -402,7 +446,12 @@ func (c *Coordinator) runGitHubAction(s *ProjectWindow) {
 			DefaultButton: 0,
 			CancelButton:  0,
 		})
-		if err != nil || result.Button != 1 {
+		if err != nil || result.Button != 1 || c.quitting() {
+			state.GitHub.Busy = false
+			return
+		}
+		if w := s.winSnapshot(); w == nil || w.IsDestroyed() {
+			state.GitHub.Busy = false
 			return
 		}
 	}
@@ -514,6 +563,15 @@ func (c *Coordinator) runManagementJob(s *ProjectWindow, action string, args []s
 			text, runErr = managementReadLimit(ctx, executable, dir, 1024*1024, args...)
 			if runErr != nil {
 				text = ""
+			}
+		case "workspace-add":
+			if form.Project == "" {
+				form.Project = dir
+			}
+			if err := management.ValidateDirectories(action, form); err != nil {
+				runErr = err
+			} else {
+				text, runErr = managementRead(ctx, executable, dir, args...)
 			}
 		default:
 			text, runErr = managementRead(ctx, executable, dir, args...)
@@ -1215,24 +1273,42 @@ func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []str
 				result.sessionProblem = readProblem(text, err, "fx returned unreadable session JSON")
 			}
 		case "details":
-			var failures []string
 			var status FxStatus
 			var permissions FxPermissions
 			var usage FxUsage
-			if text, err := managementReadJSON(ctx, executable, dir, "status", "--json"); err != nil {
-				failures = append(failures, "Status: "+readProblem(text, err, "fx status failed"))
-			} else if json.Unmarshal([]byte(text), &status) != nil {
-				failures = append(failures, "Status: fx returned unreadable JSON")
-			}
-			if text, err := managementReadJSON(ctx, executable, dir, "permissions", "--json"); err != nil {
-				failures = append(failures, "Permissions: "+readProblem(text, err, "fx permissions failed"))
-			} else if json.Unmarshal([]byte(text), &permissions) != nil {
-				failures = append(failures, "Permissions: fx returned unreadable JSON")
-			}
-			if text, err := managementReadJSON(ctx, executable, dir, "usage", "--period", period, "--json"); err != nil {
-				failures = append(failures, "Usage: "+readProblem(text, err, "fx usage failed"))
-			} else if json.Unmarshal([]byte(text), &usage) != nil {
-				failures = append(failures, "Usage: fx returned unreadable JSON")
+			var statusFail, permFail, usageFail string
+			var wg sync.WaitGroup
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				if text, err := managementReadJSON(ctx, executable, dir, "status", "--json"); err != nil {
+					statusFail = "Status: " + readProblem(text, err, "fx status failed")
+				} else if json.Unmarshal([]byte(text), &status) != nil {
+					statusFail = "Status: fx returned unreadable JSON"
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if text, err := managementReadJSON(ctx, executable, dir, "permissions", "--json"); err != nil {
+					permFail = "Permissions: " + readProblem(text, err, "fx permissions failed")
+				} else if json.Unmarshal([]byte(text), &permissions) != nil {
+					permFail = "Permissions: fx returned unreadable JSON"
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if text, err := managementReadJSON(ctx, executable, dir, "usage", "--period", period, "--json"); err != nil {
+					usageFail = "Usage: " + readProblem(text, err, "fx usage failed")
+				} else if json.Unmarshal([]byte(text), &usage) != nil {
+					usageFail = "Usage: fx returned unreadable JSON"
+				}
+			}()
+			wg.Wait()
+			var failures []string
+			for _, f := range []string{statusFail, permFail, usageFail} {
+				if f != "" {
+					failures = append(failures, f)
+				}
 			}
 			var statusPtr *FxStatus
 			var permissionsPtr *FxPermissions
@@ -1253,17 +1329,18 @@ func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []str
 			result = readManagementDoctor(ctx, executable, dir, args)
 		case "sessions-live":
 			text, err := managementReadJSON(ctx, executable, dir, args...)
+			if err != nil {
+				result.output, result.problem = text, err
+				result.liveProblem = readProblem(text, err, "fx failed to list live sessions")
+				break
+			}
 			report, parseErr := fxlive.Parse([]byte(text))
-			if err == nil && parseErr == nil {
+			if parseErr == nil {
 				result.live = liveAgents(report.Agents)
 				result.output = liveSummary(report)
 			} else {
-				result.output, result.problem = text, err
-				if parseErr != nil {
-					result.liveProblem = parseErr.Error()
-				} else if err != nil {
-					result.liveProblem = readProblem(text, err, "fx returned unreadable live-session JSON")
-				}
+				result.output = text
+				result.liveProblem = parseErr.Error()
 			}
 		case "profiles":
 			root, rootErr := fxhome.Root()

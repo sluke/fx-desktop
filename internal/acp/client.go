@@ -357,6 +357,11 @@ func (c *Client) markExited(err error) {
 //
 // The caller runs this off the app loop.
 func (c *Client) Shutdown(ctx context.Context, grace time.Duration) error {
+	select {
+	case <-c.exited:
+		return nil
+	default:
+	}
 	c.shuttingDown.Store(true)
 	c.input.Close()
 	polite := time.NewTimer(grace)
@@ -367,7 +372,12 @@ func (c *Client) Shutdown(ctx context.Context, grace time.Duration) error {
 	case <-polite.C:
 	case <-ctx.Done():
 		c.Close()
-		return ctx.Err()
+		select {
+		case <-c.exited:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 	// fx did not exit on its own; terminate it and still confirm reaping.
 	c.Close()
@@ -375,7 +385,12 @@ func (c *Client) Shutdown(ctx context.Context, grace time.Duration) error {
 	case <-c.exited:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("fx did not exit: %w", ctx.Err())
+		select {
+		case <-c.exited:
+			return nil
+		default:
+			return fmt.Errorf("fx did not exit: %w", ctx.Err())
+		}
 	}
 }
 
@@ -395,6 +410,10 @@ func (c *Client) Err() error { c.mu.Lock(); defer c.mu.Unlock(); return c.err }
 // ExitErr is cmd.Wait's result, meaningful only after Exited is closed.
 func (c *Client) ExitErr() error { c.mu.Lock(); defer c.mu.Unlock(); return c.exitErr }
 
+// writeTimeout bounds uncontextualized JSON-RPC writes (Notify, Respond, Reject)
+// so a wedged stdin pipe cannot stall the write pump forever.
+var writeTimeout = 5 * time.Second
+
 func (c *Client) write(v any) error {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -406,7 +425,9 @@ func (c *Client) write(v any) error {
 		return ErrClosed
 	default:
 	}
-	return c.enqueueWrite(context.Background(), b, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+	defer cancel()
+	return c.enqueueWrite(ctx, b, nil)
 }
 
 func (c *Client) Call(ctx context.Context, method string, params any, result any) error {

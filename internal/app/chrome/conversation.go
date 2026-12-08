@@ -187,7 +187,8 @@ type ConversationHost struct {
 	ChoosePermission func(id, option string)
 	// Changed repaints the window; the copy revert fires from a timer
 	// goroutine, which may call it because Invalidate is goroutine-safe.
-	Changed func()
+	Changed       func()
+	TranscriptSeq uint64
 }
 
 // ConversationFrom mounts one composer and transcript per session key.
@@ -289,12 +290,21 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 		}, func() {
 			ui.DynamicOn(func() string {
 				revision()
-				return current().Permission.ID
-			}, func(string) {
+				if perm := current().Permission; perm != nil {
+					return perm.ID
+				}
+				return ""
+			}, func(id string) {
+				if id == "" {
+					return
+				}
 				h := current()
+				if h.Permission == nil {
+					return
+				}
 				ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space8, Space12, Space0, Space12), style.NoShrink(true)).Children(func() {
 					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth)).Children(func() {
-						permissionCard(h, p, h.Permission)
+						permissionCard(current, p, h.Permission)
 					})
 				})
 			})
@@ -325,30 +335,27 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 				return
 			}
 			var cachedRows []transcriptRow
+			var lastSeq uint64
 			rowsSig := ui.NewSignalFunc([]transcriptRow(nil), nil)
-			syncRows := func(msgs []ChatMessage) {
-				if state.List != nil && state.List.Valid() && !state.List.AtEnd() {
-					state.List.HoldPlace()
+			syncRows := func(h ConversationHost) {
+				msgs := h.Messages
+				if h.TranscriptSeq != 0 && h.TranscriptSeq == lastSeq && len(msgs) == len(cachedRows) {
+					return
 				}
-				if len(msgs) == len(cachedRows) {
+				if h.TranscriptSeq == 0 && len(msgs) == len(cachedRows) {
 					same := true
-					if len(msgs) <= 64 {
-						for i, m := range msgs {
-							if cachedRows[i].id != m.ID || cachedRows[i].role != m.Role {
-								same = false
-								break
-							}
+					for i, m := range msgs {
+						if cachedRows[i].id != m.ID || cachedRows[i].role != m.Role {
+							same = false
+							break
 						}
-					} else {
-						last := len(msgs) - 1
-						mid := last / 2
-						same = cachedRows[0].id == msgs[0].ID && cachedRows[0].role == msgs[0].Role &&
-							cachedRows[mid].id == msgs[mid].ID && cachedRows[mid].role == msgs[mid].Role &&
-							cachedRows[last].id == msgs[last].ID && cachedRows[last].role == msgs[last].Role
 					}
 					if same {
 						return
 					}
+				}
+				if state.List != nil && state.List.Valid() && !state.List.AtEnd() {
+					state.List.HoldPlace()
 				}
 				if len(msgs) > len(cachedRows) && (len(cachedRows) == 0 ||
 					(cachedRows[0].id == msgs[0].ID && cachedRows[len(cachedRows)-1].id == msgs[len(cachedRows)-1].ID)) {
@@ -361,10 +368,11 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						cachedRows[i] = transcriptRow{id: m.ID, role: m.Role}
 					}
 				}
+				lastSeq = h.TranscriptSeq
 				rowsSig.Set(cachedRows)
 			}
 			ui.Watch(revision, func(_, _ uint64) {
-				syncRows(current().Messages)
+				syncRows(current())
 			})
 			state.List = ui.List(rowsSig.Get, func(row transcriptRow) uint64 { return row.id }, func(row transcriptRow, r ui.ListRow) {
 				ui.Column().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
@@ -457,6 +465,24 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						})
 					})
 				})
+				ui.Watch(func() bool {
+					configRevision.Get()
+					revision()
+					h := current()
+					if state.ConfigListOpen && len(h.Configs) == 0 {
+						return true
+					}
+					if state.ConfigOpen != "" {
+						if _, ok := findConfig(h.Configs, state.ConfigOpen); !ok {
+							return true
+						}
+					}
+					return false
+				}, func(invalid, _ bool) {
+					if invalid {
+						closeConfig(state)
+					}
+				})
 				ui.DynamicOn(func() string {
 					configRevision.Get()
 					revision()
@@ -476,7 +502,7 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						})
 					} else if state.ConfigListOpen {
 						ui.DynamicOn(func() string { return configPanelDynamicKey(current(), state) }, func(string) {
-							configOverview(state, current(), p)
+							configOverview(state, current, p)
 						})
 					} else if state.ConfigOpen != "" {
 						configDropdown(state, current, p)
@@ -574,6 +600,7 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 								}
 								if k.Key == ui.KeyEnter && k.Mods == 0 {
 									dismissMention(state)
+									refreshMentions()
 									if send(k.Text()) {
 										k.SetText("")
 									}
@@ -682,7 +709,14 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 								// 16pt-padded circle, so the two buttons are
 								// the same size and centre the same way.
 
-								ui.Button("").Label("Stop response").Tooltip("Stop response (⌘.)").Style(style.Padding(Space4), style.Radius(RadiusPill), style.BorderWidth(0), style.Background(p.Ink), style.TextColor(p.OnInk)).Disabled(func() bool { return current().Stopping }).OnClick(func() { current().Stop() }).
+								ui.Button("").Label("Stop response").Tooltip("Stop response (⌘.)").Style(style.Padding(Space4), style.Radius(RadiusPill), style.BorderWidth(0), style.Background(p.Ink), style.TextColor(p.OnInk)).Disabled(func() bool {
+									h := current()
+									return h.Stopping || h.Stop == nil
+								}).OnClick(func() {
+									if stop := current().Stop; stop != nil {
+										stop()
+									}
+								}).
 									Children(func() {
 
 										ui.Icon(IconStop).Style(style.FontSize(IconXL), style.TextColor(p.OnInk))
@@ -697,7 +731,7 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 									h := current()
 									return !h.Ready || h.ConfigChanging || h.Preparing || h.Busy && len(state.Attachments) > 0 ||
 										strings.TrimSpace(draft.Get()) == "" && len(state.Attachments) == 0
-								}).OnClick(func() { dismissMention(state); send(state.Draft) }).
+								}).OnClick(func() { dismissMention(state); refreshMentions(); send(state.Draft) }).
 								Children(func() {
 
 									ui.Icon(IconArrowUp).Style(style.FontSize(IconXL), style.TextColor(p.OnInk))
@@ -986,8 +1020,7 @@ func toolOutput(state *ConversationState, m ChatMessage, p Palette) {
 
 	ui.Column().Style(style.Width(style.Fill), style.Radius(RadiusChip), style.Background(p.Sunken), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
 
-		if lines, ok := payloadLines(state, m); ok {
-			lines, omitted := capJSONLines(lines, maxToolOutputLines)
+		if lines, omitted, ok := payloadLines(state, m); ok {
 			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(260)).Children(func() {
 				jsonText(lines, p).Style(style.Width(style.Fill), style.Padding(Space5, Space5))
 			})
@@ -1244,7 +1277,7 @@ func diffFoldHint(folded bool) string {
 
 // permissionCard is the sticky approval block: what fx wants to do, the
 // affected surface, and the scope buttons (once / session / deny).
-func permissionCard(h ConversationHost, p Palette, permission *ChatPermission) {
+func permissionCard(host func() ConversationHost, p Palette, permission *ChatPermission) {
 
 	ui.Column().Style(style.Width(style.Fill), style.Padding(Space6, Space7), style.Gap(Space4), style.Radius(RadiusControl), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Warn)).Children(func() {
 		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(Space3)).Children(func() {
@@ -1260,8 +1293,7 @@ func permissionCard(h ConversationHost, p Palette, permission *ChatPermission) {
 				// The detail is fx's raw input for the call: usually JSON.
 				// It reads as the same data grid the transcript uses, so an
 				// approval and the tool row it belongs to speak one language.
-				if lines, ok := formatJSON(permission.Detail); ok {
-					lines, _ = capJSONLines(lines, 40)
+				if lines, _, ok := formatJSONCapped(permission.Detail, 40); ok {
 					jsonText(lines, p).Style(style.Width(style.Fill))
 					return
 				}
@@ -1273,9 +1305,11 @@ func permissionCard(h ConversationHost, p Palette, permission *ChatPermission) {
 
 			for _, option := range permission.Options {
 				option := option
-				ui.Button(option.Name).Style(style.FontSize(TypeControl), style.Padding(Space3, Space5)).Disabled(h.Stopping).OnClick(func() {
-					if h.ChoosePermission != nil {
-						h.ChoosePermission(permission.ID, option.ID)
+				ui.Button(option.Name).Style(style.FontSize(TypeControl), style.Padding(Space3, Space5)).Disabled(func() bool {
+					return host().Stopping
+				}).OnClick(func() {
+					if fn := host().ChoosePermission; fn != nil {
+						fn(permission.ID, option.ID)
 					}
 				})
 			}
@@ -1341,15 +1375,23 @@ func chatMessageRowKey(m ChatMessage) string {
 	}
 }
 
+type messageRowVersionKey struct {
+	version  uint64
+	fallback string
+}
+
 func conversationMessageRow(state *ConversationState, current func() ConversationHost, row transcriptRow, r ui.ListRow, p Palette) {
 	if row.role == "user" || row.role == "tool" || row.role == "notice" {
-		ui.DynamicOn(func() string {
+		ui.DynamicOn(func() messageRowVersionKey {
 			m, ok := findChatMessage(current().Messages, row.id, r.Index())
 			if !ok {
-				return ""
+				return messageRowVersionKey{}
 			}
-			return chatMessageRowKey(m)
-		}, func(string) {
+			if m.Version != 0 {
+				return messageRowVersionKey{version: m.Version}
+			}
+			return messageRowVersionKey{fallback: chatMessageRowKey(m)}
+		}, func(messageRowVersionKey) {
 			if m, ok := findChatMessage(current().Messages, row.id, r.Index()); ok {
 				conversationMessage(state, m, p)
 			}
@@ -1455,6 +1497,9 @@ func conversationMessage(state *ConversationState, m ChatMessage, p Palette) {
 		ui.Column().Style(style.Width(style.Fill), style.Gap(Space3)).Children(func() {
 
 			ui.ButtonBase().Label(fmt.Sprintf("%s — %s", label, toolStateLabel(m.Status))).Style(style.Width(style.Fill), style.Padding(Space3, Space5), style.Gap(Space4), style.Radius(RadiusChip), style.Background(p.Sunken), style.BorderWidth(1), style.BorderColor(p.Hairline)).OnClick(func() {
+				if state.Expanded == nil {
+					state.Expanded = map[uint64]bool{}
+				}
 				state.Expanded[m.ID] = !expanded.Peek()
 				expanded.Set(state.Expanded[m.ID])
 			}).Children(func() {

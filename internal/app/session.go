@@ -30,7 +30,8 @@ type ProjectWindow struct {
 	// changes something) is running. It is read and written on the app loop.
 	// The sheet's Busy flag alone is not enough: it is also set by reads,
 	// which closing the sheet cancels.
-	toolsJob bool
+	toolsJob     bool
+	pickingImage bool
 	// projectInfo identifies the project folder as it was when the window
 	// opened. It is set once, before the window is registered, and lets
 	// sessionFor recognise the folder under another spelling without reading
@@ -65,9 +66,11 @@ type ProjectWindow struct {
 	draftSeen       string
 	preparing       *submitRequest
 	conversationKey uint64
-	// dataRevision follows view publishes for conversation projections.
-	dataRevision func() uint64
-	coord           *Coordinator
+	// chatRevision follows chat and shell view publishes for conversation projections.
+	chatRevision func() uint64
+	actionsKey   actionsCacheKey
+	actionsCache chrome.Actions
+	coord        *Coordinator
 	appearance      terminalAppearance
 	// win is assigned by the app loop and read by terminal callbacks that
 	// run on their own goroutine, so it carries a lock of its own. It is
@@ -139,11 +142,11 @@ type ProjectWindow struct {
 }
 
 func (s *ProjectWindow) mountView() {
-	shell, revision := s.viewRefresh.bindShell()
-	s.dataRevision = revision
+	shell, shellRevision, chatRevision := s.viewRefresh.bindShell()
+	s.chatRevision = chatRevision
 	ui.DynamicOn(shell, func(shellKey) {
 		snapshot := ui.NewMemoFunc(func() chrome.Host {
-			revision()
+			shellRevision()
 			return ui.Untrack(s.windowHost)
 		}, nil)
 		chrome.FrameFrom(snapshot.Get)
@@ -159,7 +162,7 @@ func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 	snapshot := s.chat.snapshotForView()
 	mentionFiles, mentionLoading, mentionProblem, mentionEpoch := c.sessionMentionFiles(s)
 	return chrome.ConversationHost{
-		Project: filepath.Base(s.project), Model: snapshot.Model, Problem: snapshot.Problem, Messages: snapshot.Messages, Notices: snapshot.Notices,
+		Project: filepath.Base(s.project), Model: snapshot.Model, Problem: snapshot.Problem, Messages: snapshot.Messages, TranscriptSeq: snapshot.TranscriptSeq, Notices: snapshot.Notices,
 		Ready: snapshot.Ready, Busy: snapshot.Busy, Stopping: snapshot.Stopping, ConfigChanging: snapshot.ConfigChanging, Permission: snapshot.Permission,
 		CanSteer: snapshot.Steering, Queued: snapshot.Queued,
 		Recovery: snapshot.Recovery, Thought: snapshot.Thought,
@@ -245,11 +248,14 @@ func (s *ProjectWindow) windowHost() chrome.Host {
 		History:    history,
 		Main: func() {
 			if s.chat != nil {
-				rev := s.dataRevision
+				rev := s.chatRevision
 				if rev == nil {
 					rev = func() uint64 { return 0 }
 				}
-				chrome.ConversationFrom(&s.chatUI, func() uint64 { return s.conversationKey }, rev, s.conversationHost)
+				chrome.ConversationFrom(&s.chatUI, func() uint64 {
+					rev()
+					return s.conversationKey
+				}, rev, s.conversationHost)
 				return
 			}
 			terminal.View(term).Style(sizing.Width(sizing.Fill), sizing.Height(sizing.Fill)).AutoFocus()
@@ -372,6 +378,10 @@ func (s *ProjectWindow) winSnapshot() *mygo.Window {
 
 func (s *ProjectWindow) invalidate() {
 	s.viewRefresh.publish()
+}
+
+func (s *ProjectWindow) invalidateChat() {
+	s.viewRefresh.publishChat()
 }
 
 // agentState reports what fx itself reports: model and permission mode from
@@ -694,6 +704,7 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 	// window's tasks, while fx is stopped through Close's bounded shutdown
 	// (stdin EOF, then a grace period) rather than by cancellation (§2.1).
 	s.chat = newChatSession(c.fxPathSnapshot(), project, args, s.invalidate)
+	s.chat.chatChanged = s.invalidateChat
 	s.chat.stats = c.stats
 	s.swap.window = s
 
@@ -885,6 +896,7 @@ func (s *ProjectWindow) replaceConversationWithInstructions(args []string, instr
 		args = append([]string{"--model", model}, args...)
 	}
 	next := newChatSession(s.coord.fxPathSnapshot(), s.project, args, s.invalidate)
+	next.chatChanged = s.invalidateChat
 	next.stats = s.coord.stats
 	next.systemInstructions = instructions
 	s.chat = next

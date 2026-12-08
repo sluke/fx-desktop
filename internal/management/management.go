@@ -43,7 +43,7 @@ type GitHubForm struct {
 // A composite agent path is not a session id and must not be given to delete.
 func sessionReadArgs(ref, tail string) ([]string, error) {
 	ref = strings.TrimSpace(ref)
-	if !fxsessions.ValidRef(ref) || strings.HasPrefix(ref, "-") {
+	if !fxsessions.ValidRef(ref) {
 		return nil, fmt.Errorf("Enter a session id")
 	}
 	args := []string{"session", ref, "--json"}
@@ -58,6 +58,47 @@ func sessionReadArgs(ref, tail string) ([]string, error) {
 }
 
 func Command(action string, form Form) ([]string, bool, error) {
+	return command(action, form, true)
+}
+
+// CommandNoStat validates syntax and builds argv without touching the
+// filesystem. Callers on a UI thread should run CommandNoStat synchronously
+// and then call ValidateDirectories on a worker goroutine before executing fx.
+func CommandNoStat(action string, form Form) ([]string, bool, error) {
+	return command(action, form, false)
+}
+
+// ValidateDirectories runs the filesystem checks (os.Stat and os.SameFile) for
+// actions that accept directory paths. It is safe to run off the UI thread.
+func ValidateDirectories(action string, form Form) error {
+	switch action {
+	case "workspace-add":
+		dir := strings.TrimSpace(form.Directory)
+		if !filepath.IsAbs(dir) || strings.ContainsRune(dir, 0) {
+			return fmt.Errorf("Choose an absolute directory path")
+		}
+		dir = filepath.Clean(dir)
+		st, err := os.Stat(dir)
+		if err != nil || !st.IsDir() {
+			return fmt.Errorf("The additional directory must exist")
+		}
+		if form.Project != "" {
+			proj := filepath.Clean(form.Project)
+			if proj == dir {
+				return fmt.Errorf("This is already the primary workspace.")
+			}
+			if projInfo, err := os.Stat(proj); err == nil && os.SameFile(projInfo, st) {
+				return fmt.Errorf("This is already the primary workspace.")
+			}
+		}
+	case "launch", "launch-terminal":
+		_, err := globalArgs(form.ContextLimits, form.AddDirs, form.Project, true)
+		return err
+	}
+	return nil
+}
+
+func command(action string, form Form, checkFS bool) ([]string, bool, error) {
 	value := func(s, label string) (string, error) {
 		s = strings.TrimSpace(s)
 		if s == "" || strings.HasPrefix(s, "-") || strings.ContainsAny(s, "\x00\r\n") {
@@ -274,9 +315,9 @@ func Command(action string, form Form) ([]string, bool, error) {
 		if !filepath.IsAbs(dir) || strings.ContainsRune(dir, 0) {
 			return nil, false, fmt.Errorf("Choose an absolute directory path")
 		}
-		if action == "workspace-add" {
-			if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-				return nil, false, fmt.Errorf("The additional directory must exist")
+		if action == "workspace-add" && checkFS {
+			if err := ValidateDirectories(action, form); err != nil {
+				return nil, false, err
 			}
 		}
 		return []string{"workspace", strings.TrimPrefix(action, "workspace-"), filepath.Clean(dir)}, action == "workspace-remove", nil
@@ -287,9 +328,9 @@ func Command(action string, form Form) ([]string, bool, error) {
 		}
 		return []string{"session", "fork", "--id", id, "--json"}, false, nil
 	case "session-inspect", "session-recover":
-		id, err := value(form.SessionID, "session id")
-		if err != nil {
-			return nil, false, err
+		id := strings.TrimSpace(form.SessionID)
+		if !fxsessions.ValidID(id) || strings.HasPrefix(id, "-") {
+			return nil, false, fmt.Errorf("Enter a valid session id")
 		}
 		if action == "session-inspect" {
 			return []string{"session", "--id", id, "--json"}, false, nil
@@ -301,7 +342,7 @@ func Command(action string, form Form) ([]string, bool, error) {
 			return nil, false, fmt.Errorf("Choose additional directories or ignore saved ones, not both")
 		}
 		var args []string
-		globals, err := launchGlobalArgs(form)
+		globals, err := globalArgs(form.ContextLimits, form.AddDirs, form.Project, checkFS)
 		if err != nil {
 			return nil, false, err
 		}
@@ -383,12 +424,18 @@ func Command(action string, form Form) ([]string, bool, error) {
 func mcpPairs(raw, label string) ([]string, error) {
 	var pairs []string
 	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		if strings.ContainsRune(line, '\r') {
+			return nil, fmt.Errorf("%ss cannot contain carriage returns", label)
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		if strings.ContainsRune(line, 0) {
 			return nil, fmt.Errorf("%ss cannot contain NUL", label)
+		}
+		if strings.HasPrefix(line, "-") {
+			return nil, fmt.Errorf("%ss cannot start with -", label)
 		}
 		key, _, ok := strings.Cut(line, "=")
 		if !ok || strings.TrimSpace(key) == "" {
@@ -399,14 +446,11 @@ func mcpPairs(raw, label string) ([]string, error) {
 	return pairs, nil
 }
 
-// launchGlobalArgs parses the flags fx accepts before its subcommand. Keeping
-// them out of the ACP argv is what lets `fx --context-limit ... acp` start
-// instead of rejecting the option as an ACP flag.
-func launchGlobalArgs(form Form) ([]string, error) {
-	return GlobalArgs(form.ContextLimits, form.AddDirs, form.Project)
+func GlobalArgs(contextLimits, addDirs, project string) ([]string, error) {
+	return globalArgs(contextLimits, addDirs, project, true)
 }
 
-func GlobalArgs(contextLimits, addDirs, project string) ([]string, error) {
+func globalArgs(contextLimits, addDirs, project string, checkFS bool) ([]string, error) {
 	var args []string
 	for _, line := range strings.Split(strings.ReplaceAll(contextLimits, "\r\n", "\n"), "\n") {
 		line = strings.TrimSpace(line)
@@ -435,6 +479,14 @@ func GlobalArgs(contextLimits, addDirs, project string) ([]string, error) {
 		}
 		args = append(args, "--context-limit", name+"="+value)
 	}
+	var projectClean string
+	var projectInfo os.FileInfo
+	if project != "" {
+		projectClean = filepath.Clean(project)
+		if checkFS {
+			projectInfo, _ = os.Stat(projectClean)
+		}
+	}
 	for _, line := range strings.Split(strings.ReplaceAll(addDirs, "\r\n", "\n"), "\n") {
 		dir := strings.TrimSpace(line)
 		if dir == "" {
@@ -444,11 +496,17 @@ func GlobalArgs(contextLimits, addDirs, project string) ([]string, error) {
 			return nil, fmt.Errorf("Additional directories must be absolute paths")
 		}
 		dir = filepath.Clean(dir)
-		if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-			return nil, fmt.Errorf("Additional directory does not exist: %s", dir)
-		}
-		if project != "" && filepath.Clean(project) == dir {
+		if projectClean != "" && projectClean == dir {
 			return nil, fmt.Errorf("The primary workspace cannot also be an additional directory")
+		}
+		if checkFS {
+			st, err := os.Stat(dir)
+			if err != nil || !st.IsDir() {
+				return nil, fmt.Errorf("Additional directory does not exist: %s", dir)
+			}
+			if projectInfo != nil && os.SameFile(projectInfo, st) {
+				return nil, fmt.Errorf("The primary workspace cannot also be an additional directory")
+			}
 		}
 		args = append(args, "--add-dir", dir)
 	}

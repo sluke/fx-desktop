@@ -252,9 +252,9 @@ func configStrip(state *ConversationState, h ConversationHost, p Palette, shown 
 
 // configOverview preserves access to every option when the compact strip
 // yields its buttons. Values remain the authoritative snapshot from fx.
-func configOverview(state *ConversationState, h ConversationHost, p Palette) {
+func configOverview(state *ConversationState, host func() ConversationHost, p Palette) {
+	h := host()
 	if len(h.Configs) == 0 {
-		closeConfig(state)
 		return
 	}
 
@@ -284,16 +284,17 @@ func configOverview(state *ConversationState, h ConversationHost, p Palette) {
 			ui.ButtonBase().Style(style.Width(style.Fill), style.Padding(Space4, Space5), style.Gap(Space4), style.Align(style.Center)).
 				Label("Reasoning and speed").Disabled(!h.Ready || h.ConfigChanging || h.SetAdvanced == nil).
 				OnClick(func() {
+					latest := host()
 					state.ConfigListOpen = false
 					state.ConfigOpen = ""
 					state.AdvancedOpen = true
-					state.refreshConfig()
-					if h.Effort == "" {
+					if latest.Effort == "" {
 						state.AdvancedEffort = "auto"
 					} else {
-						state.AdvancedEffort = h.Effort
+						state.AdvancedEffort = latest.Effort
 					}
-					state.AdvancedFast, state.AdvancedUltra = h.Fast, h.Ultra
+					state.AdvancedFast, state.AdvancedUltra = latest.Fast, latest.Ultra
+					state.refreshConfig()
 				}).Children(func() {
 
 				ui.Text("Reasoning and speed").Style(style.FontSize(TypeInput), style.TextColor(p.Ink), style.NoShrink(true))
@@ -365,7 +366,6 @@ func advancedSettings(state *ConversationState, h ConversationHost, p Palette) {
 // conversation, and a long model list scrolls inside it.
 func configDropdown(state *ConversationState, host func() ConversationHost, p Palette) {
 	if _, ok := findConfig(host().Configs, state.ConfigOpen); !ok {
-		closeConfig(state)
 		return
 	}
 
@@ -379,7 +379,6 @@ func configDropdown(state *ConversationState, host func() ConversationHost, p Pa
 				return configLabel(option)
 			}, func(label string) {
 				if label == "" {
-					closeConfig(state)
 					return
 				}
 				ui.Row().Style(style.Width(style.Fill), style.Padding(Space4, Space5), style.Align(style.Center), style.Gap(Space4)).Children(func() {
@@ -419,16 +418,20 @@ func configDropdown(state *ConversationState, host func() ConversationHost, p Pa
 					h := host()
 					q := strings.ToLower(strings.TrimSpace(query.Peek()))
 					shown := 0
+					optLabel := configLabel(option)
 
 					for _, choice := range option.Options {
 						choice := choice
-						text := choiceLabel(option, choice.Value)
+						text := choice.Value
+						if strings.TrimSpace(choice.Name) != "" {
+							text = choice.Name
+						}
 						if q != "" && !strings.Contains(strings.ToLower(text+" "+choice.Value), q) {
 							continue
 						}
 						shown++
 						active := choice.Value == option.CurrentValue
-						ui.ButtonBase().Label(fmt.Sprintf("Select %s: %s", configLabel(option), text)).
+						ui.ButtonBase().Label(fmt.Sprintf("Select %s: %s", optLabel, text)).
 							Style(style.Width(style.Fill), style.Padding(Space3, Space5), style.Align(style.Center), style.Gap(Space4)).
 							Disabled(!h.Ready || h.ConfigChanging || h.SetConfig == nil).
 							OnClick(func() {

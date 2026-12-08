@@ -123,6 +123,9 @@ func rankMentionFiles(files []MentionFile, query string, limit int) []MentionFil
 		}
 		if rank >= 0 && len(buckets[rank]) < limit {
 			buckets[rank] = append(buckets[rank], file)
+			if rank == 0 && len(buckets[0]) >= limit {
+				break
+			}
 		}
 	}
 	out := make([]MentionFile, 0, limit)
@@ -140,13 +143,19 @@ func rankMentionFiles(files []MentionFile, query string, limit int) []MentionFil
 // scattered reports whether the query's letters appear in order, which is how
 // fx's picker keeps a half-remembered path reachable.
 func scattered(text string, letters []rune) bool {
+	if len(letters) == 0 {
+		return true
+	}
 	i := 0
 	for _, r := range text {
-		if i < len(letters) && r == letters[i] {
+		if r == letters[i] {
 			i++
+			if i == len(letters) {
+				return true
+			}
 		}
 	}
-	return i == len(letters)
+	return false
 }
 
 // activeMention is the file the picker would take now.
@@ -230,7 +239,10 @@ func mentionKey(state *ConversationState, h ConversationHost, k ui.TextKey, acce
 		state.MentionActive = max(0, state.MentionActive-1)
 		return true
 	case ui.KeyDown:
-		state.MentionActive++
+		rows := rankedMentions(state, h)
+		if len(rows) > 0 {
+			state.MentionActive = min(state.MentionActive+1, len(rows)-1)
+		}
 		return true
 	case ui.KeyEscape:
 		// Turning a mention down holds until what is being written changes:

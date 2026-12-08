@@ -14,6 +14,7 @@ import (
 // terminal escape sequences or colors.
 type Message struct {
 	ID                        uint64
+	Version                   uint64
 	Role, Text, Title, Status string
 	Done                      bool
 	// Started and Ended time a tool call. The transcript shows how long the

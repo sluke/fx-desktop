@@ -18,11 +18,13 @@ package fxsessions
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"fx-desktop/internal/fxhome"
+	"fx-desktop/internal/safedir"
 )
 
 // maxIDLength bounds the path component. Real fx IDs are short base64url
@@ -57,8 +59,10 @@ func ValidID(id string) bool {
 // ValidRef reports whether a slash-separated session/agent address is one
 // the command layer will pass to fx. It is shared by the live parser and the
 // command builder so the two cannot disagree about a selectable row.
+// A ref starting with '-' is refused because CLI positional arguments cannot
+// safely start with a flag dash.
 func ValidRef(ref string) bool {
-	if ref == "" {
+	if ref == "" || strings.HasPrefix(ref, "-") {
 		return false
 	}
 	parts := strings.Split(ref, "/")
@@ -71,18 +75,6 @@ func ValidRef(ref string) bool {
 		}
 	}
 	return true
-}
-
-// root returns the directory that anchors the sessions store. fx keeps the
-// current store in the v2 subdirectory of this path and the converted-away
-// flat layout beside it; both must exist under one anchor for the store to
-// be recognized.
-func root() (string, error) {
-	base, err := fxhome.Root()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(base, "sessions"), nil
 }
 
 // storeDirs names the directories that may hold one session directory each,
@@ -116,10 +108,11 @@ func isStoreItself(base string, info os.FileInfo) bool {
 // forever. Invalid IDs are reported and skipped. The app must never call
 // this without the user's confirmation.
 func DeleteMany(ids []string) (deleted []string, err error) {
-	base, err := root()
+	fxBase, err := fxhome.Root()
 	if err != nil {
 		return nil, err
 	}
+	base := filepath.Join(fxBase, "sessions")
 	st, err := os.Stat(base)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -165,6 +158,11 @@ func DeleteMany(ids []string) (deleted []string, err error) {
 				continue
 			}
 			if isStoreItself(base, info) {
+				if dir == base && removed {
+					// Already deleted from the v2 substore; skip the case-insensitive
+					// collision with the substore directory itself in the flat layout.
+					continue
+				}
 				problems = append(problems, fmt.Errorf("refusing to delete session %s: the id names the session store itself", id))
 				failed = true
 				continue
@@ -181,12 +179,16 @@ func DeleteMany(ids []string) (deleted []string, err error) {
 		}
 	}
 	if len(deleted) > 0 {
-		if err := removeContinuePointers(deleted); err != nil {
+		if err := removeContinuePointers(fxBase, deleted); err != nil {
 			problems = append(problems, err)
 		}
 	}
 	return deleted, errors.Join(problems...)
 }
+
+// maxContinuePointerBytes caps how many bytes are read from a single continue
+// pointer file. A valid session ID is at most maxIDLength (128) bytes.
+const maxContinuePointerBytes = 4 << 10
 
 // removeContinuePointers drops the last-session pointers that name a removed
 // conversation. Without this fx -c could try to resume a session that is no
@@ -194,17 +196,18 @@ func DeleteMany(ids []string) (deleted []string, err error) {
 // .resume-catalog beside the sessions is a cache, not the source of truth:
 // fx validates it against the directories and rebuilds it, so it is left
 // untouched.
-func removeContinuePointers(ids []string) error {
-	base, err := fxhome.Root()
-	if err != nil {
-		return err
-	}
-	dir := filepath.Join(base, "continue")
-	entries, err := os.ReadDir(dir)
+func removeContinuePointers(fxBase string, ids []string) error {
+	dir := filepath.Join(fxBase, "continue")
+	d, err := safedir.Open(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
+		return fmt.Errorf("read fx continue pointers: %w", err)
+	}
+	entries, err := d.ReadDir(-1)
+	_ = d.Close()
+	if err != nil {
 		return fmt.Errorf("read fx continue pointers: %w", err)
 	}
 	want := make(map[string]bool, len(ids))
@@ -217,14 +220,14 @@ func removeContinuePointers(ids []string) error {
 			continue
 		}
 		path := filepath.Join(dir, entry.Name())
-		b, err := os.ReadFile(path)
+		b, ok, err := readContinuePointer(path)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				problems = append(problems, fmt.Errorf("read fx continue pointer %s: %w", entry.Name(), err))
 			}
 			continue
 		}
-		if !want[strings.TrimSpace(string(b))] {
+		if !ok || !want[strings.TrimSpace(string(b))] {
 			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -232,4 +235,27 @@ func removeContinuePointers(ids []string) error {
 		}
 	}
 	return errors.Join(problems...)
+}
+
+func readContinuePointer(path string) ([]byte, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxContinuePointerBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(b) > maxContinuePointerBytes {
+		return nil, false, nil
+	}
+	return b, true, nil
 }

@@ -85,9 +85,7 @@ func Capture(cmd *exec.Cmd, stdoutLimit, stderrLimit int) ([]byte, bool, error) 
 	if stdoutLimit < 1 {
 		stdoutLimit = 1
 	}
-	if stderrLimit < 0 {
-		stderrLimit = 0
-	}
+	_ = stderrLimit
 	if cmd.WaitDelay == 0 {
 		cmd.WaitDelay = 100 * time.Millisecond
 	}
@@ -103,7 +101,10 @@ func Capture(cmd *exec.Cmd, stdoutLimit, stderrLimit int) ([]byte, bool, error) 
 	}
 	defer reader.Close()
 	cmd.Stdout = writer
-	cmd.Stderr = &limitedWriter{limit: stderrLimit}
+	// Capture never returns stderr. Leaving Stderr nil connects it straight to
+	// the null device, avoiding an unread copying goroutine that can trigger
+	// exec.ErrWaitDelay when a grandchild inherits stderr.
+	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
 		writer.Close()
 		return nil, false, err
@@ -139,11 +140,18 @@ func Capture(cmd *exec.Cmd, stdoutLimit, stderrLimit int) ([]byte, bool, error) 
 // they keep and to accept every byte, so the pipes always drain.
 //
 // complete is false when the process exited while something else still held
-// a stream open and cmd.WaitDelay passed: what was copied is then a prefix.
+// a stream open and cmd.WaitDelay passed, or when writing to stdout/stderr
+// returned an error: what was copied is then a prefix.
 // That fact is reported on its own and never folded into err, because
 // exec's own ErrWaitDelay is hidden by any other process error, and a
 // non-zero exit is exactly when a caller such as doctor still reads stdout.
 func Run(cmd *exec.Cmd, stdout, stderr io.Writer) (complete bool, err error) {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	if cmd.WaitDelay == 0 {
 		cmd.WaitDelay = 100 * time.Millisecond
 	}
@@ -167,20 +175,34 @@ func Run(cmd *exec.Cmd, stdout, stderr io.Writer) (complete bool, err error) {
 	}
 	outWriter.Close()
 	errWriter.Close()
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(stdout, outReader); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(stderr, errReader); done <- struct{}{} }()
+	copyStream := func(dst io.Writer, src io.Reader) bool {
+		if _, err := io.Copy(dst, src); err != nil {
+			// Drain the pipe so the child never blocks on a full pipe buffer
+			// when the destination writer rejects further writes.
+			_, _ = io.Copy(io.Discard, src)
+			return false
+		}
+		return true
+	}
+	done := make(chan bool, 2)
+	go func() { done <- copyStream(stdout, outReader) }()
+	go func() { done <- copyStream(stderr, errReader) }()
 	runErr := cmd.Wait()
 	timer := time.NewTimer(cmd.WaitDelay)
 	defer timer.Stop()
 	complete = true
+	timedOut := false
 	remaining := 2
-	for remaining > 0 && complete {
+	for remaining > 0 && !timedOut {
 		select {
-		case <-done:
+		case ok := <-done:
+			if !ok {
+				complete = false
+			}
 			remaining--
 		case <-timer.C:
 			complete = false
+			timedOut = true
 		}
 	}
 	// Closing the read ends releases a copier that is still blocked on a

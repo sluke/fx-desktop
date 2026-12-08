@@ -34,6 +34,7 @@ func page(ids ...string) Page {
 // its budget until it has a full batch or the source runs out.
 func TestReadBatchWalksWithinItsBudget(t *testing.T) {
 	first := page("one")
+	first.HasMore = true
 	first.NextCursor = "next"
 	r := &readerFor{pages: map[string]Page{"": first}}
 	res := ReadBatch(context.Background(), r.fetch, Request{})
@@ -49,7 +50,7 @@ func TestReadBatchWalksWithinItsBudget(t *testing.T) {
 		if i < 11 {
 			next = "p" + string(rune('a'+i))
 		}
-		pages[cursor] = Page{Sessions: []Record{{ID: "miss-" + cursor, Title: "nothing", UpdatedAtMS: 1}}, NextCursor: next}
+		pages[cursor] = Page{Sessions: []Record{{ID: "miss-" + cursor, Title: "nothing", UpdatedAtMS: 1}}, HasMore: next != "", NextCursor: next}
 		cursor = next
 	}
 	r = &readerFor{pages: pages}
@@ -65,8 +66,8 @@ func TestReadBatchWalksWithinItsBudget(t *testing.T) {
 // A source page that repeats a cursor is refused rather than walked forever.
 func TestReadBatchRejectsARepeatedCursor(t *testing.T) {
 	r := &readerFor{pages: map[string]Page{
-		"":     {Sessions: []Record{{ID: "a", Title: "match a"}}, NextCursor: "same"},
-		"same": {Sessions: []Record{{ID: "b", Title: "match b"}}, NextCursor: "same"},
+		"":     {Sessions: []Record{{ID: "a", Title: "match a"}}, HasMore: true, NextCursor: "same"},
+		"same": {Sessions: []Record{{ID: "b", Title: "match b"}}, HasMore: true, NextCursor: "same"},
 	}}
 	res := ReadBatch(context.Background(), r.fetch, Request{Query: "match"})
 	if res.Problem == "" {
@@ -151,7 +152,7 @@ func TestPagingAppliesOnlyCurrentIndexDelta(t *testing.T) {
 	p := Paging{Generation: 1}
 	rd := func(_ context.Context, _ bool, _ int, cursor string) (Page, error) {
 		if cursor == "" {
-			return Page{NextCursor: "next", Sessions: []Record{{ID: "first", UpdatedAtMS: 10}, {ID: "same-age", UpdatedAtMS: 5}}}, nil
+			return Page{HasMore: true, NextCursor: "next", Sessions: []Record{{ID: "first", UpdatedAtMS: 10}, {ID: "same-age", UpdatedAtMS: 5}}}, nil
 		}
 		return Page{Sessions: []Record{{ID: "first", UpdatedAtMS: 100}, {ID: "older", UpdatedAtMS: 1}, {ID: "equal", UpdatedAtMS: 5}, {ID: "newer", UpdatedAtMS: 20}}}, nil
 	}

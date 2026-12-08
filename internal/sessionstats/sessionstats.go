@@ -308,7 +308,19 @@ func (s *Store) finishClose() {
 	s.mu.Lock()
 	target := s.persistGen
 	wd := s.workerDone
-	if wd != nil {
+	if s.path != "" && target > s.committedGen {
+		if s.failedGen >= target {
+			// A previous write failure stopped retries for this generation.
+			// Clear failedGen so Close performs one final flush attempt.
+			s.failedGen = 0
+			s.lastErr = nil
+		}
+		if wd == nil {
+			s.ensureWorkerLocked()
+			wd = s.workerDone
+		}
+		s.signalLocked()
+	} else if wd != nil {
 		s.signalLocked()
 	}
 	s.mu.Unlock()

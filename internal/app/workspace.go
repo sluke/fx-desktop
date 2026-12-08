@@ -36,7 +36,12 @@ type workspaceController struct {
 	// reviewedAt is when the user last opened the review drawer. With the
 	// last commit time it forms the reviewed watermark: changes newer than
 	// both are what the rail raises.
-	reviewedAt time.Time
+	reviewedAt      time.Time
+	unreviewedValid bool
+	unreviewedGit   *GitInfo
+	unreviewedSnap  uint64
+	unreviewedAt    time.Time
+	unreviewedVal   bool
 	// review is the diff the drawer has loaded: the path it belongs to, the
 	// classified lines, what the read cap left out, and why it may be empty.
 	reviewPath string
@@ -172,6 +177,7 @@ func (w *workspaceController) setGitLocked(info *GitInfo, err error) {
 	w.git = info
 	w.gitErr = err
 	w.gitSnap++
+	w.unreviewedValid = false
 	w.reviewStampPath = ""
 	w.reviewStamp = changeStamp{}
 }
@@ -202,6 +208,7 @@ func (w *workspaceController) publishGit(gen uint64, info *GitInfo, err error) b
 // facts that move when the file's diff would. It is compared, never shown.
 type changeStamp struct {
 	base        string
+	repoRoot    string
 	renamedFrom string
 	recreated   bool
 	listed      bool
@@ -218,12 +225,12 @@ func stampFor(git *GitInfo, path string) changeStamp {
 	for _, change := range git.Changes {
 		if change.Path == path {
 			return changeStamp{
-				base: git.Base, renamedFrom: git.RenamedFrom[path], recreated: git.Recreated[path],
+				base: git.Base, repoRoot: git.RepoRoot, renamedFrom: git.RenamedFrom[path], recreated: git.Recreated[path],
 				listed: true, kind: change.Kind, adds: change.Adds, dels: change.Dels, modified: git.Modified[path],
 			}
 		}
 	}
-	return changeStamp{base: git.Base}
+	return changeStamp{base: git.Base, repoRoot: git.RepoRoot}
 }
 
 func (w *workspaceController) stampForLocked(path string) changeStamp {
@@ -338,6 +345,7 @@ func (w *workspaceController) branch() string {
 func (w *workspaceController) markReviewed(now time.Time) {
 	w.mu.Lock()
 	w.reviewedAt = now
+	w.unreviewedValid = false
 	w.mu.Unlock()
 }
 
@@ -347,4 +355,24 @@ func (w *workspaceController) reviewSnapshot() (*GitInfo, time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.git, w.reviewedAt
+}
+
+// reviewSummary returns the cached branch, change count and unreviewed flag
+// for the rail, avoiding an O(changes) scan on every window projection.
+func (w *workspaceController) reviewSummary() (branch string, changes int, unreviewed bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.git == nil {
+		return "", 0, false
+	}
+	branch = w.git.Branch
+	changes = len(w.git.Changes)
+	if !w.unreviewedValid || w.unreviewedGit != w.git || w.unreviewedSnap != w.gitSnap || !w.unreviewedAt.Equal(w.reviewedAt) {
+		w.unreviewedVal = w.git.unreviewed(w.reviewedAt)
+		w.unreviewedGit = w.git
+		w.unreviewedSnap = w.gitSnap
+		w.unreviewedAt = w.reviewedAt
+		w.unreviewedValid = true
+	}
+	return branch, changes, w.unreviewedVal
 }

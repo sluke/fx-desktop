@@ -30,12 +30,18 @@ type viewRefresh struct {
 	mounted atomic.Pointer[mountedView]
 }
 
+const (
+	publishChatBit uint32 = 1 << iota
+	publishShellBit
+)
+
 // A pending post belongs to its own mounting. The native host may discard
 // posts after a window closes, so they cannot gate a replacement window.
 type mountedView struct {
-	context  *ui.Context
-	revision *ui.Signal[uint64]
-	pending  atomic.Bool
+	context      *ui.Context
+	revision     *ui.Signal[uint64]
+	chatRevision *ui.Signal[uint64]
+	pending      atomic.Uint32
 }
 
 func (r *viewRefresh) mount(draw func()) {
@@ -44,7 +50,11 @@ func (r *viewRefresh) mount(draw func()) {
 
 func (r *viewRefresh) bind() func() viewKey {
 	ctx := ui.Current()
-	mount := &mountedView{context: ctx, revision: ui.NewSignal(uint64(0))}
+	mount := &mountedView{
+		context:      ctx,
+		revision:     ui.NewSignal(uint64(0)),
+		chatRevision: ui.NewSignal(uint64(0)),
+	}
 	r.mounted.Store(mount)
 	ui.OnCleanup(func() { r.mounted.CompareAndSwap(mount, nil) })
 	size, bar := ctx.Size(), ctx.TitleBar()
@@ -54,29 +64,51 @@ func (r *viewRefresh) bind() func() viewKey {
 	}
 }
 
-// bindShell registers the mounted revision and returns a key for the native
-// scaffold alone. Call revision to follow application data publishes.
-func (r *viewRefresh) bindShell() (shell func() shellKey, revision func() uint64) {
+// bindShell registers the mounted revisions and returns a key for the native
+// scaffold alone, plus separate shell and chat data revisions so pure streaming
+// deltas repaint the conversation without rebuilding window chrome.
+func (r *viewRefresh) bindShell() (shell func() shellKey, shellRevision func() uint64, chatRevision func() uint64) {
 	ctx := ui.Current()
-	mount := &mountedView{context: ctx, revision: ui.NewSignal(uint64(0))}
+	mount := &mountedView{
+		context:      ctx,
+		revision:     ui.NewSignal(uint64(0)),
+		chatRevision: ui.NewSignal(uint64(0)),
+	}
 	r.mounted.Store(mount)
 	ui.OnCleanup(func() { r.mounted.CompareAndSwap(mount, nil) })
 	bar := ctx.TitleBar()
 	return func() shellKey {
 			t := ctx.Theme()
 			return shellKey{bar.Get(), t.Dark, t.Background}
-		}, mount.revision.Get
+		}, mount.revision.Get, mount.chatRevision.Get
 }
 
 func (r *viewRefresh) publish() {
+	r.schedule(publishShellBit | publishChatBit)
+}
+
+func (r *viewRefresh) publishChat() {
+	r.schedule(publishChatBit)
+}
+
+func (r *viewRefresh) schedule(bits uint32) {
 	mount := r.mounted.Load()
-	if mount == nil || !mount.pending.CompareAndSwap(false, true) {
+	if mount == nil {
+		return
+	}
+	if mount.pending.Or(bits) != 0 {
 		return
 	}
 	mount.context.Post(func() {
-		mount.pending.Store(false)
-		if r.mounted.Load() == mount {
+		mask := mount.pending.Swap(0)
+		if r.mounted.Load() != mount || mask == 0 {
+			return
+		}
+		if mask&publishShellBit != 0 {
 			mount.revision.Update(func(revision uint64) uint64 { return revision + 1 })
+		}
+		if mask&publishChatBit != 0 {
+			mount.chatRevision.Update(func(revision uint64) uint64 { return revision + 1 })
 		}
 	})
 }

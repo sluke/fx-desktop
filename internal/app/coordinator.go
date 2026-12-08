@@ -823,8 +823,12 @@ func (c *Coordinator) openProjectWithFlags(path string, args ...string) {
 		return
 	}
 	if c.prefs.TrackRecentProjects {
-		c.projects.Touch(path)
-		_ = c.projects.Save()
+		c.projects.TouchAsync(path, func(removed bool) {
+			_ = c.projects.Save()
+			if removed && !c.quitting() {
+				mygo.App.WhenReady(c.rebuildRecentMenu)
+			}
+		})
 		c.rebuildRecentMenu()
 	}
 	c.prefs.LastProject = path

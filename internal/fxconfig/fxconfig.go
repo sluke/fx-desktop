@@ -82,10 +82,11 @@ func SetArgs(key, value string) ([]string, error) {
 		return nil, fmt.Errorf("fx config cannot set %s", key)
 	}
 	value = strings.TrimSpace(value)
-	if err := checkValue(field, value); err != nil {
+	canonical, err := checkValue(field, value)
+	if err != nil {
 		return nil, err
 	}
-	return []string{"config", "set", key, value}, nil
+	return []string{"config", "set", key, canonical}, nil
 }
 
 // UnsetArgs validates one preference and returns `config unset` argv.
@@ -111,37 +112,41 @@ func cleanKey(key string) (string, error) {
 	return key, nil
 }
 
-func checkValue(field field, value string) error {
+func checkValue(field field, value string) (string, error) {
 	if value == "" || strings.ContainsAny(value, "\x00\r\n") {
-		return fmt.Errorf("Enter a value")
+		return "", fmt.Errorf("Enter a value")
 	}
 	switch field.kind {
 	case kindBool:
 		if value != "true" && value != "false" {
-			return fmt.Errorf("Enter true or false")
+			return "", fmt.Errorf("Enter true or false")
 		}
 	case kindInt:
+		if strings.HasPrefix(value, "-") || strings.HasPrefix(value, "+") {
+			return "", fmt.Errorf("Enter a whole number")
+		}
 		n, err := strconv.Atoi(value)
 		if err != nil {
-			return fmt.Errorf("Enter a whole number")
+			return "", fmt.Errorf("Enter a whole number")
 		}
 		if field.has && (n < field.min || (field.max != 0 && n > field.max)) {
 			if field.max == 0 {
-				return fmt.Errorf("Enter a value of at least %d", field.min)
+				return "", fmt.Errorf("Enter a value of at least %d", field.min)
 			}
-			return fmt.Errorf("Enter a value from %d to %d", field.min, field.max)
+			return "", fmt.Errorf("Enter a value from %d to %d", field.min, field.max)
 		}
+		return strconv.Itoa(n), nil
 	case kindEnum:
 		for _, item := range field.enum {
 			if value == item {
-				return nil
+				return value, nil
 			}
 		}
-		return fmt.Errorf("Enter one of %s", strings.Join(field.enum, ", "))
+		return "", fmt.Errorf("Enter one of %s", strings.Join(field.enum, ", "))
 	case kindString:
 		if strings.HasPrefix(value, "-") {
-			return fmt.Errorf("Enter a value that does not start with -")
+			return "", fmt.Errorf("Enter a value that does not start with -")
 		}
 	}
-	return nil
+	return value, nil
 }

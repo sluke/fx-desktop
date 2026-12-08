@@ -477,7 +477,7 @@ func (c *Coordinator) admitPastedImage(s *ProjectWindow, conversation uint64, pn
 
 // pickImage asks for image files and attaches what comes back.
 func (c *Coordinator) pickImage(s *ProjectWindow) {
-	if s == nil || s.chat == nil {
+	if s == nil || s.chat == nil || c.quitting() || s.pickingImage {
 		return
 	}
 	parent := s.winSnapshot()
@@ -485,10 +485,12 @@ func (c *Coordinator) pickImage(s *ProjectWindow) {
 	// was opened for, so files chosen here cannot land in a session that
 	// replaced it meanwhile (N1).
 	conversation := s.swap.generation()
+	s.pickingImage = true
 	// A synchronous dialog cannot finish the draw it was opened from, so the
 	// whole interaction is queued (see pickFolder).
 	mygo.App.WhenReady(func() {
-		if parent != nil && parent.IsDestroyed() {
+		defer func() { s.pickingImage = false }()
+		if c.quitting() || (parent != nil && parent.IsDestroyed()) {
 			return
 		}
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -497,7 +499,10 @@ func (c *Coordinator) pickImage(s *ProjectWindow) {
 			Multiple: true,
 			Filters:  []mygo.FileFilter{{Name: "Images", Extensions: imageExtensions}},
 		})
-		if err != nil || len(paths) == 0 {
+		if err != nil || len(paths) == 0 || c.quitting() {
+			return
+		}
+		if w := s.winSnapshot(); w != nil && w.IsDestroyed() {
 			return
 		}
 		c.attachImageFilesFor(s, paths, conversation)

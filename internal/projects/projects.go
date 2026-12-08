@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,20 +68,28 @@ func Load() (*Store, error) {
 // lock, or owns a Store that has not been published yet (a test fixture).
 // It is deliberately not called from List: a frame must not write shared state.
 func (s *Store) normalize() {
-	var out []Entry
-	seen := map[string]bool{}
+	entries := make([]Entry, 0, len(s.entries))
 	for _, e := range s.entries {
-		if e.Path == "" || seen[e.Path] {
+		if strings.TrimSpace(e.Path) == "" {
+			continue
+		}
+		e.Path = filepath.Clean(e.Path)
+		entries = append(entries, e)
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		return entries[i].LastOpened.After(entries[j].LastOpened)
+	})
+	out := make([]Entry, 0, min(len(entries), maxRecent))
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if seen[e.Path] {
 			continue
 		}
 		seen[e.Path] = true
 		out = append(out, e)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].LastOpened.After(out[j].LastOpened)
-	})
-	if len(out) > maxRecent {
-		out = out[:maxRecent]
+		if len(out) >= maxRecent {
+			break
+		}
 	}
 	s.entries = out
 }
@@ -122,11 +131,58 @@ func (s *Store) List() []Entry {
 // when it does not answer in time the entries are matched by their cleaned
 // path alone, which is also how an entry whose folder is gone is matched.
 func (s *Store) Touch(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
 	path = filepath.Clean(path)
 	now := time.Now().UTC()
 	same := s.sameFolder(path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.upsertLocked(path, now, same)
+}
+
+// TouchAsync records path immediately by cleaned spelling without calling
+// os.Stat on the caller's thread, then probes os.SameFile in the background so
+// an unresponsive network volume never stalls the UI thread for identityBudget.
+// When onDone is non-nil it runs on the background goroutine after the probe
+// finishes, reporting whether any alias entry was removed.
+func (s *Store) TouchAsync(path string, onDone func(removed bool)) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	path = filepath.Clean(path)
+	now := time.Now().UTC()
+	s.mu.Lock()
+	s.upsertLocked(path, now, nil)
+	s.mu.Unlock()
+
+	go func() {
+		same := s.sameFolder(path)
+		removed := false
+		if len(same) > 0 {
+			s.mu.Lock()
+			var kept []Entry
+			for _, e := range s.entries {
+				if filepath.Clean(e.Path) != path && same[e.Path] && !e.LastOpened.After(now) {
+					removed = true
+					continue
+				}
+				kept = append(kept, e)
+			}
+			if removed {
+				s.entries = kept
+				s.normalize()
+			}
+			s.mu.Unlock()
+		}
+		if onDone != nil {
+			onDone(removed)
+		}
+	}()
+}
+
+func (s *Store) upsertLocked(path string, now time.Time, same map[string]bool) {
 	var rest []Entry
 	for _, e := range s.entries {
 		if filepath.Clean(e.Path) != path && !same[e.Path] {

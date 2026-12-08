@@ -438,9 +438,11 @@ func (c *Coordinator) reloadFiles(s *ProjectWindow, toggleSort bool) {
 	}
 	s.workspace.mu.Lock()
 	byModified := false
+	var prevRev uint64
 	var expanded []string
 	if s.workspace.files != nil {
 		byModified = s.workspace.files.byModified
+		prevRev = s.workspace.files.revision
 		expanded = make([]string, 0, len(s.workspace.files.expanded))
 		for dir := range s.workspace.files.expanded {
 			expanded = append(expanded, dir)
@@ -450,6 +452,7 @@ func (c *Coordinator) reloadFiles(s *ProjectWindow, toggleSort bool) {
 	s.workspace.retireFileReads()
 	s.workspace.mu.Lock()
 	fb := newFileBrowser()
+	fb.revision = prevRev + 1
 	fb.byModified = byModified != toggleSort
 	for _, dir := range expanded {
 		fb.expanded[dir] = true

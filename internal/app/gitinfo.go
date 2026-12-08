@@ -16,10 +16,11 @@ import (
 // GitInfo is the working-tree state of a project, read from git. Changes is
 // capped so a huge repository cannot flood the rail.
 type GitInfo struct {
-	Branch  string
-	Changes []workspace.Change
-	Base    string
-	totals  *workspace.ChangeTotals
+	Branch   string
+	Changes  []workspace.Change
+	Base     string
+	RepoRoot string
+	totals   *workspace.ChangeTotals
 	// Recreated names paths that are deleted in the index and exist again
 	// in the work tree. Those paths need a diff against their base entry.
 	Recreated   map[string]bool
@@ -170,7 +171,7 @@ func gitInfoWithin(ctx context.Context, dir string, statusBudget, countsBudget i
 	if err != nil {
 		return nil, err
 	}
-	info := &GitInfo{Base: base, totals: &workspace.ChangeTotals{}}
+	info := &GitInfo{Base: base, RepoRoot: root, totals: &workspace.ChangeTotals{}}
 	// -z makes git emit each path as bytes instead of C-quoting it, and
 	// separates the two paths of a rename with its own NUL. Quoted output
 	// would name a file that does not exist (" leading", "quote\"x") and a
@@ -335,9 +336,13 @@ func gitFileDiffFrom(ctx context.Context, dir, path string, target changeStamp) 
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	root, err := gitRepoRoot(ctx, dir)
-	if err != nil {
-		return nil, 0, false, err
+	root := target.repoRoot
+	var err error
+	if root == "" {
+		root, err = gitRepoRoot(ctx, dir)
+		if err != nil {
+			return nil, 0, false, err
+		}
 	}
 	base := target.base
 	if base == "" {
@@ -404,18 +409,17 @@ func gitIsUntracked(ctx context.Context, dir, path string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	cmd := exec.CommandContext(ctx, "git", "ls-files", "--error-unmatch", "--", gitLiteralPathspec(path))
-	cmd.Dir = dir
-	err := cmd.Run()
-	if err == nil {
+	cmd := gitReadCommand(ctx, dir, "ls-files", "--error-unmatch", "--", gitLiteralPathspec(path))
+	res := gitReadOutput(ctx, cmd, 64<<10)
+	if res.err == nil {
 		return false, nil
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
 	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-		return false, err
+	if !errors.As(res.err, &exitErr) || exitErr.ExitCode() != 1 {
+		return false, res.err
 	}
 	if _, statErr := os.Lstat(filepath.Join(dir, path)); statErr != nil {
 		return false, nil

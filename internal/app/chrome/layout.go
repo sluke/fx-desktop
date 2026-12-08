@@ -77,7 +77,7 @@ type ShellState struct {
 	SidebarWidth     float32
 	PaletteOpen      bool
 	paletteOpen      *ui.Signal[bool]
-	refresh          func()
+	redraw           *ui.Signal[uint64]
 	PaletteQuery     string
 	// PaletteHighlight is the row the arrows are on, as an index into the
 	// rows the query leaves; -1 is none, which is where a palette that has
@@ -153,8 +153,8 @@ func DefaultShell() ShellState {
 // key, the menu, the title bar's magnifier — comes through here, or one of them
 // reopens onto the last search and filters the list before a key is pressed.
 func (sh *ShellState) requestRefresh() {
-	if sh.refresh != nil {
-		sh.refresh()
+	if sh.redraw != nil {
+		sh.redraw.Update(func(revision uint64) uint64 { return revision + 1 })
 	}
 }
 
@@ -512,10 +512,12 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 		}
 	})
 	redraw := ui.NewSignal(uint64(0))
-	sh.refresh = func() {
-		redraw.Update(func(revision uint64) uint64 { return revision + 1 })
-	}
-	ui.OnCleanup(func() { sh.refresh = nil })
+	sh.redraw = redraw
+	ui.OnCleanup(func() {
+		if sh.redraw == redraw {
+			sh.redraw = nil
+		}
+	})
 	read := func() Host {
 		redraw.Get()
 		h := snapshot()
@@ -536,9 +538,21 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 		}, func(titleBarKey) {
 			titleBar(read(), colors(), sh)
 		})
-		ui.Show(func() bool {
-			return !showConsole() || !sh.ConsoleExpanded
-		}, func() {
+		ui.Column().Style(
+			style.Width(style.Fill), style.MinHeight(0),
+			style.Grow(func() float32 {
+				if showConsole() && sh.ConsoleExpanded {
+					return 0
+				}
+				return 1
+			}),
+			style.Dynamic(func() style.Attr {
+				if showConsole() && sh.ConsoleExpanded {
+					return style.Of(style.Height(0), style.MaxHeight(0), style.Overflow(style.Clip))
+				}
+				return style.Height(style.Auto)
+			}),
+		).Children(func() {
 			frameBodyFrom(read, colors, sh, theme, redraw.Get)
 		})
 		ui.Show(showConsole, func() { consoleDrawerFrom(read, colors, sh) })
@@ -552,7 +566,7 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 		commandPalette(read, sh, colors)
 	})
 	ui.DynamicOn(func() string {
-		return askDialogDynamicKey(read(), sh, ctx.Size().Get().Height, theme())
+		return askDialogDynamicKey(read(), sh, theme())
 	}, func(key string) {
 		if key == "closed" {
 			return
@@ -560,22 +574,21 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 		askDialog(read(), sh, colors())
 	})
 	ui.DynamicOn(func() string {
-		sz := ctx.Size().Get()
-		return managementDialogDynamicKey(read(), sh, sz.Width, sz.Height, theme())
+		return managementDialogDynamicKey(read(), sh, theme())
 	}, func(key string) {
 		if key == "closed" {
 			return
 		}
-		managementDialog(&sh.Tools, read().Management, colors())
+		managementDialog(&sh.Tools, read().Management, colors(), sh.requestRefresh)
 	})
 	ui.DynamicOn(func() string {
-		return historyDialogDynamicKey(read(), sh, ctx.Size().Get().Height, theme())
+		return historyDialogDynamicKey(read(), sh, theme())
 	}, func(key string) {
 		if key == "closed" {
 			sh.History.releaseRows()
 			return
 		}
-		historyDialog(&sh.History, read().History, colors())
+		historyDialog(&sh.History, func() HistoryHost { return read().History }, colors(), sh.requestRefresh)
 	})
 }
 
@@ -645,17 +658,17 @@ func statusBarDynamicKey(h Host, theme themeKey) string {
 	return b.String()
 }
 
-func askDialogDynamicKey(h Host, sh *ShellState, height float32, theme themeKey) string {
+func askDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
 	if !sh.AskOpen || (h.Actions.AskAdvanced == nil && h.Actions.Ask == nil) {
 		return "closed"
 	}
-	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%s\x1e%s\x1e%s\x1e%t\x1e%t\x1e%d",
+	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%s\x1e%s\x1e%s\x1e%d\x1e%t\x1e%t",
 		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
-		sh.AskBusy, sh.AskProblem, sh.AskOutput, sh.AskMeta,
-		h.Actions.AskAdvanced != nil, h.Actions.Ask != nil, int(height))
+		sh.AskBusy, sh.AskProblem, sh.AskOutput, sh.AskMeta, len(sh.AskAgents),
+		h.Actions.AskAdvanced != nil, h.Actions.Ask != nil)
 }
 
-func managementDialogDynamicKey(h Host, sh *ShellState, width, height float32, theme themeKey) string {
+func managementDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
 	if !sh.Tools.Open || h.Actions.ManageWorkspace == nil {
 		return "closed"
 	}
@@ -668,7 +681,7 @@ func managementDialogDynamicKey(h Host, sh *ShellState, width, height float32, t
 	if t.SessionView != nil {
 		sessKey = fmt.Sprintf("%s:%s:%d:%d", t.SessionView.ID, t.SessionView.Updated, t.SessionView.HistoryLen, len(t.SessionView.Turns))
 	}
-	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%s\x1e%s\x1e%d\x1e%s\x1e%s\x1e%d:%d:%s\x1e%t:%v:%s\x1e%d:%s\x1e%d:%s:%s:%d\x1e%s:%s\x1e%d:%s\x1e%d\x1e%d:%s\x1e%d:%s\x1e%s\x1e%t:%t:%t:%t\x1e%d:%d",
+	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%s\x1e%s\x1e%d\x1e%s\x1e%s\x1e%d:%d:%s\x1e%t:%v:%s\x1e%d:%s\x1e%d:%s:%s:%d\x1e%s:%s\x1e%s:%s\x1e%d:%s\x1e%d\x1e%d:%s\x1e%d:%s\x1e%s\x1e%d:%t:%s:%s\x1e%t:%t:%t:%t:%t",
 		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
 		t.Busy, t.Page, t.Project, t.Generation, t.Output, t.Completion,
 		len(t.Details), len(t.Doctor), t.Credits,
@@ -676,32 +689,22 @@ func managementDialogDynamicKey(h Host, sh *ShellState, width, height float32, t
 		len(t.Models), t.ModelsProblem,
 		len(t.MCPServers), t.MCPProblem, mcpName, mcpTools,
 		sessKey, t.SessionProblem,
+		t.ForkID, t.ForkWorkspace,
 		len(t.Live), t.LiveProblem,
 		len(t.Profiles),
 		len(t.AllowRules), t.AllowProblem,
 		len(t.Skills), t.SkillProblem,
 		t.Directory,
-		h.Management.Run != nil, h.Management.Allowlist != nil, h.Management.PickDirectory != nil, h.Management.Resume != nil,
-		int(width), int(height))
+		t.GitHub.Generation, t.GitHub.Busy, t.GitHub.Problem, t.GitHub.Output,
+		h.Management.Run != nil, h.Management.Allowlist != nil, h.Management.PickDirectory != nil, h.Management.Resume != nil, h.Management.OpenPath != nil)
 }
 
-func historyDialogDynamicKey(h Host, sh *ShellState, height float32, theme themeKey) string {
+func historyDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
 	if !sh.History.Open || h.Actions.OpenHistory == nil {
 		return "closed"
 	}
-	hs := &sh.History
-	firstID, lastID := "", ""
-	var firstAt, lastAt int64
-	if n := len(hs.Entries); n > 0 {
-		firstID, firstAt = hs.Entries[0].ID, hs.Entries[0].UpdatedAtMS
-		lastID, lastAt = hs.Entries[n-1].ID, hs.Entries[n-1].UpdatedAtMS
-	}
-	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t:%t\x1e%s\x1e%t\x1e%d:%d:%t\x1e%s\x1e%s\x1e%d:%s:%d:%s:%d\x1e%s:%d\x1e%t\x1e%d",
-		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
-		hs.Busy, hs.Deleting, hs.Query, hs.All, hs.Generation, hs.Scanned, hs.HasMore(),
-		hs.Problem, hs.ResumeProblem,
-		len(hs.Entries), firstID, firstAt, lastID, lastAt,
-		h.History.ActiveID, len(h.History.Live), h.History.Run != nil, int(height))
+	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d",
+		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A)
 }
 
 func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, theme func() themeKey, shellRedraw func() uint64) {
@@ -709,7 +712,7 @@ func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, them
 		shellRedraw()
 		h := read()
 		return frameLayoutKey{
-			centerOnly: h.CenterOnly, sidebarOpen: sh.SidebarOpen,
+			centerOnly: h.CenterOnly, conversation: h.Conversation, sidebarOpen: sh.SidebarOpen,
 			theme: theme(),
 		}
 	}, func(frameLayoutKey) {
@@ -718,9 +721,10 @@ func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, them
 }
 
 type frameLayoutKey struct {
-	centerOnly  bool
-	sidebarOpen bool
-	theme       themeKey
+	centerOnly   bool
+	conversation bool
+	sidebarOpen  bool
+	theme        themeKey
 }
 
 func frameBody(host func() Host, p Palette, sh *ShellState) {
@@ -755,9 +759,7 @@ func frameBody(host func() Host, p Palette, sh *ShellState) {
 			ui.Show(func() bool {
 				return inspectorWidth(size.Get().Width, host(), sh) > 0
 			}, func() {
-				ui.DynamicOn(func() string { return filesPanelDynamicKey(host()) }, func(string) {
-					inspectorPanel(host, sh, p)
-				})
+				inspectorPanel(host, sh, p)
 			})
 		})
 	}
@@ -968,11 +970,13 @@ func mainPanel(host func() Host, p Palette) {
 			})
 			return
 		}
-		sessionBar(host(), p)
+		ui.DynamicOn(func() SessionBar { return host().SessionBar }, func(sb SessionBar) {
+			sessionBar(sb, p)
+		})
 
 		ui.Box().Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Padding(terminalInset, Space10), style.Background(p.TermBG)).Children(func() {
-			ui.Dynamic(func() {
-				if host().Main != nil {
+			ui.DynamicOn(func() bool { return host().Main != nil }, func(hasMain bool) {
+				if hasMain && host().Main != nil {
 					host().Main()
 				} else {
 
@@ -981,7 +985,7 @@ func mainPanel(host func() Host, p Palette) {
 			})
 		})
 		ui.Show(func() bool { return host().Agent.Status != "" }, func() {
-			ui.Dynamic(func() { agentBar(host().Agent, p) })
+			ui.DynamicOn(func() Agent { return host().Agent }, func(a Agent) { agentBar(a, p) })
 		})
 	})
 }
@@ -991,8 +995,7 @@ func mainPanel(host func() Host, p Palette) {
 // is already in the title bar and the new-session action already sits
 // there too. When there is nothing contextual to say (no branch, nothing
 // running) the strip is not drawn at all.
-func sessionBar(h Host, p Palette) {
-	sb := h.SessionBar
+func sessionBar(sb SessionBar, p Palette) {
 	if sb.Branch == "" && !sb.Running {
 		return
 	}
@@ -1335,8 +1338,17 @@ func sheetWithHeight(open *bool, p Palette, label string, panelHeight float32, c
 }
 
 func sheetWithSignal(open *bool, p Palette, label string, panelHeight float32, content func(*ui.Signal[bool])) {
+	sheetWithClose(open, p, label, panelHeight, nil, content)
+}
+
+func sheetWithClose(open *bool, p Palette, label string, panelHeight float32, onClose func(), content func(*ui.Signal[bool])) {
 	visible := ui.NewSignal(*open)
-	ui.Watch(visible.Get, func(value, _ bool) { *open = value })
+	ui.Watch(visible.Get, func(value, previous bool) {
+		*open = value
+		if !value && previous && onClose != nil {
+			onClose()
+		}
+	})
 	drawSheet(visible, func() Palette { return p }, label, panelHeight, content)
 }
 
@@ -1351,7 +1363,9 @@ func drawSheet(visible *ui.Signal[bool], colors func() Palette, label string, pa
 			style.Width(func() float32 { return min(float32(contentMaxWidth), size.Get().Width-48) }),
 			style.MaxHeight(func() float32 { return size.Get().Height - 48 }),
 		)
-		if panelHeight > 0 {
+		if panelHeight < 0 {
+			panel.Style(style.Height(func() float32 { return size.Get().Height - 48 }))
+		} else if panelHeight > 0 {
 			panel.Style(style.Height(func() float32 { return min(panelHeight, size.Get().Height-48) }))
 		}
 		content(visible)
@@ -1448,11 +1462,28 @@ func paletteRows(h Host, query, prefix string, cmds []Command) []paletteRow {
 // of choices comes from — a combobox — shows its choices in a popup of its
 // own, sized to its anchor and hung over the window. A command palette is one
 // surface with a list in it, so the shell does the four keys itself.
+func paletteGroupsEqual(a, b []paletteGroup) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Title != b[i].Title || len(a[i].Rows) != len(b[i].Rows) {
+			return false
+		}
+		for j := range a[i].Rows {
+			if a[i].Rows[j] != b[i].Rows[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func commandPalette(read func() Host, sh *ShellState, colors func() Palette) {
 	windowSize := ui.Current().Size()
 	query := ui.NewSignal(sh.PaletteQuery)
 	highlight := ui.NewSignal(sh.PaletteHighlight)
-	groups := ui.NewMemoFunc(func() []paletteGroup { return paletteGroupRows(read(), query.Get()) }, nil)
+	groups := ui.NewMemoFunc(func() []paletteGroup { return paletteGroupRows(read(), query.Get()) }, paletteGroupsEqual)
 	count := ui.NewMemo(func() int { return paletteCount(groups.Get()) })
 	visibleRows := make(map[int]ui.Element)
 	setHighlight := func(i int, reveal bool) {
@@ -1522,7 +1553,11 @@ func commandPalette(read func() Host, sh *ShellState, colors func() Palette) {
 											}
 										})
 									visibleRows[i] = item
-									ui.OnCleanup(func() { delete(visibleRows, i) })
+									ui.OnCleanup(func() {
+										if visibleRows[i] == item {
+											delete(visibleRows, i)
+										}
+									})
 									stateSurfaceWhen(item, p, func() bool { return i == highlight.Get() })
 									item.Children(func() {
 										ui.Icon(row.Icon).Style(style.FontSize(IconLarge), style.TextColor(func() style.Color {
@@ -1633,9 +1668,7 @@ func paletteAction(a Actions, id string) func() {
 // request out of a terminal: the result is parsed from --json and shown here,
 // while the prompt and the console stay available for the main conversation.
 func askDialog(h Host, sh *ShellState, p Palette) {
-	c := ui.Current()
-
-	height := c.Size().Get().Height
+	size := ui.Current().Size()
 	if sh.AskAccess == "" {
 		sh.AskAccess = "auto"
 	}
@@ -1645,7 +1678,7 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 	if sh.AskUltra == "" {
 		sh.AskUltra = "default"
 	}
-	sheetWithSignal(&sh.AskOpen, p, "Quick ask", 0, func(open *ui.Signal[bool]) {
+	sheetWithClose(&sh.AskOpen, p, "Quick ask", 0, sh.requestRefresh, func(open *ui.Signal[bool]) {
 
 		ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentMaxWidth), style.Background(p.Window), style.Radius(sheetRadius)).
 			Children(func() {
@@ -1657,7 +1690,9 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 						sheetTitle("Quick ask", p.InkStrong)
 					})
 
-				ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(min(float32(430), max(float32(120), height-230)))).Children(func() {
+				ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(func() float32 {
+					return min(float32(430), max(float32(120), size.Get().Height-230))
+				})).Children(func() {
 					ui.Column().Style(style.Width(style.Fill), style.Padding(Space6, panelPad, Space4, panelPad), style.Gap(Space4)).Children(func() {
 						field := func(label string, build func()) {
 							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
@@ -1798,10 +1833,12 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 						}
 
 						if len(sh.AskAgents) > 0 {
+							agentsOpen := ui.NewSignal(sh.AskAgentsOpen)
+							ui.Watch(agentsOpen.Get, func(value, _ bool) { sh.AskAgentsOpen = value })
 							ui.Button(fmt.Sprintf("Subagent usage (%d)", len(sh.AskAgents))).Style(style.FontSize(TypeControl)).OnClick(func() {
-								sh.AskAgentsOpen = !sh.AskAgentsOpen
+								agentsOpen.Set(!agentsOpen.Peek())
 							})
-							if sh.AskAgentsOpen {
+							ui.Show(agentsOpen.Get, func() {
 								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(180)).Children(func() {
 									ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
 										for _, agent := range sh.AskAgents {
@@ -1810,7 +1847,7 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 										}
 									})
 								})
-							}
+							})
 						}
 					})
 				})
@@ -1832,6 +1869,9 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 
 					ui.PrimaryButton("Run").Style(style.Background(p.Ink), style.Padding(Space3, Space7)).Disabled(sh.AskBusy).
 						OnClick(func() {
+							if sh.AskBusy {
+								return
+							}
 							prompt := strings.TrimSpace(sh.AskPrompt)
 							if prompt == "" {
 								return
@@ -1843,6 +1883,7 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 								sh.AskMeta = ""
 								sh.AskAgents = nil
 								sh.AskAgentsOpen = false
+								sh.requestRefresh()
 								h.Actions.AskAdvanced(AskRequest{
 									Prompt: prompt, Model: sh.AskModel, Effort: sh.AskEffort,
 									Access: sh.AskAccess, Fast: sh.AskFast, Ultra: sh.AskUltra,

@@ -567,6 +567,9 @@ func allowlistCategoryLabel(category string) (kind, label string) {
 }
 
 func (c *Coordinator) runAllowlist(s *ProjectWindow, action, scope, kind, key, pattern string) {
+	if c.quitting() {
+		return
+	}
 	state := &s.shell.Tools
 	if state.Busy {
 		return
@@ -589,29 +592,40 @@ func (c *Coordinator) runAllowlist(s *ProjectWindow, action, scope, kind, key, p
 				message = "Reset every persistent allow rule for this workspace? User rules and other workspaces are not touched."
 			}
 		}
+		state.Busy = true
 		result, dialogErr := mygo.Dialog.Message(mygo.MessageOptions{
 			Parent: s.winSnapshot(), Type: mygo.MessageWarning, Title: "Change fx allow rules",
 			Message: message, Buttons: []string{"Cancel", "Continue"}, DefaultButton: 0, CancelButton: 0,
 		})
-		if dialogErr != nil || result.Button != 1 {
+		if dialogErr != nil || result.Button != 1 || c.quitting() {
+			state.Busy = false
+			return
+		}
+		if w := s.winSnapshot(); w != nil && w.IsDestroyed() {
+			state.Busy = false
 			return
 		}
 	}
 	state.Generation++
 	generation := state.Generation
 	state.Busy = true
+	mutating := action != "load"
+	if mutating {
+		s.toolsJob = true
+	}
 	state.AllowProblem = ""
 	s.invalidate()
 	workspace := s.project
 	go func() {
 		var applyErr error
-		if action == "load" {
-			// no mutation
-		} else {
+		if mutating {
 			applyErr = allowlistApplyAt(path, workspace, action, scope, kind, key, pattern)
 		}
 		rules, loadErr := allowlistRulesAt(path, workspace)
-		mygo.App.WhenReady(func() {
+		s.dispatch(func() {
+			if mutating {
+				s.toolsJob = false
+			}
 			if s.shell.Tools.Generation != generation || !s.shell.Tools.Open {
 				return
 			}
@@ -624,7 +638,7 @@ func (c *Coordinator) runAllowlist(s *ProjectWindow, action, scope, kind, key, p
 				state.AllowProblem = loadErr.Error()
 			}
 			s.invalidate()
-			if applyErr == nil && action != "load" {
+			if applyErr == nil && mutating {
 				go s.refreshFxInfo()
 			}
 		})

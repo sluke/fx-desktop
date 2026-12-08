@@ -165,11 +165,21 @@ func scanLinesBudget(s string, maxBytes, maxLines int) ([]string, bool) {
 	}
 }
 
-// validUTF8Prefix cuts a byte slice back to a complete rune. A budget is in
-// bytes, but emitting half a character is not a shorter line.
+// validUTF8Prefix trims an incomplete trailing UTF-8 sequence left when a byte
+// budget splits a multi-byte rune. It inspects at most 4 trailing bytes in O(1)
+// time and leaves invalid bytes earlier in the string untouched.
 func validUTF8Prefix(s string) string {
-	for i := 0; i < utf8.UTFMax-1 && len(s) > 0 && !utf8.ValidString(s); i++ {
-		s = s[:len(s)-1]
+	n := len(s)
+	if n == 0 {
+		return s
+	}
+	start := n - 1
+	for start > 0 && n-start < utf8.UTFMax && (s[start]&0xc0) == 0x80 {
+		start--
+	}
+	r, size := utf8.DecodeRuneInString(s[start:])
+	if r == utf8.RuneError && size == 1 && !utf8.FullRuneInString(s[start:]) {
+		return s[:start]
 	}
 	return s
 }

@@ -2,7 +2,6 @@ package app
 
 import (
 	"path/filepath"
-	"time"
 
 	"fx-desktop/internal/app/chrome"
 )
@@ -59,27 +58,15 @@ func (s *ProjectWindow) railID() string {
 // timestamp the chat snapshot does not carry yet; the sort stays deterministic
 // in the meantime because workspace and title break the remaining ties.
 func (s *ProjectWindow) summary() chrome.SessionSummary {
-	var (
-		branch     string
-		changes    int
-		exited     bool
-		approval   bool
-		git        *GitInfo
-		reviewedAt time.Time
-	)
-	git, reviewedAt = s.workspace.reviewSnapshot()
-	if git != nil {
-		branch = git.Branch
-		changes = len(git.Changes)
-	}
+	branch, changes, unreviewed := s.workspace.reviewSummary()
 	s.mu.Lock()
-	exited = s.exited
-	approval = s.attention
+	exited := s.exited
+	approval := s.attention
 	s.mu.Unlock()
 	// A change is "reviewed" when it is older than both the last commit and
 	// the last time the drawer was opened (§5, §12.0). Without that, every
 	// session with an old uncommitted edit would claim to await review.
-	reviewed := !git.unreviewed(reviewedAt)
+	reviewed := !unreviewed
 
 	in := attentionInput{
 		chat:     s.chat != nil,

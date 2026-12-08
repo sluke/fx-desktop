@@ -28,6 +28,12 @@ import (
 const maxVersionBytes = 8 << 10
 
 const (
+	maxReleaseJSONBytes     = 4 << 20
+	maxArchiveBytes         = 256 << 20
+	maxExtractedBinaryBytes = 512 << 20
+)
+
+const (
 	githubLatestAPI = "https://api.github.com/repos/vercel-labs/fx/releases/latest"
 	installDirName  = ".local/bin"
 )
@@ -135,6 +141,13 @@ func VersionContext(parent context.Context, fxPath string) (string, error) {
 	out, err := query("--version")
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) || errors.Is(err, cmdlimit.ErrTooLarge) {
+			return "", err
+		}
+		// Only fall back to `fx help` when fx itself ran and rejected --version
+		// with a positive exit code. Spawn failures (missing binary, bad exec
+		// format, killed by signal) must not spawn a second failing process.
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() <= 0 {
 			return "", err
 		}
 		// Some builds only expose version via help.
@@ -259,8 +272,15 @@ func Install(ctx context.Context) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("GitHub API: %s", resp.Status)
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseJSONBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(body) > maxReleaseJSONBytes {
+		return "", fmt.Errorf("GitHub API response exceeds %d bytes", maxReleaseJSONBytes)
+	}
 	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+	if err := json.Unmarshal(body, &rel); err != nil {
 		return "", err
 	}
 	var downloadURL string
@@ -312,10 +332,16 @@ func downloadArchive(ctx context.Context, downloadURL, target string) (string, e
 		return "", err
 	}
 	tmpPath := tmp.Name()
-	if _, err := io.Copy(tmp, resp.Body); err != nil {
+	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxArchiveBytes+1))
+	if err != nil {
 		tmp.Close()
 		os.Remove(tmpPath)
 		return "", err
+	}
+	if written > maxArchiveBytes {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return "", fmt.Errorf("download exceeds %d bytes", maxArchiveBytes)
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpPath)
@@ -433,6 +459,9 @@ func extractFxBinary(archivePath, dest string) error {
 		if name != "fx" {
 			continue
 		}
+		if hdr.Size < 0 || hdr.Size > maxExtractedBinaryBytes {
+			return fmt.Errorf("extract fx: member size %d exceeds limit %d", hdr.Size, maxExtractedBinaryBytes)
+		}
 		out, err := os.CreateTemp(filepath.Dir(dest), ".fx-extract-*")
 		if err != nil {
 			return err
@@ -441,19 +470,43 @@ func extractFxBinary(archivePath, dest string) error {
 		defer os.Remove(outPath)
 		// io.Copy reports the error when the member ends before the size
 		// the header promised, so a short payload is never installed.
-		written, err := io.Copy(out, tr)
+		written, err := io.Copy(out, io.LimitReader(tr, maxExtractedBinaryBytes+1))
 		if err != nil {
 			out.Close()
 			return fmt.Errorf("extract fx: %w", err)
+		}
+		if written > maxExtractedBinaryBytes {
+			out.Close()
+			return fmt.Errorf("extract fx: member exceeds %d bytes", maxExtractedBinaryBytes)
 		}
 		if written != hdr.Size {
 			out.Close()
 			return fmt.Errorf("extract fx: got %d bytes, want %d", written, hdr.Size)
 		}
-		if err := out.Close(); err != nil {
+		// Drain the remaining gzip stream to EOF and verify gzip trailer
+		// (CRC32 + ISIZE) before replacing the installed binary.
+		drained, err := io.Copy(io.Discard, io.LimitReader(gz, maxExtractedBinaryBytes+1))
+		if err != nil {
+			out.Close()
+			return fmt.Errorf("extract fx: verify archive: %w", err)
+		}
+		if drained > maxExtractedBinaryBytes {
+			out.Close()
+			return fmt.Errorf("extract fx: trailing archive data exceeds %d bytes", maxExtractedBinaryBytes)
+		}
+		if err := gz.Close(); err != nil {
+			out.Close()
+			return fmt.Errorf("extract fx: verify archive: %w", err)
+		}
+		if err := out.Chmod(0o755); err != nil {
+			out.Close()
 			return err
 		}
-		if err := os.Chmod(outPath, 0o755); err != nil {
+		if err := out.Sync(); err != nil {
+			out.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
 			return err
 		}
 		// Rename over the target: the swap is atomic on the same
@@ -478,11 +531,13 @@ func Upgrade(ctx context.Context, fxPath string) error {
 // ReleaseAssetName exposes the expected tarball name (for tests).
 func ReleaseAssetName() (string, error) { return platformAsset() }
 
+var defaultInstallHTTPClient = &http.Client{Timeout: DefaultHTTPTimeout}
+
 func installDo(req *http.Request) (*http.Response, error) {
 	if installHTTPClient != nil {
 		return installHTTPClient.Do(req)
 	}
-	return http.DefaultClient.Do(req)
+	return defaultInstallHTTPClient.Do(req)
 }
 
 // DefaultHTTPTimeout for install operations.

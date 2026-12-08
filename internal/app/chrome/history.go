@@ -180,27 +180,23 @@ func historyDeleteTip(live bool) string {
 	return "Delete saved session"
 }
 
-func historyDialog(state *HistoryState, h HistoryHost, p Palette) {
-	c := ui.Current()
-
-	height := c.Size().Get().Height
+func historyDialog(state *HistoryState, readHistory func() HistoryHost, p Palette, onClose func()) {
+	size := ui.Current().Size()
 	run := func(action string) {
-		if h.Run != nil {
-			h.Run(action)
+		if fn := readHistory().Run; fn != nil {
+			fn(action)
 		}
 	}
-	now := h.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-	rows := state.rowsFor(now)
 	open := ui.NewSignal(state.Open)
 	ui.Watch(open.Get, func(value, previous bool) {
 		state.Open = value
 		if !value && previous {
 			state.releaseRows()
-			if h.Close != nil {
-				h.Close()
+			if fn := readHistory().Close; fn != nil {
+				fn()
+			}
+			if onClose != nil {
+				onClose()
 			}
 		}
 	})
@@ -213,60 +209,112 @@ func historyDialog(state *HistoryState, h HistoryHost, p Palette) {
 				ui.Button("Close").Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted)).OnClick(func() { open.Set(false) })
 			})
 			ui.Column().Style(s.Width(s.Fill), s.Padding(Space0, Space7, Space5, Space7), s.Gap(Space4)).Children(func() {
+				querySig := bindFormValue(&state.DraftQuery)
+				ui.Watch(func() string {
+					readHistory()
+					return state.DraftQuery
+				}, func(model, _ string) {
+					if querySig.Peek() != model {
+						querySig.Set(model)
+					}
+				})
 				ui.Row().Style(s.Width(s.Fill), s.Gap(Space3)).Children(func() {
 
-					ui.TextInput(bindFormValue(&state.DraftQuery)).Placeholder("Search titles…").OnSubmit(func() { run("search") }).Label("Search history titles").Style(s.FontSize(TypeInput), s.Grow(1), s.MinWidth(0))
-					ui.Button("Search").Style(s.FontSize(TypeControl)).Disabled(h.Run == nil).OnClick(func() { run("search") })
+					ui.TextInput(querySig).Placeholder("Search titles…").OnSubmit(func() { run("search") }).Label("Search history titles").Style(s.FontSize(TypeInput), s.Grow(1), s.MinWidth(0))
+					ui.Button("Search").Style(s.FontSize(TypeControl)).Disabled(func() bool { return readHistory().Run == nil }).OnClick(func() { run("search") })
 
-					if strings.TrimSpace(state.DraftQuery) != "" || state.Query != "" {
-						ui.Button("Clear").Label("Clear history search").Style(s.FontSize(TypeControl)).OnClick(func() { state.DraftQuery = ""; run("search") })
-					}
+					ui.Show(func() bool {
+						readHistory()
+						return strings.TrimSpace(querySig.Get()) != "" || state.Query != ""
+					}, func() {
+						ui.Button("Clear").Label("Clear history search").Style(s.FontSize(TypeControl)).OnClick(func() {
+							state.DraftQuery = ""
+							querySig.Set("")
+							run("search")
+						})
+					})
 				})
 				ui.RadioGroup(func() {
 					choiceAll := bindFormValue(&state.All)
+					ui.Watch(func() bool {
+						readHistory()
+						return state.All
+					}, func(model, _ bool) {
+						if choiceAll.Peek() != model {
+							choiceAll.Set(model)
+						}
+					})
 
-					ui.Radio(choiceAll, false, "This workspace").Style(s.FontSize(TypeControl)).OnChange(func() { run("search") })
+					ui.Radio(choiceAll, false, "This workspace").Style(s.FontSize(TypeControl)).OnChange(func() {
+						state.All = choiceAll.Peek()
+						run("search")
+					})
 
-					ui.Radio(choiceAll, true, "All workspaces").Style(s.FontSize(TypeControl)).OnChange(func() { run("search") })
+					ui.Radio(choiceAll, true, "All workspaces").Style(s.FontSize(TypeControl)).OnChange(func() {
+						state.All = choiceAll.Peek()
+						run("search")
+					})
 				}).Style(s.Direction(s.Horizontal), s.Gap(Space9)).Label("History scope")
-				text := fmt.Sprintf("%d sessions loaded", len(state.Entries))
-				if len(state.Entries) == 1 {
-					text = "1 session loaded"
-				}
-				if state.Query != "" {
-					text = fmt.Sprintf("%d matches · %d sessions searched", len(state.Entries), state.Scanned)
+
+				mono(ui.Text(func() string {
+					readHistory()
+					text := fmt.Sprintf("%d sessions loaded", len(state.Entries))
 					if len(state.Entries) == 1 {
-						text = fmt.Sprintf("1 match · %d sessions searched", state.Scanned)
+						text = "1 session loaded"
 					}
-				}
-				if state.Busy {
-					text += " · Loading…"
-				}
-				if state.Deleting {
-					text += " · Deleting…"
-				}
+					if state.Query != "" {
+						text = fmt.Sprintf("%d matches · %d sessions searched", len(state.Entries), state.Scanned)
+						if len(state.Entries) == 1 {
+							text = fmt.Sprintf("1 match · %d sessions searched", state.Scanned)
+						}
+					}
+					if state.Busy {
+						text += " · Loading…"
+					}
+					if state.Deleting {
+						text += " · Deleting…"
+					}
+					return text
+				})).Style(s.FontSize(TypeBadge), s.TextColor(p.InkMuted))
 
-				mono(ui.Text(text)).Style(s.FontSize(TypeBadge), s.TextColor(p.InkMuted))
+				ui.Show(func() bool { readHistory(); return state.Problem != "" }, func() {
+					ui.Text(func() string { readHistory(); return state.Problem }).Style(s.FontSize(TypeControl), s.TextColor(p.Danger))
+				})
 
-				if state.Problem != "" {
-
-					ui.Text(state.Problem).Style(s.FontSize(TypeControl), s.TextColor(p.Danger))
-				}
-
-				if state.ResumeProblem != "" {
-
-					ui.Text(state.ResumeProblem).Style(s.FontSize(TypeControl), s.TextColor(p.Danger))
-				}
+				ui.Show(func() bool { readHistory(); return state.ResumeProblem != "" }, func() {
+					ui.Text(func() string { readHistory(); return state.ResumeProblem }).Style(s.FontSize(TypeControl), s.TextColor(p.Danger))
+				})
 			})
 
 			ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Hairline))
 
-			if len(rows) > 0 {
+			rowsMemo := ui.NewMemoFunc(func() []historyRow {
+				h := readHistory()
+				now := h.Now
+				if now.IsZero() {
+					now = time.Now()
+				}
+				return state.rowsFor(now)
+			}, func(a, b []historyRow) bool {
+				if len(a) != len(b) {
+					return false
+				}
+				for i := range a {
+					if a[i] != b[i] {
+						return false
+					}
+				}
+				return true
+			})
 
-				state.List = ui.List(rows, func(row historyRow) any { return historyRowKey(state.Entries, row) }, func(r historyRow, _ ui.ListRow) {
+			ui.Show(func() bool { return len(rowsMemo.Get()) > 0 }, func() {
+				state.List = ui.List(rowsMemo.Get, func(row historyRow) any { return historyRowKey(state.Entries, row) }, func(r historyRow, _ ui.ListRow) {
 					if r.group != "" {
 
 						ui.Text(r.group).Style(s.FontSize(TypeControl), s.FontWeight(500), s.TextColor(p.InkMuted), s.Padding(Space6, Space7, Space3, Space7))
+						return
+					}
+					if r.index < 0 || r.index >= len(state.Entries) {
 						return
 					}
 					e := state.Entries[r.index]
@@ -274,7 +322,8 @@ func historyDialog(state *HistoryState, h HistoryHost, p Palette) {
 					if strings.TrimSpace(title) == "" {
 						title = e.ID
 					}
-					live := h.Live[e.ID]
+					isLive := func() bool { return readHistory().Live[e.ID] }
+					isActive := func() bool { return readHistory().ActiveID == e.ID }
 					// The sidebar marks its selected history row with a
 					// rounded SurfaceHi chip inset 8px from both list edges.
 					// The drawer once painted a flat, full-bleed Sunken band
@@ -284,9 +333,12 @@ func historyDialog(state *HistoryState, h HistoryHost, p Palette) {
 					ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, Space4)).Children(func() {
 						line := ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, Space3, Space0, Space3), s.Gap(Space1), s.Align(s.Center), s.Radius(controlRadius)).Label("History row " + e.ID)
 
-						stateSurface(line, p, e.ID == h.ActiveID)
+						stateSurfaceWhen(line, p, isActive)
 						line.Children(func() {
-							button := ui.ButtonBase().Label("Resume history "+e.ID).Style(s.Grow(1), s.MinWidth(0), s.Padding(Space4, Space0), s.Gap(Space1), s.Direction(s.Vertical), s.Align(s.Stretch)).Disabled(h.Resume == nil || state.Deleting).OnClick(func() {
+							button := ui.ButtonBase().Label("Resume history " + e.ID).Style(s.Grow(1), s.MinWidth(0), s.Padding(Space4, Space0), s.Gap(Space1), s.Direction(s.Vertical), s.Align(s.Stretch)).Disabled(func() bool {
+								return readHistory().Resume == nil || state.Deleting
+							}).OnClick(func() {
+								h := readHistory()
 								if h.Resume != nil && !state.Deleting {
 									h.Resume(e.ID, e.Workspace)
 								}
@@ -305,45 +357,59 @@ func historyDialog(state *HistoryState, h HistoryHost, p Palette) {
 
 										ui.Text(itoa(e.Turns)+" turns").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
 									}
-									if e.ID == h.ActiveID {
-
-										ui.Text("Current").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
-									} else if live {
-
-										ui.Text("Open").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
-									}
+									ui.DynamicOn(func() string {
+										if isActive() {
+											return "Current"
+										}
+										if isLive() {
+											return "Open"
+										}
+										return ""
+									}, func(badge string) {
+										if badge != "" {
+											ui.Text(badge).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
+										}
+									})
 								})
+								h := readHistory()
 								when := ""
 								if h.Rel != nil {
 									when = h.Rel(e.UpdatedAtMS)
 								}
-								if when != "" || state.All {
+								ui.Show(func() bool { readHistory(); return when != "" || state.All && e.Workspace != "" }, func() {
 									ui.Row().Style(s.Width(s.Fill), s.Gap(Space3), s.Padding(Space0, Space0, Space0, Space10)).Children(func() {
 										if when != "" {
 
 											ui.Text(when).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
 										}
-										if state.All && e.Workspace != "" {
+										ui.Show(func() bool { readHistory(); return state.All && e.Workspace != "" }, func() {
 
 											ui.Text(e.Workspace).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.MinWidth(0), s.SingleLine(true)).Tooltip(e.Workspace)
-										}
+										})
 									})
-								}
+								})
 							})
-							if h.Fork != nil {
+							ui.Show(func() bool { return readHistory().Fork != nil }, func() {
 								ui.Button("Fork").Label("Fork saved session "+e.ID).
-									Style(s.FontSize(TypeControl), s.Padding(InlinePadY, InlinePadX)).Disabled(state.Deleting).
+									Style(s.FontSize(TypeControl), s.Padding(InlinePadY, InlinePadX)).Disabled(func() bool {
+									readHistory()
+									return state.Deleting
+								}).
 									OnClick(func() {
-										if !state.Deleting {
+										h := readHistory()
+										if h.Fork != nil && !state.Deleting {
 											h.Fork(e.ID)
 										}
 									})
-							}
-							if h.Delete != nil {
+							})
+							ui.Show(func() bool { return readHistory().Delete != nil }, func() {
 								del := ui.Button("").Label("Delete saved session "+e.ID).
-									Tooltip(historyDeleteTip(live)).Style(s.Width(28), s.Height(28), s.Padding(Space0), s.Radius(RadiusChip), s.BorderWidth(0), s.Background(s.Transparent)).Disabled(live || state.Deleting).
+									Tooltip(historyDeleteTip(isLive())).Style(s.Width(28), s.Height(28), s.Padding(Space0), s.Radius(RadiusChip), s.BorderWidth(0), s.Background(s.Transparent)).Disabled(func() bool {
+									return isLive() || state.Deleting
+								}).
 									OnClick(func() {
-										if h.Delete != nil && !live && !state.Deleting {
+										h := readHistory()
+										if h.Delete != nil && !h.Live[e.ID] && !state.Deleting {
 											h.Delete(e.ID, title)
 										}
 									})
@@ -353,60 +419,83 @@ func historyDialog(state *HistoryState, h HistoryHost, p Palette) {
 								del.Children(func() {
 
 									ui.Icon(IconTrash).Style(s.FontSize(IconLarge), s.TextColor(func() s.Color {
-										if hovered.Get() && !live && !state.Deleting {
+										if hovered.Get() && !isLive() && !state.Deleting {
 											return p.Danger
 										}
 										return p.InkMuted
 									}))
 								})
-							}
+							})
 						})
 					})
 				})
-				state.List.Style(s.Height(min(float32(400), max(float32(100), height-260))), s.Width(s.Fill)).Label("History results")
-			} else {
-				message := "No saved sessions."
-				if state.Problem != "" {
-					message = "Could not load history."
-				} else if state.Busy {
-					message = "Loading history…"
-				} else if state.Query != "" {
-					message = "No matching titles."
-					if state.HasMore() {
-						message = "No matches yet."
+				state.List.Style(s.Height(func() float32 { return min(float32(400), max(float32(100), size.Get().Height-260)) }), s.Width(s.Fill)).Label("History results")
+			}, func() {
+				ui.Text(func() string {
+					readHistory()
+					if state.Problem != "" {
+						return "Could not load history."
 					}
-				}
-
-				ui.Text(message).Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted), s.Padding(Space12, Space7))
-			}
+					if state.Busy {
+						return "Loading history…"
+					}
+					if state.Query != "" {
+						if state.HasMore() {
+							return "No matches yet."
+						}
+						return "No matching titles."
+					}
+					return "No saved sessions."
+				}).Style(s.FontSize(TypeInput), s.TextColor(p.InkMuted), s.Padding(Space12, Space7))
+			})
 
 			ui.Row().Style(s.Width(s.Fill), s.Padding(Space5, Space7), s.Gap(Space4), s.Align(s.Center), s.BorderColor(p.Hairline), s.BorderWidth(1, 0, 0, 0)).Children(func() {
-				ui.Button("Refresh").Style(s.FontSize(TypeControl)).OnClick(func() { run("search") }).Disabled(h.Run == nil || state.Deleting)
+				ui.Button("Refresh").Style(s.FontSize(TypeControl)).OnClick(func() { run("search") }).Disabled(func() bool {
+					return readHistory().Run == nil || state.Deleting
+				})
 
-				if h.Clear != nil && state.Query == "" && len(state.Entries) > 0 {
-
+				ui.Show(func() bool {
+					return readHistory().Clear != nil && state.Query == "" && len(state.Entries) > 0
+				}, func() {
 					clear := ui.Button("Clear all").Label("Clear all session history").
 						Tooltip("Delete saved sessions in this scope").Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.Danger)).
-						Disabled(state.Deleting).OnClick(func() {
+						Disabled(func() bool { readHistory(); return state.Deleting }).OnClick(func() {
+						h := readHistory()
 						if h.Clear != nil && !state.Deleting {
 							h.Clear(state.All)
 						}
 					})
 
 					clear.Style(s.Hover(s.Background(p.Danger.Alpha(0.10))))
-				}
+				})
 				ui.Box().Style(s.Grow(1))
 
-				if state.HasMore() || state.Problem != "" {
-					label := "Load more"
-					if state.Problem != "" {
-						label = "Retry"
-					}
-					ui.Button(label).Label("Load more history").Style(s.FontSize(TypeControl)).Disabled(state.Busy || state.Deleting || h.Run == nil).OnClick(func() { run("more") })
-				} else if state.Loaded && !state.Busy && !state.Deleting {
-
-					ui.Text("End of history").Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted))
+				type footerKey struct {
+					mode     string
+					disabled bool
 				}
+				ui.DynamicOn(func() footerKey {
+					h := readHistory()
+					switch {
+					case state.HasMore() || state.Problem != "":
+						label := "Load more"
+						if state.Problem != "" {
+							label = "Retry"
+						}
+						return footerKey{mode: label, disabled: state.Busy || state.Deleting || h.Run == nil}
+					case state.Loaded && !state.Busy && !state.Deleting:
+						return footerKey{mode: "end"}
+					default:
+						return footerKey{}
+					}
+				}, func(k footerKey) {
+					switch k.mode {
+					case "Load more", "Retry":
+						ui.Button(k.mode).Label("Load more history").Style(s.FontSize(TypeControl)).Disabled(k.disabled).OnClick(func() { run("more") })
+					case "end":
+						ui.Text("End of history").Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted))
+					}
+				})
 			})
 		})
 	})

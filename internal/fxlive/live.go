@@ -227,6 +227,9 @@ func cliRef(path string) (string, string) {
 	if fxsessions.ValidRef(path) {
 		return path, ""
 	}
+	if strings.HasPrefix(path, "-") {
+		return "", "session path cannot start with -"
+	}
 	if len(strings.Split(path, "/")) > fxsessions.MaxRefSegments {
 		return "", "session path is deeper than the CLI read adapter accepts"
 	}
@@ -314,17 +317,18 @@ func jsonString(row map[string]json.RawMessage, keys ...string) string {
 		}
 		var text string
 		if json.Unmarshal(raw, &text) == nil {
-			return strings.TrimSpace(text)
+			if trimmed := strings.TrimSpace(text); trimmed != "" {
+				return trimmed
+			}
+			continue
 		}
 		var n json.Number
 		dec := json.NewDecoder(strings.NewReader(string(raw)))
 		dec.UseNumber()
 		if dec.Decode(&n) == nil {
-			return n.String()
-		}
-		var i int64
-		if json.Unmarshal(raw, &i) == nil {
-			return strconv.FormatInt(i, 10)
+			if trimmed := strings.TrimSpace(n.String()); trimmed != "" {
+				return trimmed
+			}
 		}
 	}
 	return ""

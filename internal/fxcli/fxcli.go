@@ -247,7 +247,10 @@ func Run(ctx context.Context, fxPath, dir string, dst any, args ...string) error
 	if fxPath == "" {
 		return fmt.Errorf("fx path is not set")
 	}
-	cmd := exec.CommandContext(ctx, fxPath, append(args, "--json")...)
+	argv := make([]string, len(args)+1)
+	copy(argv, args)
+	argv[len(args)] = "--json"
+	cmd := exec.CommandContext(ctx, fxPath, argv...)
 	cmd.Dir = dir
 	// Bound inherited output pipes on shutdown: a cancelled query must not
 	// wait for a grandchild that still holds stdout. The byte budget is

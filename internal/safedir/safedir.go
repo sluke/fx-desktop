@@ -12,6 +12,7 @@ package safedir
 import (
 	"errors"
 	"os"
+	"syscall"
 )
 
 // ErrNotDirectory means the path cannot be enumerated as a directory. Callers
@@ -30,10 +31,17 @@ func Open(path string) (*os.File, error) {
 	}
 	f, err := openDir(path)
 	if err != nil {
+		if errors.Is(err, syscall.ENOTDIR) {
+			return nil, ErrNotDirectory
+		}
 		return nil, err
 	}
 	opened, err := f.Stat()
-	if err != nil || !opened.IsDir() {
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !opened.IsDir() {
 		_ = f.Close()
 		return nil, ErrNotDirectory
 	}

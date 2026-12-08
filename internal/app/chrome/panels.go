@@ -3,6 +3,7 @@ package chrome
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -350,14 +351,14 @@ func sidebarDynamicKey(h Host) string {
 	b.WriteString(h.Active)
 	b.WriteByte('|')
 	for _, sum := range h.Sessions {
-		fmt.Fprintf(&b, "%s\x1e%s\x1e%s\x1e%s\x1e%d\x1e%t\x1f",
-			sum.ID, sum.Status, sum.Title, sum.Branch, sum.Changes, sum.Unread)
+		fmt.Fprintf(&b, "%s\x1e%s\x1e%s\x1e%s\x1e%s\x1e%d\x1e%t\x1f",
+			sum.ID, sum.Workspace, sum.Status, sum.Title, sum.Branch, sum.Changes, sum.Unread)
 	}
 	d := h.Data
 	fmt.Fprintf(&b, "|%s\x1e%s\x1e%d\x1e%t\x1e%t\x1e%t\x1e%s\x1egit=%d\x1en=%d\x1e",
 		d.ProjectPath, d.FxVersion, d.Workspace, d.ChangesIncomplete, d.Welcome, d.WelcomeBusy, d.WelcomeText, d.GitSnap, len(d.Changes))
 	b.WriteByte('|')
-	for _, sv := range d.Saved {
+	for _, sv := range d.Saved[:min(5, len(d.Saved))] {
 		fmt.Fprintf(&b, "%s\x1e%s\x1e%d\x1e%s\x1e%s\x1e%t\x1f", sv.ID, sv.Title, sv.Turns, sv.When, sv.Workspace, sv.Active)
 	}
 	if h.Shell != nil {
@@ -376,17 +377,7 @@ func sidebarDynamicKey(h Host) string {
 // to the same window twice.
 
 func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
+	return strconv.Itoa(n)
 }
 
 // sidebarRow is one clickable line of a secondary list: icon, label, meta.

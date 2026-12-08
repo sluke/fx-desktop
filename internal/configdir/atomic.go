@@ -56,5 +56,17 @@ func WriteFile(path string, data []byte, perm os.FileMode) error {
 		os.Remove(name)
 		return err
 	}
+	syncDir(dir)
 	return nil
+}
+
+// syncDir flushes the parent directory entry after an atomic rename. Errors are
+// ignored because some platforms and filesystems do not support fsync on dirs.
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }

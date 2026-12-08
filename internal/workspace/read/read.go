@@ -5,17 +5,22 @@
 package read
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"fx-desktop/internal/cmdlimit"
 	"fx-desktop/internal/workspace"
 )
+
+// maxListFilesBytes bounds git ls-files output so pathological repositories
+// cannot exhaust memory.
+const maxListFilesBytes = 32 << 20
 
 // Refusal is a message that cannot be sent as written, with the reason a
 // person can act on: a file over the limit fx accepts, or one that is not
@@ -56,11 +61,14 @@ func Resolve(ctx context.Context, project, text string) ([]workspace.Mention, er
 				token, workspace.HumanSize(workspace.MaxMentionBytes))}
 		}
 		if err != nil {
+			if errors.Is(err, errNotMention) {
+				continue
+			}
 			var refused *Refusal
 			if errors.As(err, &refused) {
 				return nil, err
 			}
-			continue
+			return nil, &Refusal{fmt.Sprintf("@%s could not be read: %v", token, err)}
 		}
 		if !utf8.Valid(data) {
 			return nil, &Refusal{fmt.Sprintf("@%s is not a text file, so it cannot go in a message", token)}
@@ -94,7 +102,7 @@ func ListFiles(ctx context.Context, dir string) ([]workspace.File, error) {
 	// was published. WaitDelay bounds that inherited pipe. A cancelled context
 	// is never a successful file list, even when some bytes were already read.
 	list.WaitDelay = 100 * time.Millisecond
-	out, err := list.Output()
+	out, err := cmdlimit.Output(list, maxListFilesBytes, 0)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -104,15 +112,44 @@ func ListFiles(ctx context.Context, dir string) ([]workspace.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	var files []workspace.File
-	for _, path := range strings.Split(string(out), "\x00") {
-		if path == "" {
+	count := bytes.Count(out, []byte{0})
+	files := make([]workspace.File, 0, count)
+	seen := make(map[string]struct{}, count)
+	for len(out) > 0 {
+		var raw []byte
+		if idx := bytes.IndexByte(out, 0); idx >= 0 {
+			raw, out = out[:idx], out[idx+1:]
+		} else {
+			raw, out = out, nil
+		}
+		if len(raw) == 0 {
 			continue
 		}
-		name := workspace.MentionLabel(filepath.Base(path))
+		path := string(raw)
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		labelPath := workspace.MentionLabel(path)
+		lowerPath := strings.ToLower(labelPath)
+		var name, dir, lowerName string
+		if slash := strings.LastIndexByte(labelPath, '/'); slash >= 0 {
+			dir = labelPath[:slash]
+			name = labelPath[slash+1:]
+		} else {
+			name = labelPath
+		}
+		if slash := strings.LastIndexByte(lowerPath, '/'); slash >= 0 {
+			lowerName = lowerPath[slash+1:]
+		} else {
+			lowerName = lowerPath
+		}
 		files = append(files, workspace.File{
-			Path: path, Name: name, Dir: workspace.MentionLabel(workspace.MentionDir(path)),
-			LowerName: strings.ToLower(name), LowerPath: strings.ToLower(workspace.MentionLabel(path)),
+			Path:      path,
+			Name:      name,
+			Dir:       dir,
+			LowerName: lowerName,
+			LowerPath: lowerPath,
 		})
 	}
 	return files, nil

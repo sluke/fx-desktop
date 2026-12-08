@@ -93,7 +93,7 @@ func ScanContext(ctx context.Context, stateRoot, workspace string) ScanResult {
 		return result
 	}
 	if stateRoot != "" {
-		profiles, problems, partial := readAgents(ctx, filepath.Join(stateRoot, "agents"), "user", "")
+		profiles, problems, partial := readAgents(ctx, filepath.Join(stateRoot, "agents"), "user", nil, "", "")
 		result.Profiles = append(result.Profiles, profiles...)
 		result.Problems = append(result.Problems, problems...)
 		result.Partial = result.Partial || partial
@@ -104,11 +104,12 @@ func ScanContext(ctx context.Context, stateRoot, workspace string) ScanResult {
 		return result
 	}
 	if workspace != "" {
-		repoRoot, err := resolveRoot(workspace)
-		if err != "" {
-			result.Problems = append(result.Problems, "workspace: "+err)
+		root, err := os.OpenRoot(workspace)
+		if err != nil {
+			result.Problems = append(result.Problems, "workspace: "+err.Error())
 		} else {
-			profiles, problems, partial := readAgents(ctx, filepath.Join(workspace, ".fx", "agents"), "workspace", repoRoot)
+			defer root.Close()
+			profiles, problems, partial := readAgents(ctx, filepath.Join(workspace, ".fx", "agents"), "workspace", root, workspace, filepath.Join(".fx", "agents"))
 			result.Profiles = append(result.Profiles, profiles...)
 			result.Problems = append(result.Problems, problems...)
 			result.Partial = result.Partial || partial
@@ -117,12 +118,11 @@ func ScanContext(ctx context.Context, stateRoot, workspace string) ScanResult {
 	return result
 }
 
-// readAgents lists one agents directory. repoRoot is empty for the user's
-// own profiles, which may link anywhere; a workspace scan must keep both the
-// profile folder and every file it reads inside the repository. The directory
-// is read in bounded batches, and every early return observes cancellation
-// (P5). Time is bounded by ctx's deadline; entries by maxProfileEntries.
-func readAgents(ctx context.Context, dir, source, repoRoot string) ([]Profile, []string, bool) {
+// readAgents lists one agents directory. root is nil for the user's own
+// profiles, which may link anywhere; a workspace scan opens the directory and
+// every profile file through os.Root so symlinks cannot escape the repository
+// and no per-file EvalSymlinks syscall walk is needed on the fast path.
+func readAgents(ctx context.Context, dir, source string, root *os.Root, workspacePath, agentsRel string) ([]Profile, []string, bool) {
 	var out []Profile
 	var problems []string
 	// Every return goes through finish (C6): the rows already collected are
@@ -136,9 +136,23 @@ func readAgents(ctx context.Context, dir, source, repoRoot string) ([]Profile, [
 		problems = append(problems, scanStopped(dir, err))
 		return finish(true)
 	}
-	// A static FIFO (or a link to one) must fail before a blocking Open.
-	// safedir checks the path, the open flags and the opened descriptor (S6).
-	f, err := safedir.Open(dir)
+	var (
+		f          *os.File
+		agentsBase = agentsRel
+		err        error
+	)
+	if root == nil {
+		// A static FIFO (or a link to one) must fail before a blocking Open.
+		// safedir checks the path, the open flags and the opened descriptor (S6).
+		f, err = safedir.Open(dir)
+	} else {
+		var problem string
+		f, agentsBase, problem, err = openWorkspaceDir(root, workspacePath, agentsRel)
+		if problem != "" {
+			problems = append(problems, problem)
+			return finish(ctx.Err() != nil)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			if ctx.Err() != nil {
@@ -151,13 +165,6 @@ func readAgents(ctx context.Context, dir, source, repoRoot string) ([]Profile, [
 		return finish(ctx.Err() != nil)
 	}
 	defer f.Close()
-	workspace := repoRoot != ""
-	if workspace {
-		if _, problem := contained(repoRoot, dir); problem != "" {
-			problems = append(problems, problem)
-			return finish(ctx.Err() != nil)
-		}
-	}
 	total := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -175,10 +182,28 @@ func readAgents(ctx context.Context, dir, source, repoRoot string) ([]Profile, [
 				return finish(true)
 			}
 			total++
-			if !entryIsDir(dir, entry) {
-				continue
-			}
 			name := entry.Name()
+			profRel := ""
+			if root == nil {
+				if !entryIsDir(dir, entry) {
+					continue
+				}
+			} else {
+				var ok bool
+				var problem string
+				profRel, ok, problem = checkWorkspaceProfileDir(root, workspacePath, agentsBase, entry)
+				if problem != "" {
+					profile := Profile{Name: name, Source: source, Path: filepath.Join(dir, name), Problem: problem}
+					if name == "main" {
+						profile.Ignored = true
+					}
+					out = append(out, profile)
+					continue
+				}
+				if !ok {
+					continue
+				}
+			}
 			profile := Profile{Name: name, Source: source, Path: filepath.Join(dir, name)}
 			if !validName(name) {
 				profile.Problem = "profile name is not one fx will load"
@@ -187,14 +212,7 @@ func readAgents(ctx context.Context, dir, source, repoRoot string) ([]Profile, [
 				profile.Ignored = true
 				profile.Problem = "fx ignores a main folder"
 			}
-			if workspace {
-				if _, problem := contained(repoRoot, profile.Path); problem != "" {
-					profile.Problem = problem
-					out = append(out, profile)
-					continue
-				}
-			}
-			readProfile(&profile, repoRoot)
+			readProfileRoot(&profile, root, workspacePath, profRel)
 			out = append(out, profile)
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -212,8 +230,74 @@ func readAgents(ctx context.Context, dir, source, repoRoot string) ([]Profile, [
 	return finish(false)
 }
 
-// entryIsDir follows a directory symlink; the containment check for a
-// workspace scan runs on the resolved folder.
+func openWorkspaceDir(root *os.Root, workspacePath, rel string) (f *os.File, baseRel, problem string, err error) {
+	f, err = root.OpenFile(rel, openDirFlags, 0)
+	if err == nil {
+		info, statErr := f.Stat()
+		if statErr != nil || !info.IsDir() {
+			f.Close()
+			if statErr != nil {
+				return nil, "", "", statErr
+			}
+			return nil, "", "", safedir.ErrNotDirectory
+		}
+		return f, rel, "", nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		if hasSymlinkComponent(root, rel) {
+			return nil, "", "a workspace profile must stay inside the repository", nil
+		}
+		return nil, "", "", err
+	}
+	if isRootEscapeErr(err) {
+		if targetRel, ok := resolveInternalAbsolute(workspacePath, rel); ok {
+			f2, err2 := root.OpenFile(targetRel, openDirFlags, 0)
+			if err2 != nil {
+				return nil, "", "", err2
+			}
+			info, statErr := f2.Stat()
+			if statErr != nil || !info.IsDir() {
+				f2.Close()
+				if statErr != nil {
+					return nil, "", "", statErr
+				}
+				return nil, "", "", safedir.ErrNotDirectory
+			}
+			return f2, targetRel, "", nil
+		}
+		return nil, "", "a workspace profile must stay inside the repository", nil
+	}
+	if isNotDirErr(err) {
+		return nil, "", "", safedir.ErrNotDirectory
+	}
+	return nil, "", "", err
+}
+
+func checkWorkspaceProfileDir(root *os.Root, workspacePath, agentsBase string, entry os.DirEntry) (profRel string, isDir bool, problem string) {
+	profRel = filepath.Join(agentsBase, entry.Name())
+	if entry.IsDir() {
+		return profRel, true, ""
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return "", false, ""
+	}
+	info, err := root.Stat(profRel)
+	if err == nil {
+		return profRel, info.IsDir(), ""
+	}
+	if isRootEscapeErr(err) {
+		if targetRel, ok := resolveInternalAbsolute(workspacePath, profRel); ok {
+			info2, err2 := root.Stat(targetRel)
+			if err2 == nil {
+				return targetRel, info2.IsDir(), ""
+			}
+		}
+		return "", false, "a workspace profile must stay inside the repository"
+	}
+	return "", false, "a workspace profile must stay inside the repository"
+}
+
+// entryIsDir follows a directory symlink for user profiles.
 func entryIsDir(dir string, entry os.DirEntry) bool {
 	if entry.IsDir() {
 		return true
@@ -226,9 +310,38 @@ func entryIsDir(dir string, entry os.DirEntry) bool {
 }
 
 func readProfile(profile *Profile, repoRoot string) {
-	workspace := repoRoot != ""
-	path := filepath.Join(profile.Path, "profile.json")
-	data, found, tooLarge, problem := readBounded(path, maxProfileBytes, workspace, repoRoot)
+	if repoRoot == "" {
+		readProfileRoot(profile, nil, "", "")
+		return
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		if profile.Problem == "" {
+			profile.Problem = "a workspace profile must stay inside the repository"
+		}
+		return
+	}
+	defer root.Close()
+	rel, err := filepath.Rel(repoRoot, profile.Path)
+	if err != nil || !filepath.IsLocal(rel) {
+		if profile.Problem == "" {
+			profile.Problem = "a workspace profile must stay inside the repository"
+		}
+		return
+	}
+	readProfileRoot(profile, root, repoRoot, rel)
+}
+
+func readProfileRoot(profile *Profile, root *os.Root, workspacePath, profRel string) {
+	workspace := root != nil
+	var data []byte
+	var found, tooLarge bool
+	var problem string
+	if workspace {
+		data, found, tooLarge, problem = readBoundedRoot(root, workspacePath, filepath.Join(profRel, "profile.json"), maxProfileBytes, 0)
+	} else {
+		data, found, tooLarge, problem = readBoundedLocal(filepath.Join(profile.Path, "profile.json"), maxProfileBytes, 0)
+	}
 	switch {
 	case problem != "":
 		if profile.Problem == "" {
@@ -274,8 +387,13 @@ func readProfile(profile *Profile, repoRoot string) {
 		}
 	}
 
-	promptPath := filepath.Join(profile.Path, "prompt.md")
-	preview, found, _, problem := readBoundedCapped(promptPath, maxPromptPreviewBytes, maxPromptFileBytes, workspace, repoRoot)
+	var preview []byte
+	var previewCut bool
+	if workspace {
+		preview, found, previewCut, problem = readBoundedRoot(root, workspacePath, filepath.Join(profRel, "prompt.md"), maxPromptPreviewBytes, maxPromptFileBytes)
+	} else {
+		preview, found, previewCut, problem = readBoundedLocal(filepath.Join(profile.Path, "prompt.md"), maxPromptPreviewBytes, maxPromptFileBytes)
+	}
 	if problem != "" {
 		profile.Problem = problem
 		return
@@ -283,63 +401,80 @@ func readProfile(profile *Profile, repoRoot string) {
 	if !found {
 		return
 	}
-	profile.PromptPreview = strings.TrimSpace(string(validPrefix(preview)))
+	if previewCut {
+		preview = validPrefix(preview)
+	}
+	profile.PromptPreview = strings.TrimSpace(string(preview))
 }
 
 // readBounded reads at most limit+1 bytes, so the caller can tell "larger
-// than the limit" from "exactly the limit". It never reads a special file:
-// stat happens before open, and only a regular file is opened.
+// than the limit" from "exactly the limit". It never blocks on a FIFO and
+// verifies the opened descriptor is a regular file.
 func readBounded(path string, limit int64, workspace bool, repoRoot string) (data []byte, found bool, tooLarge bool, problem string) {
-	return readBoundedCapped(path, limit, 0, workspace, repoRoot)
+	if !workspace {
+		return readBoundedLocal(path, limit, 0)
+	}
+	root, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		return nil, true, false, "a workspace profile must stay inside the repository"
+	}
+	defer root.Close()
+	rel, err := filepath.Rel(repoRoot, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, true, false, "a workspace profile must stay inside the repository"
+	}
+	return readBoundedRoot(root, repoRoot, rel, limit, 0)
 }
 
-func readBoundedCapped(path string, limit, maxFileSize int64, workspace bool, repoRoot string) (data []byte, found bool, tooLarge bool, problem string) {
-	name := filepath.Base(path)
-	if workspace {
-		if _, err := os.Lstat(path); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil, false, false, ""
+func readBoundedRoot(root *os.Root, workspacePath, rel string, limit, maxFileSize int64) (data []byte, found bool, tooLarge bool, problem string) {
+	name := filepath.Base(rel)
+	f, err := root.OpenFile(rel, openReadFlags, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			if hasSymlinkComponent(root, rel) {
+				return nil, true, false, "a workspace profile must stay inside the repository"
 			}
-			return nil, false, false, "could not read " + name
+			return nil, false, false, ""
 		}
-		if _, issue := contained(repoRoot, path); issue != "" {
-			return nil, true, false, issue
+		if isRootEscapeErr(err) {
+			if targetRel, ok := resolveInternalAbsolute(workspacePath, rel); ok {
+				f, err = root.OpenFile(targetRel, openReadFlags, 0)
+				if err != nil {
+					if errors.Is(err, fs.ErrNotExist) {
+						return nil, true, false, "a workspace profile must stay inside the repository"
+					}
+					return nil, true, false, "could not read " + name
+				}
+			} else {
+				return nil, true, false, "a workspace profile must stay inside the repository"
+			}
+		} else {
+			return nil, true, false, "could not read " + name
 		}
 	}
-	info, err := os.Stat(path)
+	return readOpenedRegular(f, name, limit, maxFileSize)
+}
+
+func readBoundedLocal(path string, limit, maxFileSize int64) (data []byte, found bool, tooLarge bool, problem string) {
+	name := filepath.Base(path)
+	f, err := os.OpenFile(path, openReadFlags, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, false, ""
 		}
-		return nil, false, false, "could not read " + name
-	}
-	if !info.Mode().IsRegular() {
-		return nil, true, false, name + " must be a regular file"
-	}
-	if maxFileSize > 0 && info.Size() > maxFileSize {
-		return nil, true, false, name + " is larger than fx accepts"
-	}
-	f, err := os.Open(path)
-	if err != nil {
 		return nil, true, false, "could not read " + name
 	}
+	return readOpenedRegular(f, name, limit, maxFileSize)
+}
+
+func readOpenedRegular(f *os.File, name string, limit, maxFileSize int64) (data []byte, found bool, tooLarge bool, problem string) {
 	defer f.Close()
-	// The pre-open Stat above is not an atomic guarantee: the path can be
-	// replaced between it and Open. Verify the object we actually hold.
-	// Boundary: on POSIX a FIFO that appeared in that gap still blocks
-	// Open before this check can run; a platform-specific O_NONBLOCK open
-	// is needed to close that window, and is not claimed here (P5).
 	opened, err := f.Stat()
 	if err != nil || !opened.Mode().IsRegular() {
 		return nil, true, false, name + " must be a regular file"
 	}
 	if maxFileSize > 0 && opened.Size() > maxFileSize {
 		return nil, true, false, name + " is larger than fx accepts"
-	}
-	if workspace {
-		if _, issue := contained(repoRoot, path); issue != "" {
-			return nil, true, false, issue
-		}
 	}
 	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
@@ -351,35 +486,68 @@ func readBoundedCapped(path string, limit, maxFileSize int64, workspace bool, re
 	return buf, true, false, ""
 }
 
-// contained resolves path and reports whether it stays inside resolvedRoot.
-// Callers pass the repository root already resolved once by resolveRoot so
-// scanning workspace profiles does not re-walk every ancestor component of the
-// repository root on each file check (P4).
-func contained(resolvedRoot, path string) (string, string) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", "a workspace profile must stay inside the repository"
-	}
-	rel, err := filepath.Rel(resolvedRoot, resolved)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", "a workspace profile must stay inside the repository"
-	}
-	return resolved, ""
+func isRootEscapeErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "escapes from parent")
 }
 
-func resolveRoot(path string) (string, string) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", err.Error()
+func hasSymlinkComponent(root *os.Root, rel string) bool {
+	parts := strings.Split(rel, string(filepath.Separator))
+	prefix := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if prefix == "" {
+			prefix = part
+		} else {
+			prefix = filepath.Join(prefix, part)
+		}
+		info, err := root.Lstat(prefix)
+		if err != nil {
+			return false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
 	}
-	return resolved, ""
+	return false
 }
 
-// validPrefix cuts p back to a complete rune. The preview budget is in bytes,
-// but a preview ending in half a character is not a shorter preview (P4).
+func resolveInternalAbsolute(workspacePath, rel string) (string, bool) {
+	absRoot, err := filepath.Abs(workspacePath)
+	if err != nil {
+		return "", false
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Join(realRoot, rel))
+	if err != nil {
+		return "", false
+	}
+	computed, err := filepath.Rel(realRoot, resolved)
+	if err != nil || !filepath.IsLocal(computed) || filepath.Clean(computed) == "." {
+		return "", false
+	}
+	return computed, true
+}
+
+// validPrefix trims an incomplete trailing UTF-8 sequence left when the byte
+// preview budget splits a multi-byte rune. It inspects at most 4 trailing bytes
+// in O(1) time and leaves earlier invalid bytes untouched (P4).
 func validPrefix(p []byte) []byte {
-	for i := 0; i < utf8.UTFMax-1 && len(p) > 0 && !utf8.Valid(p); i++ {
-		p = p[:len(p)-1]
+	n := len(p)
+	if n == 0 {
+		return p
+	}
+	start := n - 1
+	for start > 0 && n-start < utf8.UTFMax && (p[start]&0xc0) == 0x80 {
+		start--
+	}
+	r, size := utf8.DecodeRune(p[start:])
+	if r == utf8.RuneError && size == 1 && !utf8.FullRune(p[start:]) {
+		return p[:start]
 	}
 	return p
 }

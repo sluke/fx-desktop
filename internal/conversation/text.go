@@ -5,6 +5,9 @@ package conversation
 // silently shortened output reads as complete, which is the one thing a
 // truncated protocol payload must not do.
 func Truncate(s string, limit int) string {
+	if limit < 0 {
+		limit = 0
+	}
 	if len(s) <= limit {
 		return s
 	}

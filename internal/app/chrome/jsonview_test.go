@@ -200,12 +200,12 @@ func TestLongJSONPayloadIsCappedInTheBlock(t *testing.T) {
 func TestPayloadLayoutFollowsTheText(t *testing.T) {
 	state := ConversationState{}
 	m := ChatMessage{ID: 7, Text: `{"a":1}`}
-	lines, ok := payloadLines(&state, m)
+	lines, _, ok := payloadLines(&state, m)
 	if !ok || len(lines) != 3 {
 		t.Fatalf("the first payload became %d lines (%v)", len(lines), ok)
 	}
 	m.Text = `{"a":1,"b":2}`
-	lines, ok = payloadLines(&state, m)
+	lines, _, ok = payloadLines(&state, m)
 	if !ok || len(lines) != 4 {
 		t.Fatalf("the grown payload became %d lines (%v), want the new keys", len(lines), ok)
 	}

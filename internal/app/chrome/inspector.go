@@ -11,11 +11,10 @@ func inspectorPanel(host func() Host, sh *ShellState, p Palette) {
 	ui.Column().Style(s.NoShrink(true), s.Width(func() float32 {
 		return inspectorWidth(size.Get().Width, host(), sh)
 	}), s.Height(s.Fill), s.Background(p.Surface), s.BorderColor(p.Hairline), s.BorderWidth(0, 1, 0, 0)).Children(func() {
-		h := host()
 		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-			if h.Data.ProjectPath != "" {
-				fileBrowserPanel(h, p)
-			}
+			ui.Show(func() bool { return host().Data.ProjectPath != "" }, func() {
+				fileBrowserPanel(host, p)
+			})
 		})
 		ui.DynamicOn(func() string { return agentContextDynamicKey(host().Agent) }, func(string) {
 			contextSection(host(), p)

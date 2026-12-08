@@ -131,11 +131,15 @@ func (c *sessionClaim) acquire(ctx context.Context) error {
 	}
 	r.mu.Lock()
 	entry := r.entries[c.id]
-	if c.state != leaseClaimed || entry == nil {
-		// Already the writer, already waiting, or already given back: the
-		// caller has nothing left to ask for.
+	if c.state == leaseOwned {
 		r.mu.Unlock()
 		return nil
+	}
+	if c.state != leaseClaimed || entry == nil {
+		// Released (leaseDone), already waiting, or entry vanished: never
+		// pretend the exclusive lease was granted.
+		r.mu.Unlock()
+		return errChatClosed
 	}
 	if entry.owner == nil && len(entry.waiters) == 0 {
 		r.adopt(entry, c)
@@ -171,8 +175,11 @@ func (c *sessionClaim) tryAcquire() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry := r.entries[c.id]
-	if c.state != leaseClaimed || entry == nil {
+	if c.state == leaseOwned {
 		return true
+	}
+	if c.state != leaseClaimed || entry == nil {
+		return false
 	}
 	if entry.owner != nil || len(entry.waiters) > 0 {
 		return false
@@ -376,6 +383,16 @@ func (c *chatSession) bookClaim(id string) (*sessionClaim, error) {
 		return nil, err
 	}
 	c.mu.Lock()
+	if c.closed || c.closeResult.reaped {
+		c.mu.Unlock()
+		claim.release()
+		return nil, errChatClosed
+	}
+	if c.sessionUseID == id {
+		c.mu.Unlock()
+		claim.release()
+		return nil, nil
+	}
 	c.sessionUseID = id
 	c.sessionClaims = append(c.sessionClaims, claim)
 	c.mu.Unlock()

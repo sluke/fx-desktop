@@ -24,6 +24,7 @@ func NewPipe(onEvent func(Packet)) (client *Client, fromClient *json.Decoder, to
 			err = ErrClosed
 		}
 		c.finish(err)
+		c.markExited(nil)
 	}()
 	stop = func() {
 		c.Close()

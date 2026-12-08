@@ -40,34 +40,43 @@ type jsonLine struct {
 // A payload that is still streaming formats too: an unbalanced object is
 // what a running tool call looks like, and it must show what it has.
 func formatJSON(text string) ([]jsonLine, bool) {
+	lines, _, ok := formatJSONCapped(text, 0)
+	return lines, ok
+}
+
+// formatJSONCapped formats at most maxLines lines (0 means unlimited),
+// counting any remaining lines in omitted without retaining jsonLine structs
+// past the cap.
+func formatJSONCapped(text string, maxLines int) ([]jsonLine, int, bool) {
 	s := strings.TrimSpace(text)
 	if s == "" || (s[0] != '{' && s[0] != '[') || !jsonShaped(s) {
-		return nil, false
+		return nil, 0, false
 	}
-	p := jsonParser{s: s}
+	p := jsonParser{s: s, maxLines: maxLines}
 	p.run()
 	p.flush()
 	if len(p.lines) == 0 {
-		return nil, false
+		return nil, 0, false
 	}
 	if p.depth > 0 {
 		// A call still running sends half an object. The faint ellipsis is
 		// the same mark the payload uses when it stops at its line cap: it
 		// says the data continues, instead of letting an unclosed brace
 		// read as malformed output.
-		p.lines = append(p.lines, jsonLine{depth: p.depth, mark: "…"})
+		p.emit(jsonLine{depth: p.depth, mark: "…"})
 	}
-	return alignJSON(p.lines), true
+	return alignJSON(p.lines), p.omitted, true
 }
 
 // jsonShaped reports whether the text is JSON or a prefix of it. Valid JSON
 // is the easy case; a running call sends the object before it is closed, so
 // a quoted key followed by a colon is enough to read the rest as data.
 func jsonShaped(s string) bool {
-	if json.Valid([]byte(s)) {
-		return true
-	}
-	for i := 0; i < len(s); i++ {
+	// Fast path: scan for a quoted key followed by a colon without copying s
+	// into a []byte buffer. Bounded to the prefix so huge non-JSON text
+	// starting with '{' or '[' doesn't scan megabytes before failing.
+	scanLimit := min(len(s), 8<<10)
+	for i := 0; i < scanLimit; i++ {
 		if s[i] != '"' {
 			continue
 		}
@@ -77,21 +86,37 @@ func jsonShaped(s string) bool {
 		}
 		i = next - 1
 	}
+	if len(s) <= 64<<10 && json.Valid([]byte(s)) {
+		return true
+	}
+	if len(s) > scanLimit && len(s) > 64<<10 {
+		return json.Valid([]byte(s))
+	}
 	return false
 }
 
 type jsonParser struct {
-	s     string
-	i     int
-	depth int
-	lines []jsonLine
-	cur   jsonLine
-	open  bool
+	s        string
+	i        int
+	depth    int
+	maxLines int
+	omitted  int
+	lines    []jsonLine
+	cur      jsonLine
+	open     bool
+}
+
+func (p *jsonParser) emit(line jsonLine) {
+	if p.maxLines > 0 && len(p.lines) >= p.maxLines {
+		p.omitted++
+		return
+	}
+	p.lines = append(p.lines, line)
 }
 
 func (p *jsonParser) flush() {
 	if p.open {
-		p.lines = append(p.lines, p.cur)
+		p.emit(p.cur)
 	}
 	p.cur = jsonLine{}
 	p.open = false
@@ -144,7 +169,7 @@ func (p *jsonParser) run() {
 				line.comma = true
 				p.i++
 			}
-			p.lines = append(p.lines, line)
+			p.emit(line)
 		case c == ':':
 			p.i++
 		case c == ',':
@@ -205,10 +230,14 @@ func inlineJSON(s string, i int) (string, int, bool) {
 	if open == '[' {
 		closer = ']'
 	}
-	for j := i + 1; j < len(s); j++ {
+	limit := min(len(s), i+200)
+	for j := i + 1; j < limit; j++ {
 		switch s[j] {
 		case '"':
 			_, next := scanJSONString(s, j)
+			if next > limit {
+				return "", 0, false
+			}
 			j = next - 1
 		case '{', '[':
 			return "", 0, false
@@ -220,13 +249,9 @@ func inlineJSON(s string, i int) (string, int, bool) {
 			if open != '[' {
 				return "", 0, false
 			}
-			parts := strings.Split(inner, ",")
-			for k, part := range parts {
-				part = strings.TrimSpace(part)
-				if part == "" || strings.ContainsAny(part, "{}[]") {
-					return "", 0, false
-				}
-				parts[k] = part
+			parts, ok := splitJSONArrayItems(inner)
+			if !ok {
+				return "", 0, false
 			}
 			list := "[" + strings.Join(parts, ", ") + "]"
 			if utf8.RuneCountInString(list) > 44 {
@@ -236,6 +261,35 @@ func inlineJSON(s string, i int) (string, int, bool) {
 		}
 	}
 	return "", 0, false
+}
+
+// splitJSONArrayItems splits a flat array body on top-level commas while
+// keeping commas inside quoted strings intact.
+func splitJSONArrayItems(inner string) ([]string, bool) {
+	var parts []string
+	start := 0
+	for k := 0; k < len(inner); k++ {
+		switch inner[k] {
+		case '"':
+			_, next := scanJSONString(inner, k)
+			k = next - 1
+		case '{', '}', '[', ']':
+			return nil, false
+		case ',':
+			part := strings.TrimSpace(inner[start:k])
+			if part == "" {
+				return nil, false
+			}
+			parts = append(parts, part)
+			start = k + 1
+		}
+	}
+	part := strings.TrimSpace(inner[start:])
+	if part == "" {
+		return nil, false
+	}
+	parts = append(parts, part)
+	return parts, true
 }
 
 func jsonDelim(c byte) bool {
@@ -353,22 +407,39 @@ func capJSONLines(lines []jsonLine, max int) ([]jsonLine, int) {
 // is rebuilt every frame and a payload can be a whole session's JSON, so the
 // structure is computed once per text, not once per frame.
 type payloadCache struct {
-	text  string
-	lines []jsonLine
-	ok    bool
+	text    string
+	lines   []jsonLine
+	omitted int
 }
 
+const maxPayloadCacheEntries = 64
+
 // payloadLines returns a message's payload as data when it is JSON. A
-// message whose text has not changed reuses its layout; the emptiness check
-// keeps a growing stream honest.
-func payloadLines(state *ConversationState, m ChatMessage) ([]jsonLine, bool) {
+// message whose text has not changed reuses its layout; non-JSON payloads are
+// not retained, and the cache is bounded so long sessions do not pin
+// megabytes of old tool outputs.
+func payloadLines(state *ConversationState, m ChatMessage) ([]jsonLine, int, bool) {
 	if cache, hit := state.Payloads[m.ID]; hit && cache.text == m.Text {
-		return cache.lines, cache.ok
+		return cache.lines, cache.omitted, true
 	}
-	lines, ok := formatJSON(m.Text)
+	lines, omitted, ok := formatJSONCapped(m.Text, maxToolOutputLines)
+	if !ok {
+		delete(state.Payloads, m.ID)
+		return nil, 0, false
+	}
 	if state.Payloads == nil {
 		state.Payloads = map[uint64]payloadCache{}
 	}
-	state.Payloads[m.ID] = payloadCache{text: m.Text, lines: lines, ok: ok}
-	return lines, ok
+	if len(state.Payloads) >= maxPayloadCacheEntries {
+		for id := range state.Payloads {
+			if !state.Expanded[id] {
+				delete(state.Payloads, id)
+			}
+		}
+		if len(state.Payloads) >= maxPayloadCacheEntries {
+			clear(state.Payloads)
+		}
+	}
+	state.Payloads[m.ID] = payloadCache{text: m.Text, lines: lines, omitted: omitted}
+	return lines, omitted, true
 }

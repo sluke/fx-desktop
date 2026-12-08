@@ -197,6 +197,7 @@ type chatSession struct {
 	// instead; Text is a view of the same bytes.
 	streams                                    map[int]*strings.Builder
 	next                                       uint64
+	transcriptSeq                              uint64
 	ready, busy, stopping, closed, configuring bool
 	// steering mirrors fx's advertised agentCapabilities._meta.fx.steering.
 	// Without it the app never pretends a running turn can be interrupted
@@ -262,6 +263,7 @@ type chatSession struct {
 	// ended. They are shown one at a time, in arrival order.
 	permissionQueue []*conversation.Permission
 	changed         func()
+	chatChanged     func()
 }
 
 // configOptionWire is one entry of fx's configOptions. The shell re-renders
@@ -302,6 +304,7 @@ func findConfigOption(options []conversation.ConfigOption, id string) (conversat
 type chatSnapshot struct {
 	Notices                               []string
 	Messages                              []conversation.Message
+	TranscriptSeq                         uint64
 	Ready, Busy, Stopping, ConfigChanging bool
 	// Steering is fx's capability; Queued is how many messages are waiting
 	// for the running turn to end.
@@ -560,18 +563,18 @@ func (c *chatSession) snapshotLocked(messages []conversation.Message) chatSnapsh
 		Steering: st.Steering, Images: st.Images, Files: st.Files, Queued: st.Queued,
 		ContextUsed: st.ContextUsed, ContextTotal: st.ContextTotal,
 		InputTokens: st.InputTokens, OutputTokens: st.OutputTokens,
-		Configs: append([]conversation.ConfigOption(nil), c.configs...), Modes: append([]conversation.ModeOption(nil), c.modes...),
+		Configs: c.configs, Modes: c.modes,
 		SessionTitle: st.SessionTitle,
 		Recovery:     st.Recovery,
 		Thought:      st.Thought,
 		Effort:       c.effort, Fast: c.fast, Ultra: c.ultra,
 		AdvancedProblem: c.advancedProblem,
 		Messages:        messages,
+		TranscriptSeq:   c.transcriptSeq,
+		Notices:         c.notices,
 	}
-	s.Notices = append([]string(nil), c.notices...)
 	if c.permission != nil {
 		p := *c.permission
-		p.Options = append([]conversation.PermissionOption(nil), p.Options...)
 		s.Permission = &p
 	}
 	return s
@@ -596,6 +599,9 @@ func (c *chatSession) syncViewLocked() {
 }
 
 func (c *chatSession) markMessageDirtyLocked(index int) {
+	if index >= 0 && index < len(c.messages) {
+		c.messages[index].Version++
+	}
 	if c.viewDirty == nil {
 		c.viewDirty = make(map[int]struct{}, 4)
 	}
@@ -632,6 +638,13 @@ func (c *chatSession) invalidate() {
 	if c.changed != nil {
 		c.changed()
 	}
+}
+func (c *chatSession) invalidateChat() {
+	if c.chatChanged != nil {
+		c.chatChanged()
+		return
+	}
+	c.invalidate()
 }
 func (c *chatSession) fail(err error) {
 	c.mu.Lock()
@@ -1125,7 +1138,8 @@ func (c *chatSession) abandon(err error) {
 
 func (c *chatSession) appendLocked(role, key, text string) int {
 	c.next++
-	c.messages = append(c.messages, conversation.Message{ID: c.next, Role: role, Text: text})
+	c.transcriptSeq++
+	c.messages = append(c.messages, conversation.Message{ID: c.next, Version: 1, Role: role, Text: text})
 	index := len(c.messages) - 1
 	if key != "" {
 		c.byID[key] = index
@@ -1246,6 +1260,12 @@ func (c *chatSession) event(p acp.Packet) {
 			Options []conversation.PermissionOption `json:"options"`
 		}
 		if json.Unmarshal(p.Params, &params) != nil {
+			c.mu.Lock()
+			client := c.client
+			c.mu.Unlock()
+			if client != nil {
+				go client.Reject(p.ID)
+			}
 			return
 		}
 		c.mu.Lock()
@@ -1326,11 +1346,17 @@ func (c *chatSession) event(p acp.Packet) {
 		c.applyRecoveryLocked(u.Meta.Fx.Recovery)
 		recoveryChanged = c.recovery != before
 	}
+	prevCount := len(c.messages)
+	chatOnly := false
 	switch u.Kind {
 	case "agent_thought_chunk":
 		var content struct{ Type, Text string }
 		if json.Unmarshal(u.Content, &content) == nil && content.Type == "text" && content.Text != "" {
 			c.thought = content.Text
+			chatOnly = !recoveryChanged
+		} else if !recoveryChanged {
+			c.mu.Unlock()
+			return
 		}
 	case "agent_message_chunk", "user_message_chunk":
 		var content struct{ Type, Text string }
@@ -1357,6 +1383,7 @@ func (c *chatSession) event(p acp.Packet) {
 			index = c.appendLocked(role, key, "")
 		}
 		c.appendStreamText(index, content.Text)
+		chatOnly = !recoveryChanged && prevCount > 0
 	case "tool_call", "tool_call_update":
 		if u.Meta.Fx.Tool.Internal {
 			c.byID["hidden-tool:"+u.ToolID] = -1
@@ -1454,6 +1481,7 @@ func (c *chatSession) event(p acp.Packet) {
 			m.Ended = time.Now()
 		}
 		c.markMessageDirtyLocked(index)
+		chatOnly = !recoveryChanged && prevCount > 0
 	case "session_info_update":
 		// fx names the conversation. It arrives after the first turn, which
 		// is what tells the rail to show this name instead of guessing from
@@ -1471,10 +1499,15 @@ func (c *chatSession) event(p acp.Packet) {
 			c.contextTotal = u.Size
 		}
 	case "notice":
-		c.notices = append(c.notices, truncateText(u.Title, 8000))
-		if len(c.notices) > 8 {
-			c.notices = c.notices[len(c.notices)-8:]
+		start := 0
+		if len(c.notices) >= 8 {
+			start = len(c.notices) - 7
 		}
+		next := make([]string, 0, len(c.notices)-start+1)
+		next = append(next, c.notices[start:]...)
+		next = append(next, truncateText(u.Title, 8000))
+		c.notices = next
+		chatOnly = !recoveryChanged
 	default:
 		if !recoveryChanged {
 			c.mu.Unlock()
@@ -1487,6 +1520,10 @@ func (c *chatSession) event(p acp.Packet) {
 		// Persist outside c.mu: writing the record must not make the next
 		// frame wait for the disk.
 		c.saveStats()
+	}
+	if chatOnly {
+		c.invalidateChat()
+		return
 	}
 	c.invalidate()
 }
@@ -1595,20 +1632,29 @@ func (c *chatSession) send(text string, images []promptImage, mentions []promptM
 		return false
 	}
 	if c.busy {
-		if len(images) > 0 {
+		if len(images) > 0 || !appending || c.stopping {
 			c.mu.Unlock()
 			return false
 		}
-		steering := c.steering
-		c.mu.Unlock()
-		switch {
-		case steering && appending:
-			return c.steer(text, mentions)
-		case appending:
-			return c.queue(text, mentions)
-		default:
-			return false
+		if c.steering {
+			if c.client == nil {
+				c.mu.Unlock()
+				return false
+			}
+			client, sid := c.client, c.sessionID
+			index := c.appendLocked("user", "", text)
+			c.messages[index].Done = true
+			c.mu.Unlock()
+			c.invalidate()
+			go c.deliverSteer(client, sid, text, mentions)
+			return true
 		}
+		c.queued = append(c.queued, queuedPrompt{text: text, mentions: mentions})
+		index := c.appendLocked("user", "", text)
+		c.messages[index].Done = true
+		c.mu.Unlock()
+		c.invalidate()
+		return true
 	}
 	// The turn is a stats producer from the moment it is reserved. A quit
 	// that has begun must not admit another one (Q5).
@@ -1666,6 +1712,7 @@ func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []pro
 	}
 	err := client.Call(c.ctx, "session/prompt", map[string]any{"sessionId": sid, "prompt": promptBlocks(text, images, mentions)}, &result)
 	c.mu.Lock()
+	wasStopping := c.stopping
 	c.busy = false
 	c.stopping = false
 	c.ignoreRecovery = false
@@ -1690,7 +1737,11 @@ func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []pro
 			c.outputTokens += result.Usage.OutputTokens
 		}
 	}
-	next, hasNext := c.nextQueuedLocked()
+	var next activeTurn
+	var hasNext bool
+	if err == nil && !wasStopping {
+		next, hasNext = c.nextQueuedLocked()
+	}
 	c.mu.Unlock()
 	if result.Usage != nil {
 		c.saveStats()
@@ -1816,7 +1867,7 @@ func imageNames(images []promptImage) []string {
 // call must not clear busy or mark the transcript done (§8 step 7).
 func (c *chatSession) steer(text string, mentions []promptMention) bool {
 	c.mu.Lock()
-	if !c.ready || !c.busy || !c.steering || c.closed || c.client == nil {
+	if !c.ready || !c.busy || c.stopping || !c.steering || c.closed || c.client == nil {
 		c.mu.Unlock()
 		return false
 	}
@@ -1825,32 +1876,34 @@ func (c *chatSession) steer(text string, mentions []promptMention) bool {
 	c.messages[index].Done = true
 	c.mu.Unlock()
 	c.invalidate()
-	go func() {
-		params := map[string]any{
-			"sessionId": sid,
-			"prompt":    promptBlocks(text, nil, mentions),
-			"_meta":     map[string]any{"fx": map[string]bool{"steer": true}},
-		}
-		var result json.RawMessage
-		if err := client.Call(c.ctx, "session/prompt", params, &result); err != nil {
-			// The turn itself is still running; report the failure without
-			// ending it, so the user can decide to stop or retry.
-			c.mu.Lock()
-			if !c.closed {
-				c.problem = err.Error()
-			}
-			c.mu.Unlock()
-			c.invalidate()
-		}
-	}()
+	go c.deliverSteer(client, sid, text, mentions)
 	return true
+}
+
+func (c *chatSession) deliverSteer(client *acp.Client, sid, text string, mentions []promptMention) {
+	params := map[string]any{
+		"sessionId": sid,
+		"prompt":    promptBlocks(text, nil, mentions),
+		"_meta":     map[string]any{"fx": map[string]bool{"steer": true}},
+	}
+	var result json.RawMessage
+	if err := client.Call(c.ctx, "session/prompt", params, &result); err != nil {
+		// The turn itself is still running; report the failure without
+		// ending it, so the user can decide to stop or retry.
+		c.mu.Lock()
+		if !c.closed {
+			c.problem = err.Error()
+		}
+		c.mu.Unlock()
+		c.invalidate()
+	}
 }
 
 // queue holds a message typed while a turn is running and fx cannot steer.
 // It is shown in the transcript immediately and delivered when the turn ends.
 func (c *chatSession) queue(text string, mentions []promptMention) bool {
 	c.mu.Lock()
-	if !c.ready || !c.busy || c.closed {
+	if !c.ready || !c.busy || c.stopping || c.closed {
 		c.mu.Unlock()
 		return false
 	}
@@ -2109,9 +2162,16 @@ func (c *chatSession) applyAdvancedLocked(configID, value string) {
 // applyConfig records a locally accepted value on the option it belongs to.
 // The caller holds c.mu.
 func (c *chatSession) applyConfig(configID, value string) {
+	var next []conversation.ConfigOption
 	for i := range c.configs {
-		if c.configs[i].ID == configID {
-			c.configs[i].CurrentValue = value
+		if c.configs[i].ID == configID && c.configs[i].CurrentValue != value {
+			if next == nil {
+				next = append([]conversation.ConfigOption(nil), c.configs...)
+			}
+			next[i].CurrentValue = value
 		}
+	}
+	if next != nil {
+		c.configs = next
 	}
 }

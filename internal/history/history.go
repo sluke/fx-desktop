@@ -86,7 +86,11 @@ func ReadBatch(ctx context.Context, read Reader, request Request) Result {
 			r.Problem = err.Error()
 			break
 		}
-		if page.NextCursor != "" && (page.NextCursor == r.Cursor || r.Cursors[page.NextCursor] || r.cursors[page.NextCursor]) {
+		if page.HasMore && page.NextCursor == "" {
+			r.Problem = "History returned an invalid pagination cursor"
+			break
+		}
+		if page.HasMore && (page.NextCursor == r.Cursor || r.Cursors[page.NextCursor] || r.cursors[page.NextCursor]) {
 			r.Problem = "History cursor repeated; refresh or retry."
 			break
 		}
@@ -106,8 +110,13 @@ func ReadBatch(ctx context.Context, read Reader, request Request) Result {
 			}
 			queue = append(queue, Session{ID: entry.ID, Title: entry.Title, Workspace: entry.WorkspaceRoot, UpdatedAtMS: entry.UpdatedAtMS, Turns: entry.Turns})
 		}
-		r.Cursor = page.NextCursor
-		r.Exhausted = page.NextCursor == ""
+		if !page.HasMore {
+			r.Cursor = ""
+			r.Exhausted = true
+		} else {
+			r.Cursor = page.NextCursor
+			r.Exhausted = page.NextCursor == ""
+		}
 	}
 	r.Entries = slices.Clone(queue[:min(maxEntries, len(queue))])
 	r.Pending = slices.Clone(queue[min(maxEntries, len(queue)):])

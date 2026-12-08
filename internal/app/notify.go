@@ -53,6 +53,24 @@ func attentionDelta(previous map[string]bool, sums []chrome.SessionSummary) (fre
 // It runs on the app loop (see Session.view), which is why attention and
 // badge need no lock: this is their only writer.
 func (c *Coordinator) notifyAttention(sums []chrome.SessionSummary) {
+	needingCount := 0
+	allKnown := true
+	for _, sum := range sums {
+		if !sum.Status.NeedsAttention() {
+			continue
+		}
+		needingCount++
+		if !c.attention[sum.ID] {
+			allKnown = false
+		}
+	}
+	if allKnown && needingCount == len(c.attention) && (needingCount == 0 || needingCount == 1) {
+		if needingCount != c.badge {
+			c.badge = needingCount
+			mygo.App.SetBadgeCount(needingCount)
+		}
+		return
+	}
 	fresh, needing := attentionDelta(c.attention, sums)
 	c.attention = needing
 	if n := len(needing); n != c.badge {

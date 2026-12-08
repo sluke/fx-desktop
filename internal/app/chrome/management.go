@@ -224,25 +224,32 @@ const toolControlHeight = 30
 
 var toolRadioStyle = style.Of(style.FontSize(TypeControl), style.Height(toolControlHeight), style.Align(style.Center))
 
-func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
+func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClose func()) {
 	if state.BodyScroll == nil {
 		state.BodyScroll = ui.NewScrollState()
 	}
 	c := ui.Current()
-
-	width, height := c.Size().Get().Width, c.Size().Get().Height
+	size := c.Size()
 	if state.Page == "" {
 		state.Page = "Account"
 	}
-	tabColumnWidth := toolPageColumnWidth(width)
 	selectedPage := ui.NewSignal(state.Page)
+	outputSig := ui.NewSignal(state.Output)
 	selectPage := func(page string) {
 		state.Page = page
 		selectedPage.Set(page)
 		state.Output = ""
+		outputSig.Set("")
 		state.BodyScroll.ScrollTo(0, 0)
 	}
-	sheetWithSignal(&state.Open, p, "Workspace tools", height-48, func(open *ui.Signal[bool]) {
+	sheetWithClose(&state.Open, p, "Workspace tools", -1, func() {
+		if h.Close != nil {
+			h.Close()
+		}
+		if onClose != nil {
+			onClose()
+		}
+	}, func(open *ui.Signal[bool]) {
 		ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
 			ui.Row().Style(style.Width(style.Fill), style.Padding(Space5, Space7), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 				sheetTitle("Workspace tools", p.InkStrong)
@@ -250,9 +257,6 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 
 				ui.Button("Close").Style(style.FontSize(TypeControl), style.BorderWidth(0), style.Background(p.Surface), style.TextColor(p.InkMuted)).OnClick(func() {
 					open.Set(false)
-					if h.Close != nil {
-						h.Close()
-					}
 				})
 			})
 			ui.Column().Style(style.Width(style.Fill), style.Padding(Space0, toolTabPaddingX, Space4, toolTabPaddingX), style.Gap(toolTabGapX), style.NoShrink(true)).Children(func() {
@@ -262,7 +266,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 						for _, page := range row {
 							page := page
 
-							button := ui.Button(page).Label("Tools: "+page).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.Padding(Space2, Space3), style.Width(tabColumnWidth), style.NoShrink(true), style.BorderWidth(0), style.Radius(RadiusChip)).Disabled(state.Busy).OnClick(func() {
+							button := ui.Button(page).Label("Tools: "+page).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.Padding(Space2, Space3), style.Width(func() float32 { return toolPageColumnWidth(size.Get().Width) }), style.NoShrink(true), style.BorderWidth(0), style.Radius(RadiusChip)).Disabled(state.Busy).OnClick(func() {
 								selectPage(page)
 								if page == "Models" && len(state.Models) == 0 && h.Run != nil {
 									h.Run("models")
@@ -349,12 +353,12 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 						}
 					}
 
-					if state.Output != "" {
+					ui.Show(func() bool { return outputSig.Get() != "" }, func() {
 						ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(150)).Label("Workspace tool output").Children(func() {
 
-							ui.Text(state.Output).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Padding(Space4, Space5), style.Background(p.Sunken)).Selectable()
+							ui.Text(outputSig.Get).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Padding(Space4, Space5), style.Background(p.Sunken)).Selectable()
 						})
-					}
+					})
 
 					ui.DynamicOn(selectedPage.Get, func(page string) {
 						switch page {
@@ -631,7 +635,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 						case "Sessions":
 							section("Saved sessions")
 							button("Browse history…", "sessions")
-							field("Session id", &state.SessionID)
+							sessionIDInput := field("Session id", &state.SessionID)
 							ui.Row().Style(style.Gap(Space4)).Children(func() {
 								button("Inspect session", "session-inspect")
 								button("Recover corrupt session", "session-recover")
@@ -688,6 +692,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 											return
 										}
 										state.SessionID = agent.CLIRef
+										sessionIDInput.Set(agent.CLIRef)
 									})
 								})
 							}
@@ -874,8 +879,8 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 
 								ui.Radio(choiceAllowScope, "user", "All workspaces").Style(style.FontSize(TypeControl))
 							})
+							choiceAllowKind := bindFormValue(&state.AllowKind)
 							ui.RadioGroup(func() {
-								choiceAllowKind := bindFormValue(&state.AllowKind)
 
 								ui.Radio(choiceAllowKind, "tool", "Tool").Style(style.FontSize(TypeControl))
 
@@ -885,7 +890,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 
 								ui.Radio(choiceAllowKind, "domain", "Web fetch domain").Style(style.FontSize(TypeControl))
 							})
-							if state.AllowKind == "tool" {
+							ui.Show(func() bool { return choiceAllowKind.Get() == "tool" }, func() {
 								ui.RadioGroup(func() {
 									choiceAllowTool := bindFormValue(&state.AllowTool)
 									for _, tool := range []struct{ key, label string }{
@@ -897,9 +902,9 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 										ui.Radio(choiceAllowTool, tool.key, tool.label).Style(style.FontSize(TypeControl))
 									}
 								})
-							} else {
+							}, func() {
 								field("Command, URL or domain", &state.AllowPattern)
-							}
+							})
 							allow := func(action string) {
 								if state.Busy || h.Allowlist == nil {
 									return
@@ -991,7 +996,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 								button("Disable capture", "capture-off")
 							})
 						case "Skills":
-							field("Filter skills", &state.SkillQuery)
+							skillFilter := field("Filter skills", &state.SkillQuery)
 							ui.Row().Style(style.Gap(Space4)).Children(func() {
 								button("Refresh skills", "skills-load")
 								ui.Button("Open workspace skills").Style(style.FontSize(TypeControl)).Disabled(state.Busy || h.OpenPath == nil || state.Project == "").OnClick(func() {
@@ -1003,43 +1008,45 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette) {
 							if state.SkillProblem != "" {
 								statusLine(state.SkillProblem)
 							}
-							query := strings.ToLower(strings.TrimSpace(state.SkillQuery))
-							shown := 0
-							ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(280)).Children(func() {
-								ui.Column().Style(style.Width(style.Fill), style.Gap(Space3)).Children(func() {
-									for _, skill := range state.Skills {
-										if query != "" && !strings.Contains(strings.ToLower(skill.Name), query) && !strings.Contains(strings.ToLower(skill.Description), query) {
-											continue
-										}
-										shown++
-										skill := skill
-
-										ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
-											ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
-
-												ui.Text(skill.Name).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
-
-												ui.Text(skill.Source).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
-												ui.Button("Open").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(h.OpenPath == nil).OnClick(func() {
-													if h.OpenPath != nil {
-														h.OpenPath(skill.Path)
-													}
-												})
-											})
-											if skill.Description != "" {
-
-												ui.Text(skill.Description).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+							ui.DynamicOn(skillFilter.Get, func(value string) {
+								query := strings.ToLower(strings.TrimSpace(value))
+								shown := 0
+								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(280)).Children(func() {
+									ui.Column().Style(style.Width(style.Fill), style.Gap(Space3)).Children(func() {
+										for _, skill := range state.Skills {
+											if query != "" && !strings.Contains(strings.ToLower(skill.Name), query) && !strings.Contains(strings.ToLower(skill.Description), query) {
+												continue
 											}
-										})
-									}
-									if shown == 0 {
+											shown++
+											skill := skill
 
-										ui.Text("No skills match the filter.").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
-									}
+											ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+												ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
+
+													ui.Text(skill.Name).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+
+													ui.Text(skill.Source).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+													ui.Button("Open").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(h.OpenPath == nil).OnClick(func() {
+														if h.OpenPath != nil {
+															h.OpenPath(skill.Path)
+														}
+													})
+												})
+												if skill.Description != "" {
+
+													ui.Text(skill.Description).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+												}
+											})
+										}
+										if shown == 0 {
+
+											ui.Text("No skills match the filter.").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
+										}
+									})
 								})
-							})
 
-							ui.Textf("%d shown", shown).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+								ui.Textf("%d shown", shown).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+							})
 						case "Slack":
 							ui.Row().Style(style.Gap(Space4)).Children(func() {
 								button("Refresh status", "slack-status")

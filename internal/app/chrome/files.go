@@ -57,31 +57,89 @@ func agentContextDynamicKey(a Agent) string {
 // fileBrowserPanel is the workspace tree. Rows come already flattened and
 // ordered by the app, which is the only side that reads the disk; this panel
 // only decides how they look and what a click means.
-func fileBrowserPanel(h Host, p Palette) {
-	d := h.Files
-	fileBrowserHead(h, p)
-	switch {
-	case d.Problem != "":
-		fileBrowserMessage(p, d.Problem)
-	case len(d.Rows) == 0 && d.Loading:
-		fileBrowserMessage(p, "Reading workspace…")
-	case len(d.Rows) == 0:
-		fileBrowserMessage(p, "This folder is empty")
-	default:
-		// The tree is a virtual list: a folder can hold hundreds of entries
-		// and a deep tree thousands, so only the rows on screen are built.
-		ui.List(d.Rows, func(row FileRow) struct {
-			path string
-			more bool
-		} {
-			return struct {
+func fileBrowserPanel(host func() Host, p Palette) {
+	type headKey struct {
+		root, byModified     string
+		canSort, canRefresh  bool
+	}
+	ui.DynamicOn(func() headKey {
+		h := host()
+		sortKey := "name"
+		if h.Files.ByModified {
+			sortKey = "mod"
+		}
+		return headKey{
+			root:       h.Files.Root,
+			byModified: sortKey,
+			canSort:    h.Actions.ToggleFileSort != nil,
+			canRefresh: h.Actions.RefreshFiles != nil,
+		}
+	}, func(headKey) {
+		fileBrowserHead(host(), p)
+	})
+	type bodyKey struct {
+		mode    string
+		problem string
+	}
+	ui.DynamicOn(func() bodyKey {
+		d := host().Files
+		switch {
+		case d.Problem != "":
+			return bodyKey{mode: "problem", problem: d.Problem}
+		case len(d.Rows) == 0 && d.Loading:
+			return bodyKey{mode: "loading"}
+		case len(d.Rows) == 0:
+			return bodyKey{mode: "empty"}
+		default:
+			return bodyKey{mode: "list"}
+		}
+	}, func(k bodyKey) {
+		switch k.mode {
+		case "problem":
+			fileBrowserMessage(p, k.problem)
+		case "loading":
+			fileBrowserMessage(p, "Reading workspace…")
+		case "empty":
+			fileBrowserMessage(p, "This folder is empty")
+		default:
+			rows := ui.NewMemoFunc(func() []FileRow { return host().Files.Rows }, func(a, b []FileRow) bool {
+				if len(a) != len(b) {
+					return false
+				}
+				for i := range a {
+					if a[i] != b[i] {
+						return false
+					}
+				}
+				return true
+			})
+			// The tree is a virtual list: a folder can hold hundreds of entries
+			// and a deep tree thousands, so only the rows on screen are built.
+			ui.List(rows.Get, func(row FileRow) struct {
 				path string
 				more bool
-			}{row.Abs, row.More}
-		}, func(row FileRow, _ ui.ListRow) {
-			fileBrowserRow(h, p, row)
-		}).Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Padding(Space1, Space2, Space5, Space2)).Label("Workspace files")
+			} {
+				return struct {
+					path string
+					more bool
+				}{row.Abs, row.More}
+			}, func(row FileRow, lr ui.ListRow) {
+				fileBrowserRow(host, p, row, lr)
+			}).Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Padding(Space1, Space2, Space5, Space2)).Label("Workspace files")
+		}
+	})
+}
+
+func findFileRow(rows []FileRow, abs string, more bool, hint int) (FileRow, bool) {
+	if hint >= 0 && hint < len(rows) && rows[hint].Abs == abs && rows[hint].More == more {
+		return rows[hint], true
 	}
+	for i := range rows {
+		if rows[i].Abs == abs && rows[i].More == more {
+			return rows[i], true
+		}
+	}
+	return FileRow{}, false
 }
 
 // fileBrowserHead names the root and offers a fresh read. The footer already
@@ -127,17 +185,24 @@ func fileBrowserMessage(p Palette, text string) {
 // with the platform's default application. Both carry the external-open
 // affordance, so a folder can also be handed to Finder without being
 // expanded first.
-func fileBrowserRow(h Host, p Palette, row FileRow) {
+func fileBrowserRow(host func() Host, p Palette, row FileRow, lr ui.ListRow) {
+	latest := func() FileRow {
+		if cur, ok := findFileRow(host().Files.Rows, row.Abs, row.More, lr.Index()); ok {
+			return cur
+		}
+		return row
+	}
 	if row.More {
 
-		ui.Row().Style(s.Width(s.Fill), s.Padding(Space1, 6+float32(row.Depth)*12, Space1, Space3)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Padding(Space1, Space3, Space1, 6+float32(row.Depth)*12)).Children(func() {
 
-			mono(ui.Text(row.Name)).Style(s.FontSize(TypeBadge), s.TextColor(p.InkFaint), s.SingleLine(true))
+			mono(ui.Text(func() string { return latest().Name })).Style(s.FontSize(TypeBadge), s.TextColor(p.InkFaint), s.SingleLine(true))
 		})
 		return
 	}
 	indent := float32(row.Depth) * 12
 	bg := p.Surface
+	h := host()
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
 
 		btn := ui.ButtonBase().Label(row.Abs).Tooltip(row.Abs).
@@ -145,20 +210,36 @@ func fileBrowserRow(h Host, p Palette, row FileRow) {
 		stateSurface(btn, p, false)
 		switch {
 		case row.Dir && h.Actions.ToggleFileDir != nil:
-			btn.OnClick(func() { h.Actions.ToggleFileDir(row.Path) })
+			btn.OnClick(func() {
+				if fn := host().Actions.ToggleFileDir; fn != nil {
+					fn(row.Path)
+				}
+			})
 		case !row.Dir && h.Actions.OpenFile != nil:
-			btn.OnClick(func() { h.Actions.OpenFile(row.Path) })
+			btn.OnClick(func() {
+				if fn := host().Actions.OpenFile; fn != nil {
+					fn(row.Path)
+				}
+			})
 		}
 		// The context menu is the way to choose the kind of app: a file can
 		// go to the text editor or to whatever owns its type. A folder has
 		// no text editor to open in — the default application is Finder.
 		if h.Actions.OpenFile != nil || h.Actions.OpenFileInEditor != nil {
 			btn.ContextMenu(func(m *ui.Menu) {
-				if !row.Dir && h.Actions.OpenFileInEditor != nil {
-					m.Item("Open with Text Editor").OnClick(func() { h.Actions.OpenFileInEditor(row.Path) })
+				if !row.Dir && host().Actions.OpenFileInEditor != nil {
+					m.Item("Open with Text Editor").OnClick(func() {
+						if fn := host().Actions.OpenFileInEditor; fn != nil {
+							fn(row.Path)
+						}
+					})
 				}
-				if h.Actions.OpenFile != nil {
-					m.Item("Open with Default Application").OnClick(func() { h.Actions.OpenFile(row.Path) })
+				if host().Actions.OpenFile != nil {
+					m.Item("Open with Default Application").OnClick(func() {
+						if fn := host().Actions.OpenFile; fn != nil {
+							fn(row.Path)
+						}
+					})
 				}
 			})
 		}
@@ -168,12 +249,12 @@ func fileBrowserRow(h Host, p Palette, row FileRow) {
 				// The chevron slot is always present, so files line up with
 				// the folders they sit beside.
 				if row.Dir {
-					deg := float32(0)
-					if row.Expanded {
-						deg = 90
-					}
-
-					ui.Icon(IconChevron).Style(s.FontSize(IconCompact), s.TextColor(p.InkMuted), s.NoShrink(true)).Style(s.Rotate(deg))
+					ui.Icon(IconChevron).Style(s.FontSize(IconCompact), s.TextColor(p.InkMuted), s.NoShrink(true)).Style(s.Rotate(func() float32 {
+						if latest().Expanded {
+							return 90
+						}
+						return 0
+					}))
 				} else {
 					ui.Box().Style(s.Width(11), s.NoShrink(true))
 				}
@@ -191,19 +272,23 @@ func fileBrowserRow(h Host, p Palette, row FileRow) {
 					ui.Button("").Label("Open "+row.Name+" with the default application").
 						Tooltip("Open with default application").
 						Style(s.Width(18), s.Height(18), s.Padding(Space0), s.BorderWidth(0), s.Background(bg)).
-						OnClick(func() { h.Actions.OpenFile(row.Path) }).Children(func() {
+						OnClick(func() {
+							if fn := host().Actions.OpenFile; fn != nil {
+								fn(row.Path)
+							}
+						}).Children(func() {
 
 						ui.Icon(IconExternal).Style(s.FontSize(IconTiny), s.TextColor(p.InkFaint))
 					})
 				}
 			})
 		})
-		if row.Note != "" {
+		ui.Show(func() bool { return latest().Note != "" }, func() {
 
-			ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, 8+indent+16, Space1, Space3)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, Space3, Space1, 8+indent+16)).Children(func() {
 
-				mono(ui.Text(row.Note)).Style(s.FontSize(TypeBadge), s.TextColor(p.InkMuted), s.SingleLine(true), s.MinWidth(0))
+				mono(ui.Text(func() string { return latest().Note })).Style(s.FontSize(TypeBadge), s.TextColor(p.InkMuted), s.SingleLine(true), s.MinWidth(0))
 			})
-		}
+		})
 	})
 }

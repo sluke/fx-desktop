@@ -282,17 +282,74 @@ func unescapeMention(runes []rune) string {
 }
 
 // ResolvePath resolves a mention to a file in the project. An absolute path,
-// or one that climbs out of the project, is not a mention: the file is read
-// and given to fx, so it has to be one of this project's own.
+// a Windows drive-relative path or reserved device name, or one that climbs
+// out of the project, is not a mention: the file is read and given to fx, so
+// it has to be one of this project's own.
 func ResolvePath(project, token string) (string, bool) {
-	if token == "" || filepath.IsAbs(token) {
+	if token == "" || strings.IndexByte(token, 0) >= 0 {
 		return "", false
 	}
-	clean := filepath.Clean(filepath.FromSlash(token))
+	p := filepath.FromSlash(token)
+	if !filepath.IsLocal(p) {
+		return "", false
+	}
+	clean := filepath.Clean(p)
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return "", false
 	}
 	return filepath.Join(project, clean), true
+}
+
+// isWindowsLocalPath checks Windows-specific lexical containment rules
+// (drive-relative paths like "C:foo", rooted paths like "\foo", ".." escapes,
+// and reserved DOS device names like CON/COM1/LPT1/NUL) so cross-platform
+// tests can verify Windows containment rules on any host OS.
+func isWindowsLocalPath(token string) bool {
+	if token == "" || strings.IndexByte(token, 0) >= 0 {
+		return false
+	}
+	// Reject leading slash/backslash or drive prefix (e.g. C:, C:\, C:..\foo).
+	if token[0] == '/' || token[0] == '\\' {
+		return false
+	}
+	if len(token) >= 2 && token[1] == ':' && ((token[0] >= 'a' && token[0] <= 'z') || (token[0] >= 'A' && token[0] <= 'Z')) {
+		return false
+	}
+	depth := 0
+	for _, seg := range strings.FieldsFunc(token, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			depth--
+			if depth < 0 {
+				return false
+			}
+			continue
+		}
+		if isWindowsReservedDevice(seg) {
+			return false
+		}
+		depth++
+	}
+	return depth > 0
+}
+
+func isWindowsReservedDevice(seg string) bool {
+	// Trim trailing dots/spaces and check base name before the first dot.
+	base := strings.TrimRight(seg, ". ")
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	upper := strings.ToUpper(base)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
+		return upper[3] >= '1' && upper[3] <= '9'
+	}
+	return false
 }
 
 // MentionDir is a file's folder as a row shows it: the folder, and nothing for

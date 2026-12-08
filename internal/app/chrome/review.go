@@ -67,11 +67,10 @@ func reviewDrawer(host func() Host, sh *ShellState, p Palette) {
 	}), s.Height(s.Fill), s.Background(p.Surface), s.BorderColor(p.Hairline), s.BorderWidth(0, 1, 0, 0)).
 		Children(func() {
 			ui.DynamicOn(func() string { return reviewIndexKey(host()) }, func(string) {
-				h := host()
-				reviewHeader(h, p)
-				hairlineH(p)
-				reviewFiles(h, p)
+				reviewHeader(host(), p)
 			})
+			hairlineH(p)
+			reviewFiles(host, p)
 			hairlineH(p)
 			ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
 				ui.DynamicOn(func() string { return reviewDiffKey(host()) }, func(string) {
@@ -91,14 +90,14 @@ func reviewIndexKey(h Host) string {
 	if d.Totals != nil {
 		adds, dels = d.Totals.Adds, d.Totals.Dels
 	}
-	return fmt.Sprintf("git=%d\x1en=%d\x1e+%d-%d\x1e%s\x1e%d\x1e%t\x1e%t\x1e%s",
-		d.GitGen, len(d.Changes), adds, dels, d.Branch, d.Workspace, d.ListTruncated, d.CountsUnknown, d.Selected)
+	return fmt.Sprintf("git=%d\x1en=%d\x1e+%d-%d\x1e%s\x1e%d\x1e%t\x1e%t",
+		d.GitGen, len(d.Changes), adds, dels, d.Branch, d.Workspace, d.ListTruncated, d.CountsUnknown)
 }
 
 func reviewDiffKey(h Host) string {
 	d := h.Review
-	return fmt.Sprintf("diff=%d\x1ebusy=%t\x1esel=%s\x1enote=%s\x1eomit=%d\x1en=%d\x1eunconf=%t",
-		d.DiffGen, d.Busy, d.Selected, d.Note, d.Omitted, len(d.Diff), d.SelectedUnconfirmed)
+	return fmt.Sprintf("diff=%d\x1ebusy=%t\x1esel=%s\x1enote=%s\x1eomit=%d\x1en=%d\x1ehas=%t\x1eunconf=%t",
+		d.DiffGen, d.Busy, d.Selected, d.Note, d.Omitted, len(d.Diff), len(d.Changes) > 0, d.SelectedUnconfirmed)
 }
 
 func reviewWriteKey(h Host, sh *ShellState) string {
@@ -185,41 +184,63 @@ func reviewSummary(d ReviewData) string {
 // (git status lists every untracked file), and building them all each frame
 // cost 120ms at 5000 changes. Only the rows on screen are built now; the
 // list still shrinks to its content when there are fewer.
-func reviewFiles(h Host, p Palette) {
-	d := h.Review
-	if len(d.Changes) == 0 {
-		if d.ListTruncated {
-			emptyState(p, IconFile, "Change list incomplete")
+func reviewFiles(host func() Host, p Palette) {
+	type emptyKey struct {
+		hasChanges bool
+		truncated  bool
+		workspace  WorkspaceState
+	}
+	ui.DynamicOn(func() emptyKey {
+		d := host().Review
+		return emptyKey{hasChanges: len(d.Changes) > 0, truncated: d.ListTruncated, workspace: d.Workspace}
+	}, func(k emptyKey) {
+		if !k.hasChanges {
+			if k.truncated {
+				emptyState(p, IconFile, "Change list incomplete")
+				return
+			}
+			switch k.workspace {
+			case WorkspaceFailed:
+				emptyState(p, IconAlert, "Could not read the workspace")
+			case WorkspaceNotRepo:
+				emptyState(p, IconFile, "Not a git repository — nothing to review here")
+			case WorkspaceRepo:
+				emptyState(p, IconCheck, "Working tree clean")
+			default:
+				emptyState(p, IconFile, "Reading workspace…")
+			}
 			return
 		}
-		switch d.Workspace {
-		case WorkspaceFailed:
-			emptyState(p, IconAlert, "Could not read the workspace")
-		case WorkspaceNotRepo:
-			emptyState(p, IconFile, "Not a git repository — nothing to review here")
-		case WorkspaceRepo:
-			emptyState(p, IconCheck, "Working tree clean")
-		default:
-			emptyState(p, IconFile, "Reading workspace…")
-		}
-		return
-	}
-	ui.List(d.Changes, func(change Change) string { return change.Path }, func(change Change, _ ui.ListRow) {
-		reviewFileRow(h, p, change)
-	}).Style(s.MaxHeight(reviewListHeight), s.Width(s.Fill)).Label("Changed files")
+		changes := ui.NewMemoFunc(func() []Change { return host().Review.Changes }, func(a, b []Change) bool {
+			if len(a) != len(b) {
+				return false
+			}
+			for i := range a {
+				if a[i] != b[i] {
+					return false
+				}
+			}
+			return true
+		})
+		ui.List(changes.Get, func(change Change) string { return change.Path }, func(change Change, _ ui.ListRow) {
+			reviewFileRow(host, p, change)
+		}).Style(s.MaxHeight(reviewListHeight), s.Width(s.Fill)).Label("Changed files")
+	})
 }
 
 // reviewFileRow is one path in the index.
-func reviewFileRow(h Host, p Palette, ch Change) {
-	selected := ch.Path == h.Review.Selected
+func reviewFileRow(host func() Host, p Palette, ch Change) {
+	selected := func() bool { return host().Review.Selected == ch.Path }
 	row := ui.Row().Style(s.Width(s.Fill), s.Padding(Space2, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
-	if h.Actions.SelectChange != nil {
-		row.OnClick(func() { h.Actions.SelectChange(ch.Path) })
-	}
+	row.OnClick(func() {
+		if fn := host().Actions.SelectChange; fn != nil {
+			fn(ch.Path)
+		}
+	})
 	// Selected and hovered rows share the sidebar's lifted surface (T50),
 	// not a sunken well.
 
-	stateSurface(row, p, selected)
+	stateSurfaceWhen(row, p, selected)
 	meta := ch.Kind
 	if ch.Adds > 0 || ch.Dels > 0 {
 		meta = "+" + itoa(ch.Adds) + " −" + itoa(ch.Dels)
@@ -227,7 +248,7 @@ func reviewFileRow(h Host, p Palette, ch Change) {
 	row.Children(func() {
 		markText(p, ch.Kind)
 
-		ui.Text(ch.Path).Style(s.Font(MonoFont), s.FontSize(TypeControl), s.TextColor(inkFor(p, selected)), s.SingleLine(true), s.MinWidth(0))
+		ui.Text(ch.Path).Style(s.Font(MonoFont), s.FontSize(TypeControl), s.TextColor(func() s.Color { return inkFor(p, selected()) }), s.SingleLine(true), s.MinWidth(0))
 		ui.Box().Style(s.Grow(1))
 
 		ui.Text(meta).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))

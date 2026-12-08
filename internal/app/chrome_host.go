@@ -121,11 +121,58 @@ func (c *Coordinator) signIn(s *ProjectWindow) {
 	c.openCommandSession("fx login", "", "login")
 }
 
+type actionsCacheKey struct {
+	valid           bool
+	parent          *mygo.Window
+	chat            *chatSession
+	term            bool
+	hasProject      bool
+	canTakeImages   bool
+	canInterrupt    bool
+	canChooseConfig bool
+	canChooseModel  bool
+	notRepo         bool
+}
+
 // sessionActions extends the shared actions with the ones only a project
 // session offers: new sessions, palette dispatch, commits, slash commands
 // typed into the terminal, and the fx launch options.
 func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
-	a := c.chromeActions(s.winSnapshot())
+	parent := s.winSnapshot()
+	key := actionsCacheKey{
+		valid:      true,
+		parent:     parent,
+		chat:       s.chat,
+		term:       s.term != nil,
+		hasProject: s.project != "",
+	}
+	if s.chat != nil {
+		s.chat.mu.Lock()
+		key.canTakeImages = s.chat.images
+		key.canInterrupt = s.chat.busy && !s.chat.stopping && s.chat.client != nil
+		if s.chat.ready && !s.chat.busy && !s.chat.configuring && len(s.chat.configs) > 0 {
+			key.canChooseConfig = true
+			for _, opt := range s.chat.configs {
+				if opt.ID == "model" && len(opt.Options) > 0 {
+					key.canChooseModel = true
+					break
+				}
+			}
+		}
+		s.chat.mu.Unlock()
+	} else if s.term != nil {
+		s.mu.Lock()
+		key.canInterrupt = !s.exited
+		s.mu.Unlock()
+	}
+	if s.project != "" {
+		key.notRepo = s.workspace.state() == chrome.WorkspaceNotRepo
+	}
+	if s.actionsKey == key {
+		return s.actionsCache
+	}
+
+	a := c.chromeActions(parent)
 	a.NewSession = nativeAction(func() {
 		if s.chat != nil {
 			s.replaceConversation(nil)
@@ -137,7 +184,7 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 	// The palette only offers the attach rows where fx really takes images
 	// and there is a native session to send them from: a row that opens
 	// nothing is a lie (§A.8).
-	if s.chat != nil && s.chat.canTakeImages() {
+	if key.canTakeImages {
 		a.AttachImage = nativeAction(func() { c.pickImage(s) })
 		a.PasteImage = nativeAction(func() { c.pasteImage(s) })
 	}
@@ -150,28 +197,21 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 	// git and fx-session actions here would offer buttons that cannot
 	// work; left nil, the rail hides them instead.
 	if s.chat != nil {
-		s.chat.mu.Lock()
-		if s.chat.busy && !s.chat.stopping && s.chat.client != nil {
+		if key.canInterrupt {
 			a.InterruptSession = s.chat.stopTurn
 		}
-		if s.chat.ready && !s.chat.busy && !s.chat.configuring && len(s.chat.configs) > 0 {
+		if key.canChooseConfig {
 			a.ChooseConfig = s.openConfig
-			for _, opt := range s.chat.configs {
-				if opt.ID == "model" && len(opt.Options) > 0 {
-					a.ChooseModel = func() { s.openConfig("model") }
-					break
-				}
-			}
 		}
-		s.chat.mu.Unlock()
-	} else if s.term != nil {
-		s.mu.Lock()
-		if !s.exited {
-			a.InterruptSession = func() { s.term.Send([]byte{3}) }
+		if key.canChooseModel {
+			a.ChooseModel = func() { s.openConfig("model") }
 		}
-		s.mu.Unlock()
+	} else if s.term != nil && key.canInterrupt {
+		a.InterruptSession = func() { s.term.Send([]byte{3}) }
 	}
 	if s.project == "" {
+		s.actionsKey = key
+		s.actionsCache = a
 		return a
 	}
 	a.ManageWorkspace = func() { c.openManagement(s) }
@@ -184,7 +224,7 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 	// ever show either: the rail's Changes line says so, and neither the
 	// strip nor the palette offers a dead end. The menu item stays, as the
 	// console's does, and opens that same answer.
-	if s.workspace.state() != chrome.WorkspaceNotRepo {
+	if !key.notRepo {
 		a.ToggleReview = nativeAction(func() { c.toggleReview(s) })
 	}
 	a.CloseReview = nativeAction(func() { c.closeReview(s) })
@@ -221,6 +261,8 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 	// not a session call: the strip and the palette must open the same panel
 	// rather than keep one each.
 	a.StageAll = nativeAction(func() { c.stageAll(s) })
+	s.actionsKey = key
+	s.actionsCache = a
 	return a
 }
 
@@ -263,48 +305,53 @@ func (c *Coordinator) focusAttentionFocused(w *mygo.Window) {
 }
 
 func (c *Coordinator) shellFor(w *mygo.Window) *chrome.ShellState {
+	sh, _ := c.shellTargetFor(w)
+	return sh
+}
+
+func (c *Coordinator) shellTargetFor(w *mygo.Window) (*chrome.ShellState, *mygo.Window) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if w != nil {
 		for _, s := range c.sessions {
 			if s.winSnapshot() == w {
-				return &s.shell
+				return &s.shell, w
 			}
 		}
 	}
 	if c.pickerWin != nil && w == c.pickerWin {
-		return &c.pickerState.shell
+		return &c.pickerState.shell, c.pickerWin
 	}
 	if c.welcomeWin != nil && w == c.welcomeWin {
-		return &c.welcomeState.shell
+		return &c.welcomeState.shell, c.welcomeWin
 	}
 	if c.prefsWin != nil && w == c.prefsWin {
-		return &c.prefsShell
+		return &c.prefsShell, c.prefsWin
 	}
 	// No window identified (or the shortcut arrived without one): act on
 	// the frontmost session rather than doing nothing.
 	for _, s := range c.sessions {
-		if w := s.winSnapshot(); w != nil && !w.IsDestroyed() {
-			return &s.shell
+		if win := s.winSnapshot(); win != nil && !win.IsDestroyed() {
+			return &s.shell, win
 		}
 	}
 	if len(c.sessions) > 0 {
-		return &c.sessions[0].shell
+		return &c.sessions[0].shell, c.sessions[0].winSnapshot()
 	}
-	return nil
+	return nil, nil
 }
 
 func (c *Coordinator) toggleSidebar(w *mygo.Window) {
-	sh := c.shellFor(w)
+	sh, target := c.shellTargetFor(w)
 	if sh == nil {
 		return
 	}
 	sh.SidebarOpen = !sh.SidebarOpen
-	c.invalidateWin(w)
+	c.invalidateWin(target)
 }
 
 func (c *Coordinator) openPalette(w *mygo.Window) {
-	sh := c.shellFor(w)
+	sh, target := c.shellTargetFor(w)
 	if sh == nil {
 		return
 	}
@@ -312,7 +359,7 @@ func (c *Coordinator) openPalette(w *mygo.Window) {
 	// typed last time: the palette is a launcher, not a sticky search box.
 	// The rule lives in chrome so that the magnifier obeys it too.
 	chrome.OpenPalette(sh)
-	c.invalidateWin(w)
+	c.invalidateWin(target)
 }
 
 func (c *Coordinator) invalidateWin(w *mygo.Window) {
@@ -362,6 +409,7 @@ func (c *Coordinator) runCommand(s *ProjectWindow, id string) {
 		}
 	case "ask":
 		s.shell.AskOpen = true
+		s.invalidate()
 	case "session-settings":
 		if s.chat != nil {
 			s.openConfig("")

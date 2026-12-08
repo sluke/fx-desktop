@@ -68,7 +68,11 @@ func resolve(value, source string) (string, error) {
 	switch {
 	case err == nil && !info.IsDir():
 		return "", fmt.Errorf("%s must be a folder, got a file at %q", source, value)
-	case err != nil && !errors.Is(err, fs.ErrNotExist):
+	case err != nil && errors.Is(err, fs.ErrNotExist):
+		if linfo, lerr := os.Lstat(root); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%s must not be a dangling symbolic link at %q", source, value)
+		}
+	case err != nil:
 		// Permission denied, a file in place of a parent folder, and similar
 		// failures are reported rather than silently replaced by another
 		// store.

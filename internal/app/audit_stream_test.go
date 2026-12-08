@@ -21,10 +21,10 @@ func auditMountedChat(tb testing.TB, rows int) (*ProjectWindow, *ui.Tester) {
 	project := tb.TempDir()
 	c := NewCoordinator()
 	s := &ProjectWindow{coord: c, project: project, shell: chrome.DefaultShell()}
-	chat := &chatSession{ready: true, busy: true, sessionID: "audit", changed: s.invalidate}
+	chat := &chatSession{ready: true, busy: true, sessionID: "audit", changed: s.invalidate, chatChanged: s.invalidateChat, transcriptSeq: 1}
 	for i := 0; i < rows; i++ {
 		chat.messages = append(chat.messages, chrome.ChatMessage{
-			ID: uint64(i + 1), Role: "assistant", Text: fmt.Sprintf("Audit row %05d", i), Done: i < rows-1,
+			ID: uint64(i + 1), Version: 1, Role: "assistant", Text: fmt.Sprintf("Audit row %05d", i), Done: i < rows-1,
 		})
 	}
 	s.chat = chat
@@ -39,7 +39,7 @@ func auditStream(s *ProjectWindow, ts *ui.Tester, text string) {
 	s.chat.messages[last].Text = text
 	s.chat.markMessageDirtyLocked(last)
 	s.chat.mu.Unlock()
-	s.chat.invalidate()
+	s.chat.invalidateChat()
 	ts.Frame()
 	ts.Frame()
 }
