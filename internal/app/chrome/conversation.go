@@ -416,32 +416,29 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						})
 					})
 				})
-				ui.DynamicOn(func() struct {
-					data uint64
-					cfg  uint64
-				} {
-					return struct {
-						data uint64
-						cfg  uint64
-					}{revision(), configRevision.Get()}
-				}, func(struct {
-					data uint64
-					cfg  uint64
-				}) {
-					h := current()
-					if state.AdvancedOpen || state.ConfigListOpen || state.ConfigOpen != "" {
-						ui.Shortcut(0, ui.KeyEscape, func() {
-							state.AdvancedOpen = false
-							closeConfig(state)
-							state.Input.Focus()
-						})
+				ui.DynamicOn(func() string {
+					configRevision.Get()
+					revision()
+					return configOpenKey(state)
+				}, func(key string) {
+					if key == "closed" {
+						return
 					}
+					ui.Shortcut(0, ui.KeyEscape, func() {
+						state.AdvancedOpen = false
+						closeConfig(state)
+						state.Input.Focus()
+					})
 					if state.AdvancedOpen {
-						advancedSettings(state, h, p)
+						ui.DynamicOn(func() string { return configPanelDynamicKey(current(), state) }, func(string) {
+							advancedSettings(state, current(), p)
+						})
 					} else if state.ConfigListOpen {
-						configOverview(state, h, p)
+						ui.DynamicOn(func() string { return configPanelDynamicKey(current(), state) }, func(string) {
+							configOverview(state, current(), p)
+						})
 					} else if state.ConfigOpen != "" {
-						configDropdown(state, h, p)
+						configDropdown(state, current, p)
 					}
 				})
 				// The composer is the drop target: a file dropped on the
@@ -688,12 +685,11 @@ func composerRowDynamicKey(h ConversationHost, state *ConversationState) string 
 		h.Busy, h.Stopping, h.Recovery, h.Thought, h.Preparing, h.Permission != nil, h.Queued,
 		len(state.Attachments), h.CanSteer, h.ConfigChanging, h.Problem, h.Ready, h.SwitchWorkspace != nil,
 		strings.TrimSpace(state.Draft) != "")
-	for _, label := range configStripLabels(h.Configs) {
-		b.WriteString(label)
-		b.WriteByte('\x1e')
+	for _, o := range selectableConfigs(h.Configs) {
+		fmt.Fprintf(&b, "%s\x1e%s\x1e%s\x1f", o.ID, configButtonLabel(o), o.CurrentValue)
 	}
 	if mode, ok := ModeConfig(h.Configs); ok {
-		b.WriteString(permissionButtonLabel(mode))
+		fmt.Fprintf(&b, "mode=%s\x1e%s\x1e%d\x1f", mode.ID, permissionButtonLabel(mode), len(mode.Options))
 	}
 	return b.String()
 }

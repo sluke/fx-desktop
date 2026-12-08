@@ -1,6 +1,7 @@
 package chrome
 
 import (
+	"fmt"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -37,6 +38,10 @@ type ReviewData struct {
 	// that is not busy: a binary file, or a path git did not answer for.
 	Busy bool
 	Note string
+	// GitGen and DiffGen name the published working-tree and selection
+	// snapshots. Chat transcript publishes leave them unchanged.
+	GitGen  uint64
+	DiffGen uint64
 }
 
 // reviewWide is the drawer's width. It is wide enough for a monospace diff
@@ -51,20 +56,59 @@ const reviewListHeight = 168
 // reviewDrawer is the review surface. It replaced a section of the rail and a
 // pair of buttons in its footer: a list of file names you cannot read the
 // change in is not a review (§4.3, step 5).
-func reviewDrawer(h Host, sh *ShellState, p Palette, width float32) {
+func reviewDrawer(host func() Host, sh *ShellState, p Palette) {
+	size := ui.Current().Size()
 	// FillHeight, not Fill: Fill sets the width to 100% and would swallow
 	// the conversation beside the drawer.
 
-	ui.Column().Style(s.NoShrink(true), s.Width(width), s.Height(s.Fill), s.Background(p.Surface), s.BorderColor(p.Hairline), s.BorderWidth(0, 1, 0, 0)).
+	ui.Column().Style(s.NoShrink(true), s.Width(func() float32 {
+		_, review := paneWidths(size.Get().Width, host(), sh)
+		return review
+	}), s.Height(s.Fill), s.Background(p.Surface), s.BorderColor(p.Hairline), s.BorderWidth(0, 1, 0, 0)).
 		Children(func() {
-			reviewHeader(h, p)
+			ui.DynamicOn(func() string { return reviewIndexKey(host()) }, func(string) {
+				h := host()
+				reviewHeader(h, p)
+				hairlineH(p)
+				reviewFiles(h, p)
+			})
 			hairlineH(p)
-			reviewFiles(h, p)
+			ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+				ui.DynamicOn(func() string { return reviewDiffKey(host()) }, func(string) {
+					reviewDiff(host(), p)
+				})
+			})
 			hairlineH(p)
-			ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() { reviewDiff(h, p) })
-			hairlineH(p)
-			reviewActions(h, sh, p)
+			ui.DynamicOn(func() string { return reviewWriteKey(host(), sh) }, func(string) {
+				reviewActions(host(), sh, p)
+			})
 		})
+}
+
+func reviewIndexKey(h Host) string {
+	d := h.Review
+	adds, dels := 0, 0
+	if d.Totals != nil {
+		adds, dels = d.Totals.Adds, d.Totals.Dels
+	}
+	return fmt.Sprintf("git=%d\x1en=%d\x1e+%d-%d\x1e%s\x1e%d\x1e%t\x1e%t\x1e%s",
+		d.GitGen, len(d.Changes), adds, dels, d.Branch, d.Workspace, d.ListTruncated, d.CountsUnknown, d.Selected)
+}
+
+func reviewDiffKey(h Host) string {
+	d := h.Review
+	return fmt.Sprintf("diff=%d\x1ebusy=%t\x1esel=%s\x1enote=%s\x1eomit=%d\x1en=%d\x1eunconf=%t",
+		d.DiffGen, d.Busy, d.Selected, d.Note, d.Omitted, len(d.Diff), d.SelectedUnconfirmed)
+}
+
+func reviewWriteKey(h Host, sh *ShellState) string {
+	d := h.Review
+	busy := false
+	if sh != nil {
+		busy = sh.GitWriteBusy
+	}
+	return fmt.Sprintf("%d\x1e%d\x1e%t\x1e%t\x1e%t\x1e%t",
+		d.Workspace, len(d.Changes), d.ListTruncated, h.Actions.Commit != nil, h.Actions.StageAll != nil, busy)
 }
 
 // reviewHeader is what the drawer is about: how much changed, in which

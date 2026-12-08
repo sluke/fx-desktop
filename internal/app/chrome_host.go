@@ -591,7 +591,8 @@ func (c *Coordinator) sessionData(s *ProjectWindow) chrome.SidebarData {
 		FxVersion:   c.fxVersionSnapshot(),
 		Recent:      c.recentPaths(),
 	}
-	git, gitErr := s.workspace.gitSnapshot()
+	git, gitErr, snap := s.workspace.gitView()
+	d.GitSnap = snap
 	if git != nil {
 		d.Changes = git.Changes
 		d.ChangesIncomplete = git.incomplete()

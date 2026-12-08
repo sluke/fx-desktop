@@ -52,8 +52,9 @@ type fileBrowser struct {
 	// same tree many times between two changes, so it is rebuilt lazily on the
 	// first frame after a write instead of on every repaint. Both fields are
 	// guarded by the owning window's workspace.mu.
-	rows  []chrome.FileRow
-	dirty bool
+	rows     []chrome.FileRow
+	dirty    bool
+	revision uint64
 }
 
 func newFileBrowser() *fileBrowser {
@@ -73,6 +74,7 @@ func newFileBrowser() *fileBrowser {
 func (fb *fileBrowser) markDirty() {
 	fb.dirty = true
 	fb.rows = nil
+	fb.revision++
 }
 
 // projected returns the visible rows. It walks the tree only when one of its
@@ -347,6 +349,7 @@ func (c *Coordinator) sessionFiles(s *ProjectWindow) chrome.FileBrowserData {
 	// after a listing or expansion change still walks the tree here, under
 	// workspace.mu, but that is once per change instead of once per frame.
 	d.Rows = fb.projected(s.project)
+	d.Revision = fb.revision
 	return d
 }
 

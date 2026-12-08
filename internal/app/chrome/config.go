@@ -108,6 +108,49 @@ func closeConfig(state *ConversationState) {
 	state.ConfigQuery = ""
 }
 
+// configPanelDynamicKey fingerprints the configuration overlays. Unrelated
+// transcript publishes leave it unchanged so pickers keep focus.
+func configPanelDynamicKey(h ConversationHost, state *ConversationState) string {
+	if state == nil || (!state.AdvancedOpen && !state.ConfigListOpen && state.ConfigOpen == "") {
+		return "closed"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "adv=%t\x1elist=%t\x1eopen=%s\x1e",
+		state.AdvancedOpen, state.ConfigListOpen, state.ConfigOpen)
+	if state.AdvancedOpen {
+		fmt.Fprintf(&b, "ready=%t\x1ecfgchg=%t\x1eadvprob=%s\x1eeff=%s\x1efast=%t\x1eultra=%t\x1esetadv=%t",
+			h.Ready, h.ConfigChanging, h.AdvancedProblem, h.Effort, h.Fast, h.Ultra, h.SetAdvanced != nil)
+		return b.String()
+	}
+	options := h.Configs
+	if !state.ConfigListOpen {
+		if option, ok := findConfig(h.Configs, state.ConfigOpen); ok {
+			options = []ConfigOption{option}
+		}
+	}
+	for _, o := range options {
+		fmt.Fprintf(&b, "%s\x1e%s\x1e%s\x1e%d\x1f", o.ID, o.Name, o.CurrentValue, len(o.Options))
+		for _, choice := range o.Options {
+			fmt.Fprintf(&b, "%s\x1e%s\x1f", choice.Value, choice.Name)
+		}
+	}
+	fmt.Fprintf(&b, "ready=%t\x1ecfgchg=%t", h.Ready, h.ConfigChanging)
+	return b.String()
+}
+
+func configOpenKey(state *ConversationState) string {
+	switch {
+	case state.AdvancedOpen:
+		return "advanced"
+	case state.ConfigListOpen:
+		return "list"
+	case state.ConfigOpen != "":
+		return "open\x1e" + state.ConfigOpen
+	default:
+		return "closed"
+	}
+}
+
 // The strip's geometry, named because the composer decides what fits on its
 // row from the same arithmetic the strip lays out with: a button carries its
 // label at configLabelSize with configButtonPad on each side, a fixed folder
@@ -318,36 +361,61 @@ func advancedSettings(state *ConversationState, h ConversationHost, p Palette) {
 // configDropdown is the picker for one config option. It opens directly above
 // the composer instead of as a window-level sheet: it belongs to this
 // conversation, and a long model list scrolls inside it.
-func configDropdown(state *ConversationState, h ConversationHost, p Palette) {
-	option, ok := findConfig(h.Configs, state.ConfigOpen)
-	if !ok {
+func configDropdown(state *ConversationState, host func() ConversationHost, p Palette) {
+	if _, ok := findConfig(host().Configs, state.ConfigOpen); !ok {
 		closeConfig(state)
 		return
 	}
 
 	ui.Column().Style(style.Width(style.Fill), style.MaxHeight(260), style.Radius(RadiusControl), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline), style.Overflow(style.Clip)).
 		Children(func() {
-			ui.Row().Style(style.Width(style.Fill), style.Padding(Space4, Space5), style.Align(style.Center), style.Gap(Space4)).Children(func() {
+			ui.DynamicOn(func() string {
+				option, ok := findConfig(host().Configs, state.ConfigOpen)
+				if !ok {
+					return ""
+				}
+				return configLabel(option)
+			}, func(label string) {
+				if label == "" {
+					closeConfig(state)
+					return
+				}
+				ui.Row().Style(style.Width(style.Fill), style.Padding(Space4, Space5), style.Align(style.Center), style.Gap(Space4)).Children(func() {
 
-				mono(ui.Text(configLabel(option))).Style(style.FontSize(TypeLabel), style.FontWeight(500), style.TextColor(p.InkStrong), style.SingleLine(true))
-				ui.Box().Style(style.Grow(1))
+					mono(ui.Text(label)).Style(style.FontSize(TypeLabel), style.FontWeight(500), style.TextColor(p.InkStrong), style.SingleLine(true))
+					ui.Box().Style(style.Grow(1))
 
-				ui.Button("Close").Style(style.FontSize(TypeLabel), style.BorderWidth(0), style.Background(p.Surface), style.TextColor(p.InkMuted)).
-					OnClick(func() { closeConfig(state) })
+					ui.Button("Close").Style(style.FontSize(TypeLabel), style.BorderWidth(0), style.Background(p.Surface), style.TextColor(p.InkMuted)).
+						OnClick(func() { closeConfig(state) })
+				})
 			})
 			// A filter only earns its space when the list is long enough to
-			// need one; three permission modes do not.
+			// need one; three permission modes do not. It stays mounted while
+			// the heading and the choices publish.
 
 			query := bindFormValue(&state.ConfigQuery)
-			if len(option.Options) > 8 {
+			ui.Show(func() bool {
+				option, ok := findConfig(host().Configs, state.ConfigOpen)
+				return ok && len(option.Options) > 8
+			}, func() {
 				ui.Row().Style(style.Width(style.Fill), style.Padding(Space0, Space5, Space3, Space5)).Children(func() {
 
 					ui.TextInput(query).Placeholder("Filter…").Style(style.FontSize(TypeInput), style.BorderWidth(0), style.Background(p.Surface), style.Width(style.Fill))
 				})
-			}
+			})
 			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(200)).Children(func() {
-				ui.DynamicOn(query.Get, func(input string) {
-					q := strings.ToLower(strings.TrimSpace(input))
+				ui.DynamicOn(func() string {
+					if _, ok := findConfig(host().Configs, state.ConfigOpen); !ok {
+						return query.Get()
+					}
+					return configPanelDynamicKey(host(), state) + "\x1e" + query.Get()
+				}, func(string) {
+					option, ok := findConfig(host().Configs, state.ConfigOpen)
+					if !ok {
+						return
+					}
+					h := host()
+					q := strings.ToLower(strings.TrimSpace(query.Peek()))
 					shown := 0
 
 					for _, choice := range option.Options {
@@ -363,8 +431,9 @@ func configDropdown(state *ConversationState, h ConversationHost, p Palette) {
 							Disabled(!h.Ready || h.ConfigChanging || h.SetConfig == nil).
 							OnClick(func() {
 								closeConfig(state)
-								if !active && h.SetConfig != nil {
-									h.SetConfig(option.ID, choice.Value)
+								latest := host()
+								if !active && latest.SetConfig != nil {
+									latest.SetConfig(option.ID, choice.Value)
 								}
 							}).
 							Children(func() {

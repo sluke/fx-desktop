@@ -210,6 +210,37 @@ func clampSidebarWidth(width, window float32) float32 {
 	return width
 }
 
+// paneWidths is the sidebar and review widths that fit this window.
+// SidebarWidth stays the user's preference; the returned sidebar is the
+// clamped position the split and the review drawer both use.
+func paneWidths(window float32, h Host, sh *ShellState) (sidebar, review float32) {
+	if sh == nil {
+		return 0, 0
+	}
+	inspector := inspectorWidth(window, h, sh)
+	if sh.ReviewOpen {
+		reserve := float32(0)
+		if sh.SidebarOpen {
+			reserve = sidebarMinWide
+		}
+		review = clampReviewWidth(window - reserve - inspector)
+	}
+	if sh.SidebarOpen {
+		sidebar = clampSidebarWidth(sh.SidebarWidth, window-review-inspector)
+	}
+	return sidebar, review
+}
+
+func normalizeSidebarPreference(width float32) float32 {
+	if width < sidebarMinWide {
+		return sidebarMinWide
+	}
+	if width > sidebarMaxWide {
+		return sidebarMaxWide
+	}
+	return width
+}
+
 // AskRequest is the native Quick ask form's complete fx ask surface. Empty
 // values mean "let fx use its default". Ask access uses the console TTY.
 type AskRequest struct {
@@ -331,7 +362,10 @@ type SidebarData struct {
 	Recent            []string
 	Changes           []Change
 	ChangesIncomplete bool
-	Saved             []SavedSession
+	// GitSnap is the accepted working-tree snapshot. The rail subscribes to
+	// it instead of formatting every change on a chat publish.
+	GitSnap uint64
+	Saved   []SavedSession
 
 	// Workspace is the project's git as the rail's Changes line reads it.
 	Workspace WorkspaceState
@@ -525,15 +559,12 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 }
 
 func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, dark func() bool, shellRedraw func() uint64) {
-	ctx := ui.Current()
 	ui.DynamicOn(func() frameLayoutKey {
 		shellRedraw()
 		h := read()
-		window := ctx.Size().Get().Width
 		return frameLayoutKey{
 			centerOnly: h.CenterOnly, sidebarOpen: sh.SidebarOpen, reviewOpen: sh.ReviewOpen,
-			dark:            dark(),
-			inspectorVisible: inspectorWidth(window, h, sh) > 0,
+			dark: dark(),
 		}
 	}, func(frameLayoutKey) {
 		frameBody(read, colors(), sh)
@@ -541,15 +572,15 @@ func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, dark
 }
 
 type frameLayoutKey struct {
-	centerOnly       bool
-	sidebarOpen      bool
-	reviewOpen       bool
-	dark             bool
-	inspectorVisible bool
+	centerOnly  bool
+	sidebarOpen bool
+	reviewOpen  bool
+	dark        bool
 }
 
 func frameBody(host func() Host, p Palette, sh *ShellState) {
 	c := ui.Current()
+	size := c.Size()
 	h := host()
 	if h.CenterOnly {
 		ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
@@ -565,22 +596,7 @@ func frameBody(host func() Host, p Palette, sh *ShellState) {
 		})
 	} else {
 		ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
-
-			window := c.Size().Get().Width
-			h = host()
-			// The rail, the conversation, the drawer and the inspector
-			// share one window, and each clamp keeps mainMinWide for
-			// the conversation. Each therefore has to know what the
-			// others take: reserving the same minimum out of the same
-			// width twice is how the conversation got squeezed below
-			// the minimum both of them promised it.
-			drawer := float32(0)
-			if sh.ReviewOpen {
-				drawer = clampReviewWidth(window - float32(sidebarMinWide))
-			}
-			inspector := inspectorWidth(window, h, sh)
 			if sh.SidebarOpen {
-				sh.SidebarWidth = clampSidebarWidth(sh.SidebarWidth, window-drawer-inspector)
 				sidebarSplit(host, p, sh).Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill))
 			} else {
 				ui.Box().Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() { mainPanel(host, p) })
@@ -588,17 +604,16 @@ func frameBody(host func() Host, p Palette, sh *ShellState) {
 			// The drawer sits beside the work rather than over it: the
 			// change under review stays readable while the agent keeps
 			// going in the conversation next to it.
-			if sh.ReviewOpen {
-				rail := float32(0)
-				if sh.SidebarOpen {
-					rail = sh.SidebarWidth
-				}
-				width := clampReviewWidth(window - rail)
-				ui.Dynamic(func() { reviewDrawer(host(), sh, p, width) })
-			}
-			if inspector > 0 {
-				ui.Dynamic(func() { inspectorPanel(host(), sh, p, inspector) })
-			}
+			ui.Show(func() bool { return sh.ReviewOpen }, func() {
+				reviewDrawer(host, sh, p)
+			})
+			ui.Show(func() bool {
+				return inspectorWidth(size.Get().Width, host(), sh) > 0
+			}, func() {
+				ui.DynamicOn(func() string { return filesPanelDynamicKey(host()) }, func(string) {
+					inspectorPanel(host, sh, p)
+				})
+			})
 		})
 	}
 }
@@ -610,7 +625,31 @@ func sidebarSplit(host func() Host, p Palette, sh *ShellState) ui.Element {
 	base := ui.Current().Theme()
 	divider := *base
 	divider.Border = p.Hairline
-	width := bindFormValue(&sh.SidebarWidth)
+	sh.SidebarWidth = normalizeSidebarPreference(sh.SidebarWidth)
+	width := ui.NewSignal(sh.SidebarWidth)
+	size := ui.Current().Size()
+	applyWidth := func(effective float32) {
+		if width.Peek() != effective {
+			width.Set(effective)
+		}
+	}
+	ui.Watch(width.Get, func(now, _ float32) {
+		// A layout clamp publishes the effective width of the current
+		// preference. Only a different value is the user moving the split.
+		sidebar, _ := paneWidths(size.Get().Width, host(), sh)
+		if now == sidebar && now != sh.SidebarWidth {
+			return
+		}
+		sh.SidebarWidth = normalizeSidebarPreference(now)
+		sidebar, _ = paneWidths(size.Get().Width, host(), sh)
+		applyWidth(sidebar)
+	})
+	ui.Watch(func() float32 {
+		sidebar, _ := paneWidths(size.Get().Width, host(), sh)
+		return sidebar
+	}, func(effective, _ float32) {
+		applyWidth(effective)
+	})
 	return ui.Themed(&divider).Children(func() {
 		ui.Split(width, func() {
 			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {

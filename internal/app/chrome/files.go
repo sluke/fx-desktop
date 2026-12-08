@@ -1,7 +1,9 @@
 package chrome
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -33,6 +35,23 @@ type FileBrowserData struct {
 	Rows       []FileRow
 	Loading    bool
 	Problem    string
+	// Revision bumps when listings or expansion change; unrelated chat
+	// publishes leave it unchanged.
+	Revision uint64
+}
+
+// filesPanelDynamicKey fingerprints the Files inspector. Chat transcript
+// publishes leave it unchanged so the virtual list keeps its scroll position.
+func filesPanelDynamicKey(h Host) string {
+	d := h.Files
+	return fmt.Sprintf("rev=%d\x1esort=%t\x1eroot=%s\x1eload=%t\x1eprob=%s",
+		d.Revision, d.ByModified, d.Root, d.Loading, d.Problem)
+}
+
+func agentContextDynamicKey(a Agent) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "ctx=%d\x1e%d\x1e%s", a.ContextUsed, a.ContextTotal, a.Tokens)
+	return b.String()
 }
 
 // fileBrowserPanel is the workspace tree. Rows come already flattened and

@@ -32,7 +32,7 @@ func reviewTestHost(d ReviewData) (Host, *ShellState) {
 func reviewTester(h *Host, sh *ShellState) *ui.Tester {
 	return ui.NewTester(func() {
 		c := ui.Current()
-		reviewDrawer(*h, sh, palette(c.Theme()), reviewWide)
+		reviewDrawer(func() Host { return *h }, sh, palette(c.Theme()))
 	}, 460, 720)
 }
 
@@ -40,7 +40,7 @@ func testPublishedReview(h *Host, sh *ShellState) (*ui.Tester, func()) {
 	snapshot := ui.NewSignalFunc(*h, nil)
 	tester := ui.NewTester(func() {
 		c := ui.Current()
-		ui.Dynamic(func() { reviewDrawer(snapshot.Get(), sh, palette(c.Theme()), reviewWide) })
+		ui.Dynamic(func() { reviewDrawer(func() Host { return snapshot.Get() }, sh, palette(c.Theme())) })
 	}, 460, 720)
 	return tester, func() {
 		snapshot.Set(*h)
@@ -404,14 +404,21 @@ func TestFrameGivesWayToTheDrawerWhenBothPanesAreOpen(t *testing.T) {
 	ts := ui.NewTester(func() { Frame(h) }, float32(window), float32(800))
 	ts.Frame()
 
-	drawer := clampReviewWidth(window - float32(sidebarMinWide))
-	conversation := float32(window) - sh.SidebarWidth - drawer
+	if sh.SidebarWidth != float32(sidebarMaxWide) {
+		t.Fatalf("opening Review changed the preferred rail width to %v", sh.SidebarWidth)
+	}
+	sidebar, drawer := paneWidths(window, h, sh)
+	conversation := float32(window) - sidebar - drawer
 	if conversation < float32(mainMinWide)-1 {
 		t.Fatalf("rail %v + drawer %v leave the conversation %v wide, want at least %v",
-			sh.SidebarWidth, drawer, conversation, mainMinWide)
+			sidebar, drawer, conversation, mainMinWide)
 	}
-	if sh.SidebarWidth < float32(sidebarMinWide) {
-		t.Fatalf("the rail shrank past its own minimum: %v", sh.SidebarWidth)
+	row, ok := ts.Find("a.go")
+	if !ok {
+		t.Fatal("review row missing")
+	}
+	if row.X < float32(window)-drawer-1 {
+		t.Fatalf("review row at %v, want at the clamped drawer %v", row.X, float32(window)-drawer)
 	}
 }
 
@@ -462,7 +469,7 @@ func TestReviewCommitRowUsesTheAppTypeScale(t *testing.T) {
 		c := ui.Current()
 		ApplyTheme("light")
 		ui.Row().Children(func() {
-			reviewDrawer(h, sh, palette(c.Theme()), reviewWide)
+			reviewDrawer(func() Host { return h }, sh, palette(c.Theme()))
 			// The reference controls are the app's working sizes: an
 			// 11px button (as every tools-page button) and a 12px
 			// input (as every form field).

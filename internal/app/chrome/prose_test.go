@@ -88,7 +88,7 @@ func chromeAuditViews() []auditView {
 			c := ui.Current()
 			h, sh := reviewTestHost(ReviewData{Open: true, Workspace: WorkspaceRepo,
 				Changes: []Change{{Path: "a.go", Kind: "M"}}})
-			reviewDrawer(h, sh, palette(c.Theme()), reviewWide)
+			reviewDrawer(func() Host { return h }, sh, palette(c.Theme()))
 		}},
 		{"history", func() {
 			h, sh := testHost()

@@ -141,6 +141,8 @@ func (c *Coordinator) sessionReview(s *ProjectWindow) chrome.ReviewData {
 	s.workspace.mu.Lock()
 	git := s.workspace.git
 	err := s.workspace.gitErr
+	d.GitGen = s.workspace.gitSnap
+	d.DiffGen = s.workspace.reviewSnap
 	d.Selected = s.workspace.reviewPath
 	d.Diff = s.workspace.reviewDiff
 	d.Omitted = s.workspace.reviewMore

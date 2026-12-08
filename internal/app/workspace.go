@@ -30,6 +30,9 @@ type workspaceController struct {
 	// still arrive late, and a mutex alone would let it overwrite the newer
 	// snapshot (N4).
 	gitGen uint64
+	// gitSnap names the accepted working-tree snapshot. gitGen only admits
+	// in-flight reads; the UI follows gitSnap, which moves when content is stored.
+	gitSnap uint64
 	// reviewedAt is when the user last opened the review drawer. With the
 	// last commit time it forms the reviewed watermark: changes newer than
 	// both are what the rail raises.
@@ -45,6 +48,9 @@ type workspaceController struct {
 	// late result through a path comparison; only the selection that is
 	// still the newest may publish (N4).
 	reviewGen uint64
+	// reviewSnap names the accepted diff. It moves when a reply is stored,
+	// not when a read is merely started.
+	reviewSnap uint64
 	// reviewSeen is what the working tree said about the selected file when
 	// its diff was asked for. A later read that says something else means
 	// the diff on screen is no longer the file.
@@ -137,9 +143,15 @@ func (w *workspaceController) cancelFileReads() {
 
 // gitSnapshot is the working-tree state as the last read left it.
 func (w *workspaceController) gitSnapshot() (*GitInfo, error) {
+	info, err, _ := w.gitView()
+	return info, err
+}
+
+// gitView is the accepted snapshot and the identity the UI subscribes to.
+func (w *workspaceController) gitView() (*GitInfo, error, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.git, w.gitErr
+	return w.git, w.gitErr, w.gitSnap
 }
 
 // state is the workspace as the rail and the drawer name it.
@@ -159,6 +171,7 @@ func (w *workspaceController) setGit(info *GitInfo, err error) {
 func (w *workspaceController) setGitLocked(info *GitInfo, err error) {
 	w.git = info
 	w.gitErr = err
+	w.gitSnap++
 	w.reviewStampPath = ""
 	w.reviewStamp = changeStamp{}
 }
@@ -266,6 +279,7 @@ func (w *workspaceController) reviewVerdict(path string) (known, listed, stale, 
 func (w *workspaceController) clearReview() {
 	w.mu.Lock()
 	w.reviewGen++
+	w.reviewSnap++
 	w.reviewPath, w.reviewDiff, w.reviewMore, w.reviewNote, w.reviewBusy = "", nil, 0, "", false
 	w.mu.Unlock()
 }
@@ -284,6 +298,7 @@ func (w *workspaceController) publishReview(gen uint64, path string, lines []wor
 	}
 	w.reviewBusy = false
 	w.reviewDiff, w.reviewMore = lines, omitted
+	w.reviewSnap++
 	switch {
 	case err != nil:
 		w.reviewNote = "git could not read this file's diff"

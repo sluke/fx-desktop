@@ -354,11 +354,8 @@ func sidebarDynamicKey(h Host) string {
 			sum.ID, sum.Status, sum.Title, sum.Branch, sum.Changes, sum.Unread)
 	}
 	d := h.Data
-	fmt.Fprintf(&b, "|%s\x1e%s\x1e%d\x1e%t\x1e%t\x1e%t\x1e%s\x1e",
-		d.ProjectPath, d.FxVersion, d.Workspace, d.ChangesIncomplete, d.Welcome, d.WelcomeBusy, d.WelcomeText)
-	for _, ch := range d.Changes {
-		fmt.Fprintf(&b, "%s\x1e%s\x1e%d\x1e%d\x1f", ch.Path, ch.Kind, ch.Adds, ch.Dels)
-	}
+	fmt.Fprintf(&b, "|%s\x1e%s\x1e%d\x1e%t\x1e%t\x1e%t\x1e%s\x1egit=%d\x1en=%d\x1e",
+		d.ProjectPath, d.FxVersion, d.Workspace, d.ChangesIncomplete, d.Welcome, d.WelcomeBusy, d.WelcomeText, d.GitSnap, len(d.Changes))
 	b.WriteByte('|')
 	for _, sv := range d.Saved {
 		fmt.Fprintf(&b, "%s\x1e%s\x1e%d\x1e%s\x1e%s\x1e%t\x1f", sv.ID, sv.Title, sv.Turns, sv.When, sv.Workspace, sv.Active)
