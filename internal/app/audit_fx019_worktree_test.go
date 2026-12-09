@@ -107,24 +107,25 @@ func TestAuditFx019AskResultAfterCaptureCap(t *testing.T) {
 		t.Skip("shell fixture")
 	}
 	path := filepath.Join(t.TempDir(), "fake-fx")
+	answer := strings.Repeat("answer", 1024)
 	script := `#!/bin/sh
 i=0
 while [ "$i" -lt 50 ]; do
   echo '{"type":"unknown_but_valid","detail":"oversized progress history"}'
   i=$((i+1))
 done
-echo '{"type":"result","final_output":"finished","exit_code":0}'
+echo '{"type":"result","final_output":"` + answer + `","exit_code":0}'
 `
 	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	streams := managementStreamsOutput(t.Context(), path, filepath.Dir(path), 1024, nil, func(string) {})
+	streams := runAskStream(t.Context(), path, filepath.Dir(path), 1024, nil, nil)
 	if streams.err != nil {
 		t.Fatal(streams.err)
 	}
 	output, _, problem := resolveAskStream(streams, false).presentation()
-	if output != "finished" {
-		t.Fatalf("successfully written final result was lost: output=%q problem=%q", output, problem)
+	if output != answer || problem != "" {
+		t.Fatalf("successfully written %d-byte result was lost: output size=%d problem=%q", len(answer), len(output), problem)
 	}
 }
 

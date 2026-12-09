@@ -719,8 +719,9 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 	// The connection owns its own lifetime: the window's ctx cancels the
 	// window's tasks, while fx is stopped through Close's bounded shutdown
 	// (stdin EOF, then a grace period) rather than by cancellation (§2.1).
-	s.chat = newChatSession(c.fxPathSnapshot(), project, args, s.invalidate)
-	s.chat.bindIdentity(c.fxIdentitySnapshot())
+	target := c.fxTargetSnapshot()
+	s.chat = newChatSession(target.path, project, args, s.invalidate)
+	s.chat.bindIdentity(target.identity)
 	s.chat.chatChanged = s.invalidateChat
 	s.chat.stats = c.stats
 	s.swap.window = s
@@ -897,7 +898,11 @@ func (s *ProjectWindow) continueInterrupted() {
 		return
 	}
 	st := s.chat.status()
-	if st.Ready || st.Busy || st.SessionID == "" {
+	sessionID := st.SessionID
+	if sessionID == "" {
+		sessionID = s.chat.resumableSessionID()
+	}
+	if st.Ready || st.Busy || sessionID == "" {
 		return
 	}
 	draft := s.chatUI.Draft
@@ -909,7 +914,7 @@ func (s *ProjectWindow) continueInterrupted() {
 			return
 		}
 	}
-	s.replaceConversationKept([]string{"--resume", st.SessionID}, "", keptComposer{
+	s.replaceConversationKept([]string{"--resume", sessionID}, "", keptComposer{
 		keep:             true,
 		draft:            draft,
 		attachments:      attachments,
@@ -972,8 +977,9 @@ func (s *ProjectWindow) replaceConversationKept(args []string, instructions stri
 	if model != "" {
 		args = append([]string{"--model", model}, args...)
 	}
-	next := newChatSession(s.coord.fxPathSnapshot(), s.project, args, s.invalidate)
-	next.bindIdentity(s.coord.fxIdentitySnapshot())
+	target := s.coord.fxTargetSnapshot()
+	next := newChatSession(target.path, s.project, args, s.invalidate)
+	next.bindIdentity(target.identity)
 	next.chatChanged = s.invalidateChat
 	next.stats = s.coord.stats
 	next.systemInstructions = instructions

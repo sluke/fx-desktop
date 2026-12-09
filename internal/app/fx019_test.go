@@ -145,6 +145,67 @@ func TestContinueRecoveryReportsNoTurn(t *testing.T) {
 	t.Fatalf("no-turn error did not surface: %+v", snap)
 }
 
+func TestContinueRecoveryReplaysHistoryBeforePausedRows(t *testing.T) {
+	c := chatFixtureSetup(t, func(c *chatSession) {
+		c.continueRecovery = true
+		c.adoptPaused([]queuedPrompt{{text: "Unsent follow-up"}, {text: "Second follow-up"}})
+	}, "--resume", "fixture-session")
+	texts, _, statuses := userRows(c.snapshot())
+	if strings.Join(texts, "|") != "Earlier question|Unsent follow-up|Second follow-up" || statuses[1] != "paused" || statuses[2] != "paused" {
+		t.Fatalf("history and paused rows: texts=%q statuses=%q", texts, statuses)
+	}
+}
+
+func TestContinuationFinishesMessagesAndApproval(t *testing.T) {
+	h := newPipeHarness(t, false)
+	go h.chat.continueLoadedTurn(h.chat.client, "s")
+	prompt := h.read("session/prompt")
+	h.update(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "continued",
+		"content": map[string]string{"type": "text", "text": "continued output"}})
+	h.write(map[string]any{"jsonrpc": "2.0", "id": "approval-retracted-by-agent",
+		"method": "session/request_permission", "params": map[string]any{"sessionId": "s",
+			"toolCall": map[string]string{"title": "Read fixture"},
+			"options":  []map[string]string{{"name": "Allow once", "optionId": "allow_once", "kind": "allow_once"}},
+		}})
+	h.finish(prompt, "end_turn")
+	state := h.chat.snapshot()
+	if len(state.Messages) != 1 || state.Messages[0].Text != "continued output" || !state.Messages[0].Done || state.Permission != nil {
+		t.Fatalf("continuation left unfinished state: messages=%+v permission=%+v", state.Messages, state.Permission)
+	}
+}
+
+func TestFailedRecoveryRetainsPausedRowsForRetry(t *testing.T) {
+	for _, failure := range []string{"admission", "handshake"} {
+		t.Run(failure, func(t *testing.T) {
+			c := newChatSession("", t.TempDir(), []string{"--resume", "fixture-session"}, nil)
+			c.continueRecovery = true
+			c.adoptPaused([]queuedPrompt{{text: "first"}, {text: "second"}})
+			if failure == "admission" {
+				c.abandon(errors.New("previous process still owns the writer"))
+			} else {
+				c.fail(errors.New("lost during handshake"))
+			}
+			state := c.snapshot()
+			if state.Problem == "" || state.Ready || len(state.Messages) != 2 || state.PausedQueued != 2 || c.resumableSessionID() != "fixture-session" {
+				t.Fatalf("failed connection lost state: %+v", state)
+			}
+			prompts := c.exportPaused()
+			c.Close()
+			if len(c.exportPaused()) != 0 || len(prompts) != 2 || prompts[0].text != "first" || prompts[1].text != "second" {
+				t.Fatalf("queued prompts were lost or retained after close: %v", prompts)
+			}
+			next := chatFixtureSetup(t, func(next *chatSession) {
+				next.continueRecovery = true
+				next.adoptPaused(prompts)
+			}, "--resume", "fixture-session")
+			texts, _, statuses := userRows(next.snapshot())
+			if strings.Join(texts, "|") != "Earlier question|first|second" || statuses[1] != "paused" || statuses[2] != "paused" {
+				t.Fatalf("retry transcript: texts=%q statuses=%q", texts, statuses)
+			}
+		})
+	}
+}
+
 func TestACPProtocolVersion2IsRefused(t *testing.T) {
 	t.Setenv("FX_DESKTOP_ACP_TEST_PROTOCOL", "2")
 	c := startChatFixture(t, nil)

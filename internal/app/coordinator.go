@@ -46,6 +46,7 @@ type Coordinator struct {
 	fxPath       string
 	fxVersion    string
 	fxIdentity   fxbin.Identity
+	fxFileInfo   os.FileInfo
 	fxAuth       FxAuth
 	fxGeneration uint64
 	// upgradeRunning is the one desktop-started `fx upgrade`. Launch checks
@@ -62,7 +63,10 @@ type Coordinator struct {
 	// fxUnrunnable lists the paths a version query found unrunnable in this
 	// run, newest last. Resolution avoids them when the managed install
 	// offers another binary, and the setup screen names the newest.
-	fxUnrunnable []string
+	// fxUnrunnableInfo records the file stamp that failed so an in-place repair
+	// at the same path is probed again automatically.
+	fxUnrunnable     []string
+	fxUnrunnableInfo map[string]os.FileInfo
 
 	sessions []*ProjectWindow
 	// sessionUse is which saved conversations this app may still write,
@@ -403,7 +407,13 @@ func (c *Coordinator) refreshFx() {
 	// Resolving the executable only inspects files. Never start the CLI
 	// here: Launch, OpenProject, installation and updates call this on the
 	// app loop, and a stalled --version used to freeze every window.
+	c.pruneReplacedUnrunnable()
 	path, err := fxbin.ResolvePathAvoiding(c.fxUnrunnableList()...)
+	var currentInfo os.FileInfo
+	var statErr error
+	if err == nil {
+		currentInfo, statErr = os.Stat(path)
+	}
 	c.mu.Lock()
 	c.fxGeneration++
 	generation := c.fxGeneration
@@ -411,20 +421,61 @@ func (c *Coordinator) refreshFx() {
 		c.fxPath = ""
 		c.fxVersion = ""
 		c.fxIdentity = fxbin.Identity{}
+		c.fxFileInfo = nil
 		c.mu.Unlock()
 		return
 	}
-	if c.fxPath != path {
+	sameFile := c.fxPath == path && statErr == nil && c.fxFileInfo != nil && sameExecutable(c.fxFileInfo, currentInfo)
+	if !sameFile {
 		c.fxVersion = ""
 		c.fxIdentity = fxbin.Identity{}
+		c.fxFileInfo = nil
 	}
 	c.fxPath = path
 	c.mu.Unlock()
+	c.startFxVersionProbe(path, generation)
+}
+
+func (c *Coordinator) startFxVersionProbe(path string, generation uint64) {
 	go func() {
 		if c.refreshFxVersion(path, generation) {
 			mygo.App.WhenReady(c.invalidateFxWindows)
 		}
 	}()
+}
+
+// pruneReplacedUnrunnable drops any previously unrunnable path whose on-disk
+// file has changed, so an in-place repair is resolved and probed again.
+func (c *Coordinator) pruneReplacedUnrunnable() {
+	c.mu.Lock()
+	if len(c.fxUnrunnable) == 0 || len(c.fxUnrunnableInfo) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	checked := make(map[string]os.FileInfo, len(c.fxUnrunnableInfo))
+	for path, info := range c.fxUnrunnableInfo {
+		checked[path] = info
+	}
+	c.mu.Unlock()
+
+	var replaced []string
+	for path, oldInfo := range checked {
+		now, err := os.Stat(path)
+		if err == nil && !sameExecutable(oldInfo, now) {
+			replaced = append(replaced, path)
+		}
+	}
+	if len(replaced) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, path := range replaced {
+		if recorded, ok := c.fxUnrunnableInfo[path]; ok && sameExecutable(recorded, checked[path]) {
+			c.fxUnrunnable = withoutString(c.fxUnrunnable, path)
+			delete(c.fxUnrunnableInfo, path)
+		}
+	}
+	c.mu.Unlock()
 }
 
 // refreshFxVersion never owns a window or holds a lock while waiting on fx.
@@ -439,6 +490,16 @@ func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, at
 	raw, err := fxbin.Version(path)
 	if err != nil {
 		log.Printf("fx version: %v", err)
+		after, statErr := os.Stat(path)
+		if beforeErr != nil || statErr != nil || !sameExecutable(before, after) {
+			// The binary at path changed while this probe was running. Do not
+			// let the old file's failure poison the replacement; retry a bounded
+			// number of times only if this probe is still current.
+			if attempt < 2 && c.fxProbeCurrent(path, generation) {
+				return c.refreshFxVersionAttempt(path, generation, attempt+1)
+			}
+			return false
+		}
 		// A file that exists but cannot run is worse than a missing one:
 		// the setup screen offers a repair, while a broken binary only
 		// produces failed sessions. Treat it as not installed so the
@@ -462,12 +523,17 @@ func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, at
 		retry := false
 		if !stale {
 			c.fxUnrunnable = appendUnique(c.fxUnrunnable, path)
+			if c.fxUnrunnableInfo == nil {
+				c.fxUnrunnableInfo = make(map[string]os.FileInfo)
+			}
+			c.fxUnrunnableInfo[path] = after
 			if nextErr == nil && !containsString(avoid, next) {
 				retry = true
 			} else {
 				c.fxPath = ""
 				c.fxVersion = ""
 				c.fxIdentity = fxbin.Identity{}
+				c.fxFileInfo = nil
 				c.fxBroken = true
 			}
 		}
@@ -510,12 +576,14 @@ func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, at
 		return false
 	}
 	c.fxIdentity = identity
+	c.fxFileInfo = after
 	c.fxVersion = c.fxIdentity.Label
 	c.fxAuth = auth
 	c.fxBroken = false
 	// A path that answered is not unrunnable, whatever an earlier query in
 	// this run found (it may have been repaired or replaced in place).
 	c.fxUnrunnable = withoutString(c.fxUnrunnable, path)
+	delete(c.fxUnrunnableInfo, path)
 	return true
 }
 
@@ -579,6 +647,7 @@ func (c *Coordinator) forgetUnrunnable(path string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fxUnrunnable = withoutString(c.fxUnrunnable, path)
+	delete(c.fxUnrunnableInfo, path)
 }
 
 func containsString(list []string, value string) bool {
@@ -653,25 +722,87 @@ func (c *Coordinator) fxIdentitySnapshot() fxbin.Identity {
 	return c.fxIdentity
 }
 
-// configRelease is the settings-writer's view of the resolved fx.
-// An empty label is unknown: dev and custom builds are not switched locally.
-func (c *Coordinator) configRelease() string {
-	id := c.fxIdentitySnapshot()
-	if !id.Exact {
+// fxTarget is a coherent snapshot of one resolved fx executable and the
+// capabilities established for that exact file. New commands read path and
+// capabilities from the same snapshot rather than separately.
+type fxTarget struct {
+	path     string
+	version  string
+	identity fxbin.Identity
+	fileInfo os.FileInfo
+}
+
+func (t fxTarget) askStreamEvents() bool {
+	return t.identity.Exact && t.identity.AtLeast(0, 0, 19)
+}
+
+func (t fxTarget) supports018() bool {
+	if t.identity.Raw == "" && t.identity.Label == "" {
+		return versionAllows018(t.version)
+	}
+	if !t.identity.Exact {
+		return true
+	}
+	return t.identity.AtLeast(0, 0, 18)
+}
+
+func (t fxTarget) configRelease() string {
+	if !t.identity.Exact {
 		return fxconfig.ReleaseUnknown
 	}
-	if id.AtLeast(0, 0, 19) {
+	if t.identity.AtLeast(0, 0, 19) {
 		return fxconfig.ReleaseAtLeast0019
 	}
 	return fxconfig.ReleaseBefore0019
+}
+
+// fxTargetSnapshot returns a coherent executable path and capability identity.
+// If the file currently at c.fxPath no longer matches the file whose identity
+// was cached, the stale capabilities are dropped immediately so a replacement
+// binary is never offered flags from the previous file.
+func (c *Coordinator) fxTargetSnapshot() fxTarget {
+	c.mu.Lock()
+	target := fxTarget{
+		path:     c.fxPath,
+		version:  c.fxVersion,
+		identity: c.fxIdentity,
+		fileInfo: c.fxFileInfo,
+	}
+	c.mu.Unlock()
+	if target.path != "" && target.fileInfo != nil {
+		if info, err := os.Stat(target.path); err != nil || !sameExecutable(target.fileInfo, info) {
+			var generation uint64
+			c.mu.Lock()
+			if c.fxPath == target.path && sameExecutable(c.fxFileInfo, target.fileInfo) {
+				c.fxVersion = ""
+				c.fxIdentity = fxbin.Identity{}
+				c.fxFileInfo = nil
+				c.fxGeneration++
+				generation = c.fxGeneration
+			}
+			c.mu.Unlock()
+			if generation != 0 {
+				c.startFxVersionProbe(target.path, generation)
+			}
+			target.version = ""
+			target.identity = fxbin.Identity{}
+			target.fileInfo = nil
+		}
+	}
+	return target
+}
+
+// configRelease is the settings-writer's view of the resolved fx.
+// An empty label is unknown: dev and custom builds are not switched locally.
+func (c *Coordinator) configRelease() string {
+	return c.fxTargetSnapshot().configRelease()
 }
 
 // askStreamEvents reports whether Quick Ask's non-interactive path should
 // request --stream-events. Exact 0.0.19 and later do. Older and unknown
 // builds stay on --json.
 func (c *Coordinator) askStreamEvents() bool {
-	id := c.fxIdentitySnapshot()
-	return id.Exact && id.AtLeast(0, 0, 19)
+	return c.fxTargetSnapshot().askStreamEvents()
 }
 
 // fxAuthNotice is the goroutine-safe read of fx's sign-in state, in the shape

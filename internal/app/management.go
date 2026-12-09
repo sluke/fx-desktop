@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -174,14 +177,7 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 // Unknown and dev builds are allowed to report their own capability errors.
 // Block features known to be unavailable only on identified older releases.
 func (c *Coordinator) fxSupports018() bool {
-	id := c.fxIdentitySnapshot()
-	if id.Raw == "" && id.Label == "" {
-		return versionAllows018(c.fxVersionSnapshot())
-	}
-	if !id.Exact {
-		return true
-	}
-	return id.AtLeast(0, 0, 18)
+	return c.fxTargetSnapshot().supports018()
 }
 
 // versionAllows018 parses a display label when no file identity has been
@@ -207,11 +203,12 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 	if state.Busy {
 		return
 	}
-	state.ConfigRelease = c.configRelease()
+	target := c.fxTargetSnapshot()
+	state.ConfigRelease = target.configRelease()
 	state.DeprecatedKeys = append([]string(nil), state.SchemaDeprecated...)
 	switch action {
 	case "session-fork", "doctor-deep", "settings-migrate", "capture-on", "capture-off", "mcp-share", "mcp-isolate":
-		if !c.fxSupports018() {
+		if !target.supports018() {
 			state.Output = "This action requires fx 0.0.18 or later."
 			s.invalidate()
 			return
@@ -659,15 +656,7 @@ type managementOutput struct {
 	latest        string
 	pending       string
 	published     string
-	// each receives every completed stdout line. emit stays throttled.
-	each func(string)
-	// finalFrame is the last legal result object. It is kept even after
-	// the bounded progress prefix has stopped growing.
-	finalFrame string
-	lineBuf    []string
 }
-
-const maxAskResultFrame = 1 << 20
 
 const (
 	progressInterval = 250 * time.Millisecond
@@ -697,8 +686,8 @@ func (b *managementOutput) Write(p []byte) (int, error) {
 
 	emit := b.emit
 	var fire string
-	b.feed(p)
 	if emit != nil {
+		b.feed(p)
 		// pending must always describe the newest unpublished fact (P6a).
 		// When the newest line returns to what was already published, an
 		// older throttled line is stale and must be withdrawn.
@@ -718,16 +707,9 @@ func (b *managementOutput) Write(p []byte) (int, error) {
 			b.pending = b.latest
 		}
 	}
-	lines := b.lineBuf
-	b.lineBuf = nil
 	b.mu.Unlock()
 	if fire != "" {
 		emit(fire)
-	}
-	if b.each != nil {
-		for _, line := range lines {
-			b.each(line)
-		}
 	}
 	return n, nil
 }
@@ -754,10 +736,6 @@ func (b *managementOutput) feed(data []byte) {
 		if trimmed := bytes.TrimSpace(b.current); len(trimmed) > 0 {
 			b.lastLine = append(b.lastLine[:0], trimmed...)
 			have = true
-			b.noteResult(trimmed)
-			if b.each != nil {
-				b.lineBuf = append(b.lineBuf, string(trimmed))
-			}
 		}
 		b.current = b.current[:0]
 		data = data[i+1:]
@@ -773,25 +751,6 @@ func (b *managementOutput) feed(data []byte) {
 // indexLineEnd finds \n or \r without allocating. IndexAny takes a string
 // and its general path can allocate per call, which a 2048-line chunk would
 // turn into one allocation per status line (O5).
-func (b *managementOutput) noteResult(line []byte) {
-	if len(line) == 0 || len(line) > maxAskResultFrame {
-		return
-	}
-	var head struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(line, &head) != nil || head.Type != "result" {
-		return
-	}
-	b.finalFrame = string(line)
-}
-
-func (b *managementOutput) resultFrame() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.finalFrame
-}
-
 func indexLineEnd(data []byte) int {
 	for i, c := range data {
 		if c == '\n' || c == '\r' {
@@ -1078,63 +1037,85 @@ type fxStreams struct {
 	canceled   bool
 	timedOut   bool
 	err        error
+	// askStream holds the single-pass decoded state for `fx ask --stream-events`
+	// when stdout was consumed by askStreamSink. Nil for generic commands.
+	askStream *askStreamSnapshot
 }
 
 func managementStreams(ctx context.Context, executable, dir string, limit int, args ...string) fxStreams {
-	return runManagementStreams(ctx, executable, dir, limit, nil, nil, nil, args...)
+	return runManagementStreams(ctx, executable, dir, limit, false, nil, nil, args...)
 }
 
 // managementStreamsProgress is managementStreams with a throttled stderr
 // sink. Quick Ask uses it so a long turn shows fx's latest line instead of
 // nothing until the process exits.
 func managementStreamsProgress(ctx context.Context, executable, dir string, limit int, progress func(string), args ...string) fxStreams {
-	return runManagementStreams(ctx, executable, dir, limit, progress, nil, nil, args...)
+	return runManagementStreams(ctx, executable, dir, limit, false, progress, nil, args...)
 }
 
-// managementStreamsOutput is managementStreamsProgress with a throttled
-// stdout sink as well. Quick Ask's event stream publishes the newest tool
-// line from stdout and keeps stderr as diagnostics.
-func managementStreamsOutput(ctx context.Context, executable, dir string, limit int, stderrProgress, stdoutProgress func(string), args ...string) fxStreams {
-	return runManagementStreams(ctx, executable, dir, limit, stderrProgress, stdoutProgress, nil, args...)
+// runAskStream executes `fx ask --stream-events`, decoding JSONL frames in a
+// single pass with separate budgets for raw capture, protocol frame size,
+// bounded tool progress, and stderr diagnostics.
+func runAskStream(ctx context.Context, executable, dir string, limit int, stderrProgress, toolProgress func(string), args ...string) fxStreams {
+	return runManagementStreams(ctx, executable, dir, limit, true, stderrProgress, toolProgress, args...)
 }
 
-func runManagementStreams(ctx context.Context, executable, dir string, limit int, progress, stdoutProgress, stdoutLines func(string), args ...string) fxStreams {
+func runManagementStreams(ctx context.Context, executable, dir string, limit int, streamEvents bool, stderrProgress, toolProgress func(string), args ...string) fxStreams {
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 100 * time.Millisecond
-	var stdout, stderr managementOutput
-	stdout.limit = limit
-	stdout.emit = stdoutProgress
-	stdout.each = stdoutLines
-	if limit <= 0 {
-		stdout.limit = 64 * 1024
+	if streamEvents && runtime.GOOS != "windows" {
+		// Give fx a bounded opportunity to save an interrupted Ask turn.
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = time.Second
 	}
+	if limit <= 0 {
+		limit = 64 * 1024
+	}
+	var stderr managementOutput
 	stderr.limit = 32 * 1024
-	stderr.emit = progress
+	stderr.emit = stderrProgress
+
+	var stdoutWriter io.Writer
+	var rawStdout managementOutput
+	var askSink *askStreamSink
+	if streamEvents {
+		askSink = newAskStreamSink(limit, maxAskResultFrame, toolProgress)
+		stdoutWriter = askSink
+	} else {
+		rawStdout.limit = limit
+		stdoutWriter = &rawStdout
+	}
+
 	// Completeness is observed directly. cmd.Run reports an unfinished
 	// stream only when the process had no other error, so a non-zero exit
 	// hid it: an exit-1 doctor whose stdout was still held open was decoded
 	// as a whole report.
-	complete, err := cmdlimit.Run(cmd, &stdout, &stderr)
+	complete, err := cmdlimit.Run(cmd, stdoutWriter, &stderr)
 	if !complete {
 		err = errors.Join(err, incompleteOutput{})
 	}
 	// The process is done, so a status line that was held back by the
 	// throttle is now final. Publish it once, then never again (O5).
 	stderr.flushPending()
-	stdoutText := strings.TrimSpace(stdout.buffer.String())
-	if frame := stdout.resultFrame(); frame != "" && !strings.Contains(stdoutText, frame) {
-		if stdoutText != "" {
-			stdoutText += "\n"
-		}
-		stdoutText += frame
+
+	var stdoutText string
+	var stdoutTruncated bool
+	var askSnap *askStreamSnapshot
+	if askSink != nil {
+		askSnap = askSink.finish()
+		stdoutText, stdoutTruncated = askSink.captured()
+	} else {
+		stdoutText = strings.TrimSpace(rawStdout.buffer.String())
+		stdoutTruncated = rawStdout.truncated
 	}
 	streams := fxStreams{
 		stdout:          stdoutText,
 		stderr:          strings.TrimSpace(stderr.buffer.String()),
-		stdoutTruncated: stdout.truncated,
+		stdoutTruncated: stdoutTruncated,
 		stderrTruncated: stderr.truncated,
 		incomplete:      !complete,
+		askStream:       askSnap,
 	}
 	if err != nil {
 		var exitErr *exec.ExitError

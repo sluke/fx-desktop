@@ -3,9 +3,12 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"fx-desktop/internal/app/chrome"
 	"fx-desktop/internal/testutil"
 )
 
@@ -51,6 +54,75 @@ func waitForFx(t *testing.T, ready func() bool) {
 			t.Fatal("timed out waiting for fx query")
 		case <-tick.C:
 		}
+	}
+}
+
+func TestAskUsesCurrentExecutableCapabilitiesDuringReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture and atomic executable replacement")
+	}
+	for _, versions := range [][2]string{{"0.0.19", "0.0.18"}, {"0.0.18", "0.0.19"}, {"0.0.19", "0.0.19"}} {
+		t.Run(strings.Join(versions[:], "-to-"), func(t *testing.T) {
+			root := testutil.IsolateHome(t)
+			path, staged := filepath.Join(root, "fx"), filepath.Join(root, "staged")
+			t.Setenv("FX_DESKTOP_FX_PATH", path)
+			old := "#!/bin/sh\necho " + versions[0] + "\n"
+			next := `#!/bin/sh
+case "$1" in
+  --version)
+    : > "$0.entered"
+    while [ ! -f "$0.release" ]; do sleep .01; done
+    echo ` + versions[1] + ` ;;
+  ask)
+    printf '%s\n' "$@" > "$0.args"
+    case "$*" in
+      *--stream-events*) echo '{"type":"result","output":"answered"}' ;;
+      *) echo '{"output":"answered"}' ;;
+    esac ;;
+  *) echo '{}' ;;
+esac
+`
+			for file, script := range map[string]string{path: old, staged: next} {
+				if err := os.WriteFile(file, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := NewCoordinator()
+			c.refreshFx()
+			waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v"+versions[0] })
+			bound := newChatSession(path, root, nil, nil)
+			t.Cleanup(bound.Close)
+			bound.bindIdentity(c.fxIdentitySnapshot())
+			if err := os.Rename(staged, path); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.WriteFile(path+".release", nil, 0600) })
+			loop := &manualLoop{}
+			s := &ProjectWindow{coord: c, project: root, shell: chrome.DefaultShell(), loop: loop.dispatch}
+			checkAsk := func(want string) {
+				t.Helper()
+				c.runAsk(s, chrome.AskRequest{Prompt: "fixture"})
+				waitForFx(t, func() bool { loop.drain(); return !s.shell.AskBusy })
+				argv, err := os.ReadFile(path + ".args")
+				if err != nil || !containsArg(strings.Fields(string(argv)), want) || s.shell.AskOutput != "answered" || s.shell.AskProblem != "" {
+					t.Fatalf("expected %s, got args=%q err=%v output=%q problem=%q", want, argv, err, s.shell.AskOutput, s.shell.AskProblem)
+				}
+			}
+			checkAsk("--json")
+			waitForFx(t, func() bool { _, err := os.Stat(path + ".entered"); return err == nil })
+			if err := os.WriteFile(path+".release", nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v"+versions[1] })
+			want := "--json"
+			if versions[1] == "0.0.19" {
+				want = "--stream-events"
+			}
+			checkAsk(want)
+			if bound.boundVersionLabel() != "fx v"+versions[0] {
+				t.Fatalf("existing session changed version: %q", bound.boundVersionLabel())
+			}
+		})
 	}
 }
 

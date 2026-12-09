@@ -215,6 +215,10 @@ type chatSession struct {
 	// continueRecovery asks start to follow session/load with the empty
 	// prompt fx uses to resume an interrupted turn. History replay does not set it.
 	continueRecovery bool
+	// historyLoaded becomes true once session/new or session/load finishes
+	// replaying history. Adopted paused prompts stay staged until then so
+	// replayed history precedes newer unsent local rows.
+	historyLoaded bool
 	// registry is the app-level record of which saved conversations this app
 	// may write to, and which conversation may write which one (T9, T15). It
 	// is deliberately not the window list: a conversation whose window has
@@ -564,26 +568,57 @@ func (c *chatSession) exportPaused() []queuedPrompt {
 	return cloneQueuedPrompts(items)
 }
 
+func (c *chatSession) resumableSessionIDLocked() string {
+	if c.sessionID != "" {
+		return c.sessionID
+	}
+	if c.resume != "" && c.resume != "last" {
+		return c.resume
+	}
+	return ""
+}
+
+func (c *chatSession) resumableSessionID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resumableSessionIDLocked()
+}
+
 // adoptPaused takes ownership of paused prompts on this connection. Message
-// rows are created here: ids from the connection that prepared the prompts
-// must not resolve onto a replayed history row. The mention backing array is
-// copied, so closing the old connection cannot blank this queue.
+// rows are created here once history replay is done (or immediately when this
+// connection is not resuming a saved session): ids from the connection that
+// prepared the prompts must not resolve onto a replayed history row, and
+// replayed history must appear before newer unsent rows. The mention backing
+// array is copied, so closing the old connection cannot blank this queue.
 func (c *chatSession) adoptPaused(items []queuedPrompt) {
 	if len(items) == 0 {
 		return
 	}
 	owned := cloneQueuedPrompts(items)
-	c.mu.Lock()
 	for i := range owned {
-		index := c.appendLocked("user", "", owned[i].text)
-		c.messages[index].Done = true
-		c.messages[index].Status = "paused"
-		owned[i].messageID = c.messages[index].ID
-		owned[i].messageIndex = index
+		owned[i].messageID = 0
+		owned[i].messageIndex = -1
 	}
+	c.mu.Lock()
 	c.pausedQueued = append(c.pausedQueued, owned...)
+	if c.resume == "" || c.historyLoaded {
+		c.bindUnboundPausedLocked()
+	}
 	c.mu.Unlock()
 	c.invalidate()
+}
+
+func (c *chatSession) bindUnboundPausedLocked() {
+	for i := range c.pausedQueued {
+		if c.pausedQueued[i].messageID != 0 {
+			continue
+		}
+		index := c.appendLocked("user", "", c.pausedQueued[i].text)
+		c.messages[index].Done = true
+		c.messages[index].Status = "paused"
+		c.pausedQueued[i].messageID = c.messages[index].ID
+		c.pausedQueued[i].messageIndex = index
+	}
 }
 
 func cloneQueuedPrompts(items []queuedPrompt) []queuedPrompt {
@@ -790,6 +825,7 @@ func (c *chatSession) fail(err error) {
 	c.activeDelivery = nil
 	c.activeSteers = nil
 	c.pauseQueuedLocked()
+	c.bindUnboundPausedLocked()
 	c.finishMessagesLocked()
 	c.mu.Unlock()
 	c.invalidate()
@@ -1010,11 +1046,16 @@ func (c *chatSession) start() (*acp.Client, error) {
 		c.model = option.CurrentValue
 	}
 	c.finishMessagesLocked()
+	c.historyLoaded = true
+	if !continueTurn {
+		c.bindUnboundPausedLocked()
+	}
 	c.mu.Unlock()
 	c.invalidate()
 	if continueTurn {
 		c.continueLoadedTurn(client, result.SessionID)
 		c.mu.Lock()
+		c.bindUnboundPausedLocked()
 		if !c.closed {
 			c.ready = true
 		}
@@ -1208,10 +1249,13 @@ func (c *chatSession) CloseResult() (reaped bool, problem error) {
 func (c *chatSession) Close() {
 	c.mu.Lock()
 	if c.closed {
+		c.clearAllQueuedLocked()
 		c.mu.Unlock()
 		return
 	}
 	c.closed = true
+	c.permission = nil
+	c.permissionQueue = nil
 	c.activeDelivery = nil
 	c.activeSteers = nil
 	c.clearAllQueuedLocked()
@@ -1284,13 +1328,17 @@ func (c *chatSession) abandon(err error) {
 	// a closed session, and this one never had a turn to end.
 	c.problem = err.Error()
 	c.closed = true
+	c.permission = nil
+	c.permissionQueue = nil
 	c.activeDelivery = nil
 	c.activeSteers = nil
-	c.clearAllQueuedLocked()
+	c.pauseQueuedLocked()
+	c.bindUnboundPausedLocked()
 	c.mu.Unlock()
 	if c.handshakeCancel != nil {
 		c.handshakeCancel()
 	}
+	c.cancel()
 	c.invalidate()
 	c.signalProcessReady()
 	c.signalClosed()
@@ -1445,7 +1493,7 @@ func (c *chatSession) event(p acp.Packet) {
 		// cancelled outcome (ACP session/cancel), including one that arrives
 		// after Stop. A flood past the queue bound is refused the same way
 		// rather than held without limit.
-		if c.stopping || !c.enqueuePermissionLocked(request) {
+		if c.closed || c.stopping || !c.enqueuePermissionLocked(request) {
 			client := c.client
 			c.mu.Unlock()
 			if client != nil {
@@ -1929,46 +1977,79 @@ func (c *chatSession) beginCompactLocked() bool {
 	return false
 }
 
+type promptUsage struct {
+	InputTokens  int `json:"inputTokens"`
+	OutputTokens int `json:"outputTokens"`
+}
+
+type promptResult struct {
+	StopReason string `json:"stopReason"`
+	// Usage is the provider-reported total for this ACP prompt, which
+	// can include several main-agent rounds. A provider that does not report token
+	// counts leaves it out. It is the one token count that works on every
+	// provider, unlike the AI-Gateway-only `fx usage` totals.
+	Usage *promptUsage `json:"usage"`
+}
+
+// finishTurnLocked performs the turn-completion cleanup shared by normal
+// prompts, /compact, and interrupted-turn continuations. Publication is gated
+// on turnGen so a superseded completion never clears a newer turn's state.
+func (c *chatSession) finishTurnLocked(turnGen int, usage *promptUsage) bool {
+	if c.turnGen != turnGen {
+		return false
+	}
+	c.busy = false
+	c.compacting = false
+	c.stopping = false
+	c.ignoreRecovery = false
+	if c.activeDelivery != nil && c.activeDelivery.turnGen == turnGen {
+		c.activeDelivery = nil
+	}
+	c.clearSteersForTurnLocked(turnGen)
+	if c.recovery == compactProgress || strings.HasPrefix(c.recovery, "Retrying") {
+		c.recovery = ""
+	}
+	c.thought = ""
+	// The turn is over: fx is no longer waiting on any approval it asked for.
+	c.permission = nil
+	c.permissionQueue = nil
+	c.finishMessagesLocked()
+	if usage != nil {
+		// The result describes one ACP prompt, while
+		// the stat is for the whole conversation.
+		if usage.InputTokens > 0 {
+			c.inputTokens += usage.InputTokens
+		}
+		if usage.OutputTokens > 0 {
+			c.outputTokens += usage.OutputTokens
+		}
+	}
+	return true
+}
+
 func (c *chatSession) runCompact(client *acp.Client, sid string, turnGen int) {
 	defer c.producers.exit()
-	var result struct {
-		StopReason string `json:"stopReason"`
-		Usage      *struct {
-			InputTokens  int `json:"inputTokens"`
-			OutputTokens int `json:"outputTokens"`
-		} `json:"usage"`
-	}
+	var result promptResult
 	err := client.Call(c.ctx, "session/prompt", map[string]any{
 		"sessionId": sid,
 		"prompt":    promptBlocks("/compact", nil, nil),
 	}, &result)
 	c.mu.Lock()
 	wasStopping := c.stopping
-	if c.turnGen == turnGen {
-		c.busy = false
-		c.compacting = false
-		c.stopping = false
-		if c.recovery == compactProgress {
-			c.recovery = ""
+	var usage *promptUsage
+	if err == nil {
+		usage = result.Usage
+	}
+	if c.finishTurnLocked(turnGen, usage) {
+		switch {
+		case err != nil && !c.closed:
+			c.problem = err.Error()
+		case wasStopping || strings.EqualFold(result.StopReason, "cancelled"):
+			c.problem = "Compact was cancelled."
 		}
 	}
-	if result.Usage != nil {
-		if result.Usage.InputTokens > 0 {
-			c.inputTokens += result.Usage.InputTokens
-		}
-		if result.Usage.OutputTokens > 0 {
-			c.outputTokens += result.Usage.OutputTokens
-		}
-	}
-	switch {
-	case err != nil && !c.closed:
-		c.problem = err.Error()
-	case wasStopping || strings.EqualFold(result.StopReason, "cancelled"):
-		c.problem = "Compact was cancelled."
-	}
-	c.finishMessagesLocked()
 	c.mu.Unlock()
-	if result.Usage != nil {
+	if usage != nil {
 		c.saveStats()
 	}
 	c.invalidate()
@@ -1986,53 +2067,43 @@ func (c *chatSession) continueLoadedTurn(client *acp.Client, sessionID string) {
 	}
 	defer c.producers.exit()
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	c.busy = true
 	c.stopping = false
+	c.ignoreRecovery = false
+	c.recovery = ""
+	c.thought = ""
 	c.problem = ""
 	c.turnGen++
 	turnGen := c.turnGen
 	c.mu.Unlock()
 	c.invalidate()
 
-	var result struct {
-		StopReason string `json:"stopReason"`
-		Usage      *struct {
-			InputTokens  int `json:"inputTokens"`
-			OutputTokens int `json:"outputTokens"`
-		} `json:"usage"`
-	}
+	var result promptResult
 	err := client.Call(c.ctx, "session/prompt", map[string]any{
 		"sessionId": sessionID,
 		"prompt":    []any{},
 		"_meta":     map[string]any{"fx": map[string]any{"continueRecovery": true}},
 	}, &result)
 	c.mu.Lock()
-	if c.turnGen != turnGen {
-		c.mu.Unlock()
-		c.invalidate()
-		return
+	wasStopping := c.stopping
+	var usage *promptUsage
+	if err == nil {
+		usage = result.Usage
 	}
-	c.busy = false
-	c.stopping = false
-	c.ignoreRecovery = false
-	if !c.closed {
+	if c.finishTurnLocked(turnGen, usage) && !c.closed {
 		switch {
 		case err != nil:
 			c.problem = "Could not continue the interrupted turn: " + err.Error()
-		case strings.EqualFold(result.StopReason, "cancelled"):
+		case wasStopping || strings.EqualFold(result.StopReason, "cancelled"):
 			c.problem = "The interrupted turn was cancelled and was not run again."
 		}
 	}
-	if err == nil && result.Usage != nil {
-		if result.Usage.InputTokens > 0 {
-			c.inputTokens += result.Usage.InputTokens
-		}
-		if result.Usage.OutputTokens > 0 {
-			c.outputTokens += result.Usage.OutputTokens
-		}
-	}
 	c.mu.Unlock()
-	if err == nil && result.Usage != nil {
+	if usage != nil {
 		c.saveStats()
 	}
 	c.invalidate()
@@ -2081,59 +2152,30 @@ func (c *chatSession) beginTurnLocked(ref messageRef, text string, images []prom
 // in the gap could start first, and the queued message would then be refused
 // and lost even though it was already in the transcript.
 func (c *chatSession) runTurn(client *acp.Client, sid string, turnGen int, text string, images []promptImage, mentions []promptMention) {
-	var result struct {
-		StopReason string `json:"stopReason"`
-		// Usage is the provider-reported total for this ACP prompt, which
-		// can include several main-agent rounds. A provider that does not report token
-		// counts leaves it out. It is the one token count that works on every
-		// provider, unlike the AI-Gateway-only `fx usage` totals.
-		Usage *struct {
-			InputTokens  int `json:"inputTokens"`
-			OutputTokens int `json:"outputTokens"`
-		} `json:"usage"`
-	}
+	var result promptResult
 	err := client.Call(c.ctx, "session/prompt", map[string]any{"sessionId": sid, "prompt": promptBlocks(text, images, mentions)}, &result)
 	c.mu.Lock()
 	wasStopping := c.stopping
-	c.busy = false
-	c.stopping = false
-	c.ignoreRecovery = false
-	if c.activeDelivery != nil && c.activeDelivery.turnGen == turnGen {
-		c.activeDelivery = nil
-	}
-	c.clearSteersForTurnLocked(turnGen)
-	if strings.HasPrefix(c.recovery, "Retrying") {
-		c.recovery = ""
-	}
-	c.thought = ""
-	// The turn is over: fx is no longer waiting on any approval it asked for.
-	c.permission = nil
-	c.permissionQueue = nil
-	c.finishMessagesLocked()
-	if err != nil && !c.closed {
-		c.problem = err.Error()
-	}
-	if result.Usage != nil {
-		// The result describes one ACP prompt, while
-		// the stat is for the whole conversation.
-		if result.Usage.InputTokens > 0 {
-			c.inputTokens += result.Usage.InputTokens
-		}
-		if result.Usage.OutputTokens > 0 {
-			c.outputTokens += result.Usage.OutputTokens
-		}
+	var usage *promptUsage
+	if err == nil {
+		usage = result.Usage
 	}
 	var next activeTurn
 	var hasNext bool
-	if c.closed {
-		c.clearAllQueuedLocked()
-	} else if err == nil && !wasStopping && result.StopReason != "cancelled" {
-		next, hasNext = c.nextQueuedLocked()
-	} else {
-		c.pauseQueuedLocked()
+	if c.finishTurnLocked(turnGen, usage) {
+		if err != nil && !c.closed {
+			c.problem = err.Error()
+		}
+		if c.closed {
+			c.clearAllQueuedLocked()
+		} else if err == nil && !wasStopping && result.StopReason != "cancelled" {
+			next, hasNext = c.nextQueuedLocked()
+		} else {
+			c.pauseQueuedLocked()
+		}
 	}
 	c.mu.Unlock()
-	if result.Usage != nil {
+	if usage != nil {
 		c.saveStats()
 	}
 	c.invalidate()
@@ -2259,6 +2301,7 @@ func (c *chatSession) resumeQueued() bool {
 		c.mu.Unlock()
 		return false
 	}
+	c.bindUnboundPausedLocked()
 	prompt := c.pausedQueued[0]
 	if problem := promptOversizeProblem(prompt.text, nil, prompt.mentions); problem != "" {
 		c.problem = problem

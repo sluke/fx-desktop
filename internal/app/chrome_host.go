@@ -153,7 +153,7 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 		key.canTakeImages = s.chat.images
 		key.canInterrupt = s.chat.busy && !s.chat.stopping && s.chat.client != nil
 		key.canCompact = s.chat.compactAdvertised && s.chat.ready && !s.chat.busy && !s.chat.stopping && !s.chat.compacting && s.chat.client != nil && s.chat.sessionID != ""
-		key.canContinue = !s.chat.ready && !s.chat.busy && s.chat.sessionID != "" && s.chat.problem != ""
+		key.canContinue = !s.chat.ready && !s.chat.busy && s.chat.resumableSessionIDLocked() != "" && s.chat.problem != ""
 		if s.chat.ready && !s.chat.busy && !s.chat.configuring && len(s.chat.configs) > 0 {
 			key.canChooseConfig = true
 			for _, opt := range s.chat.configs {

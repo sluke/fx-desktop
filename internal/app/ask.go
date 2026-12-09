@@ -9,6 +9,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fx-desktop/internal/app/chrome"
@@ -523,15 +524,30 @@ func askPresentation(result fxAskResult, parsed bool, text, stderr string, runEr
 }
 
 func (c *Coordinator) cancelAsk(s *ProjectWindow) {
-	s.shell.AskGeneration++
 	s.cancelFeature("ask")
 	s.shell.AskBusy = false
 	s.shell.AskProblem = "Cancelled"
 	s.invalidate()
 }
 
+func formatAskLiveMeta(toolProgress, stderrLine string) string {
+	toolProgress = strings.TrimSpace(toolProgress)
+	stderrLine = strings.TrimSpace(stderrLine)
+	switch {
+	case toolProgress != "" && stderrLine != "":
+		return toolProgress + " · fx: " + stderrLine
+	case toolProgress != "":
+		return toolProgress
+	case stderrLine != "":
+		return "fx: " + stderrLine
+	default:
+		return ""
+	}
+}
+
 func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
-	streamEvents := c.askStreamEvents()
+	s.shell.AskGeneration++
+	generation := s.shell.AskGeneration
 	if c.quitting() {
 		s.shell.AskBusy = false
 		s.shell.AskAgents = nil
@@ -541,6 +557,9 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 		s.invalidate()
 		return
 	}
+	target := c.fxTargetSnapshot()
+	streamEvents := target.askStreamEvents()
+	executable := target.path
 	args, err := askArgsFor(req, streamEvents)
 	if err != nil {
 		s.shell.AskBusy = false
@@ -556,7 +575,6 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 		return
 	}
 	if strings.TrimSpace(req.Access) == "ask" {
-		executable := c.fxPathSnapshot()
 		run := &consoleRun{title: "Quick Ask", command: "fx ask", interactiveFx: true, focusPending: true}
 		_, err := c.startConsoleTerminal(s, run, append([]string{executable}, args...))
 		s.shell.AskBusy = false
@@ -569,61 +587,66 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 		s.invalidate()
 		return
 	}
-	s.shell.AskGeneration++
-	generation := s.shell.AskGeneration
 	s.shell.AskBusy = true
 	s.shell.AskProblem = ""
 	s.shell.AskOutput = ""
 	s.shell.AskMeta = ""
 	s.shell.AskAgents = nil
 	s.invalidate()
-	executable, dir := c.fxPathSnapshot(), s.project
+	dir := s.project
 	scope, stop := s.scope("ask")
 	go func() {
 		defer stop()
 		ctx, cancel := context.WithTimeout(scope, wait)
 		defer cancel()
-		dec := newAskStreamDecoder()
-		var lastProgress time.Time
-		streams := runManagementStreams(ctx, executable, dir, 2*1024*1024, func(line string) {
+		var liveMu sync.Mutex
+		var liveTool, liveStderr string
+		publishMeta := func(update func()) {
+			liveMu.Lock()
+			update()
+			liveMu.Unlock()
 			s.dispatch(func() {
-				// A progress line belongs to the request that produced it; a
-				// cancelled run must not paint over the next one.
-				if s.shell.AskGeneration != generation {
+				if s.shell.AskGeneration != generation || !s.shell.AskBusy {
 					return
 				}
-				s.shell.AskMeta = "fx: " + line
+				liveMu.Lock()
+				s.shell.AskMeta = formatAskLiveMeta(liveTool, liveStderr)
+				liveMu.Unlock()
 				s.invalidate()
 			})
-		}, nil, func(line string) {
-			if !dec.feed(strings.TrimSpace(line)) {
-				return
-			}
-			_, _, note := dec.finish()
-			if note == "" || time.Since(lastProgress) < progressInterval {
-				return
-			}
-			lastProgress = time.Now()
-			s.dispatch(func() {
-				if s.shell.AskGeneration != generation {
-					return
-				}
-				s.shell.AskMeta = note
-				s.invalidate()
-			})
-		}, args...)
+		}
+		publishStderr := func(line string) {
+			publishMeta(func() { liveStderr = line })
+		}
+		var streams fxStreams
 		var outcome askOutcome
-		if streamEvents && strings.TrimSpace(req.Access) != "ask" {
+		if streamEvents {
+			publishTool := func(note string) {
+				publishMeta(func() { liveTool = note })
+			}
+			streams = runAskStream(ctx, executable, dir, 2*1024*1024, publishStderr, publishTool, args...)
 			outcome = resolveAskStream(streams, req.NoSave)
 		} else {
+			streams = managementStreamsProgress(ctx, executable, dir, 2*1024*1024, publishStderr, args...)
 			outcome = resolveAskOutcome(streams)
 		}
 		s.dispatch(func() {
 			if s.shell.AskGeneration != generation {
 				return
 			}
+			output, meta, problem := outcome.presentation()
+			if !s.shell.AskBusy {
+				// Cancel stops live publication immediately. The reaped run can
+				// still provide its last confirmed tool state and session ID.
+				if !outcome.parsed {
+					meta = formatAskLiveMeta(meta, liveStderr)
+				}
+				s.shell.AskMeta = meta
+				s.invalidate()
+				return
+			}
 			s.shell.AskBusy = false
-			s.shell.AskOutput, s.shell.AskMeta, s.shell.AskProblem = outcome.presentation()
+			s.shell.AskOutput, s.shell.AskMeta, s.shell.AskProblem = output, meta, problem
 			s.shell.AskAgents = askSubagentUsage(outcome.result.Subagents)
 			s.invalidate()
 		})
