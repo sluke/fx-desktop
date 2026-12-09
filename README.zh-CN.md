@@ -65,7 +65,7 @@
 
 - Go 1.27.3 或更高版本。
 - MyGo v1.0.0-beta.6，已在 `go.mod` 中固定；可运行 `go tool mygo doctor` 检查环境。
-- Linux 运行 MyGo 需要 GTK 3。
+- Linux 运行 MyGo 需要 GTK 4.14 或更高版本。
 - 可选：预先[安装 fx](https://fx.sh/docs/getting-started/installation)，也可使用应用内安装器。
 
 ## 开发
