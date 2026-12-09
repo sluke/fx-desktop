@@ -577,7 +577,7 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 		if key == "closed" {
 			return
 		}
-		askDialog(read(), sh, colors())
+		askDialog(read(), sh, colors(), read)
 	})
 	ui.DynamicOn(func() string {
 		return managementDialogDynamicKey(read(), sh, theme())
@@ -668,9 +668,11 @@ func askDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
 	if !sh.AskOpen || (h.Actions.AskAdvanced == nil && h.Actions.Ask == nil) {
 		return "closed"
 	}
-	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%s\x1e%s\x1e%s\x1e%d\x1e%t\x1e%t",
+	// Visibility, theme, and which actions are mounted. The answer, tool
+	// progress, errors, and the subagent table update through bindings so a
+	// long body does not rebuild the sheet or its key.
+	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%t",
 		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
-		sh.AskBusy, sh.AskProblem, sh.AskOutput, sh.AskMeta, len(sh.AskAgents),
 		h.Actions.AskAdvanced != nil, h.Actions.Ask != nil)
 }
 
@@ -1677,8 +1679,17 @@ func paletteAction(a Actions, id string) func() {
 // askDialog is the native front end for fx ask. It keeps the one-shot
 // request out of a terminal: the result is parsed from --json and shown here,
 // while the prompt and the console stay available for the main conversation.
-func askDialog(h Host, sh *ShellState, p Palette) {
+func askDialog(h Host, sh *ShellState, p Palette, live func() Host) {
 	size := ui.Current().Size()
+	watchAsk := func() *ShellState {
+		if live != nil {
+			if shell := live().Shell; shell != nil {
+				return shell
+			}
+		}
+		return sh
+	}
+	askDisabled := func() bool { return watchAsk().AskBusy }
 	if sh.AskAccess == "" {
 		sh.AskAccess = "auto"
 	}
@@ -1713,25 +1724,25 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 						}
 						field("Prompt", func() {
 
-							ui.TextArea(bindFormValue(&sh.AskPrompt)).Lines(2, 5).Label("Prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextArea(bindFormValue(&sh.AskPrompt)).Lines(2, 5).Label("Prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Model override", func() {
 
-							ui.TextInput(bindFormValue(&sh.AskModel)).Placeholder("provider/model").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextInput(bindFormValue(&sh.AskModel)).Placeholder("provider/model").Style(style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Reasoning effort", func() {
 
-							ui.TextInput(bindFormValue(&sh.AskEffort)).Placeholder("auto, minimal, low, medium, high, xhigh").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextInput(bindFormValue(&sh.AskEffort)).Placeholder("auto, minimal, low, medium, high, xhigh").Style(style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Additional directories", func() {
 							// The format rides in the empty control, where
 							// it belongs, instead of a paragraph beside it.
 
-							ui.TextArea(bindFormValue(&sh.AskAddDirs)).Placeholder("one absolute path per line").Lines(1, 3).Label("Additional directories").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextArea(bindFormValue(&sh.AskAddDirs)).Placeholder("one absolute path per line").Lines(1, 3).Label("Additional directories").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Context limit overrides", func() {
 
-							ui.TextArea(bindFormValue(&sh.AskContextLimits)).Placeholder("NAME=BYTES|off, one per line").Lines(1, 3).Label("Context limit overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextArea(bindFormValue(&sh.AskContextLimits)).Placeholder("NAME=BYTES|off, one per line").Lines(1, 3).Label("Context limit overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
 
@@ -1776,96 +1787,97 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 						})
 						ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
 
-							ui.Checkbox(bindFormValue(&sh.AskNoSave), "Do not save this request as a session").Style(style.FontSize(TypeControl)).Disabled(sh.AskBusy)
+							ui.Checkbox(bindFormValue(&sh.AskNoSave), "Do not save this request as a session").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
 
-							ui.Checkbox(bindFormValue(&sh.AskStrict), "Restrict gateway providers to the order below").Style(style.FontSize(TypeControl)).Disabled(sh.AskBusy)
+							ui.Checkbox(bindFormValue(&sh.AskStrict), "Restrict gateway providers to the order below").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
 
-							ui.Checkbox(bindFormValue(&sh.AskNoAdditionalDirs), "Ignore saved additional directories").Style(style.FontSize(TypeControl)).Disabled(sh.AskBusy)
+							ui.Checkbox(bindFormValue(&sh.AskNoAdditionalDirs), "Ignore saved additional directories").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
 						})
 						field("Provider override", func() {
 
-							ui.TextInput(bindFormValue(&sh.AskProvider)).Placeholder("gateway, codex, grok").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextInput(bindFormValue(&sh.AskProvider)).Placeholder("gateway, codex, grok").Style(style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Config overrides", func() {
 
-							ui.TextArea(bindFormValue(&sh.AskConfig)).Placeholder("key=value, one per line").Lines(1, 3).Label("Config overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextArea(bindFormValue(&sh.AskConfig)).Placeholder("key=value, one per line").Lines(1, 3).Label("Config overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("fx timeout (seconds)", func() {
 
-							ui.TextInput(bindFormValue(&sh.AskTimeout)).Placeholder("fx --timeout").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextInput(bindFormValue(&sh.AskTimeout)).Placeholder("fx --timeout").Style(style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Wait limit (minutes)", func() {
 
-							ui.TextInput(bindFormValue(&sh.AskWaitMinutes)).Placeholder("10").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextInput(bindFormValue(&sh.AskWaitMinutes)).Placeholder("10").Style(style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Provider order (optional, comma-separated)", func() {
 
-							ui.TextInput(bindFormValue(&sh.AskProviderOrder)).Placeholder("gateway-a,gateway-b").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextInput(bindFormValue(&sh.AskProviderOrder)).Placeholder("gateway-a,gateway-b").Style(style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Resume session (last or id, optional)", func() {
 
-							ui.TextInput(bindFormValue(&sh.AskSession)).Placeholder("last").Style(style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextInput(bindFormValue(&sh.AskSession)).Placeholder("last").Style(style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("System prompt override (optional)", func() {
 
-							ui.TextArea(bindFormValue(&sh.AskSystem)).Lines(1, 3).Label("System prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextArea(bindFormValue(&sh.AskSystem)).Lines(1, 3).Label("System prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Image paths (one per line, optional)", func() {
 
-							ui.TextArea(bindFormValue(&sh.AskImages)).Lines(1, 3).Label("Image paths").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(sh.AskBusy)
+							ui.TextArea(bindFormValue(&sh.AskImages)).Lines(1, 3).Label("Image paths").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
 						})
 
-						if sh.AskBusy {
-
+						ui.Show(func() bool { return watchAsk().AskBusy }, func() {
 							ui.Text("Running fx ask…").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
-						}
-
-						if sh.AskProblem != "" {
-
-							ui.Text(sh.AskProblem).Style(style.FontSize(TypeControl), style.TextColor(p.Danger)).Selectable()
-						}
-
-						if sh.AskOutput != "" || sh.AskMeta != "" {
+						})
+						ui.Show(func() bool { return watchAsk().AskProblem != "" }, func() {
+							ui.Text(func() string { return watchAsk().AskProblem }).Style(style.FontSize(TypeControl), style.TextColor(p.Danger)).Selectable()
+						})
+						ui.Show(func() bool {
+							s := watchAsk()
+							return s.AskOutput != "" || s.AskMeta != ""
+						}, func() {
 							ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
-
 								mono(ui.Text("Result")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
-								if sh.AskMeta != "" {
-
-									ui.Text(sh.AskMeta).Style(style.Font(MonoFont), style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
-								}
-								if sh.AskOutput != "" {
+								ui.Show(func() bool { return watchAsk().AskMeta != "" }, func() {
+									ui.Text(func() string { return watchAsk().AskMeta }).Style(style.Font(MonoFont), style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
+								})
+								ui.Show(func() bool { return watchAsk().AskOutput != "" }, func() {
 									ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(180)).Children(func() {
-
-										ui.Text(sh.AskOutput).Style(style.FontSize(TypeInput), style.TextColor(p.Ink), style.Padding(Space4, Space5), style.Background(p.Sunken)).Selectable()
+										ui.Text(func() string { return watchAsk().AskOutput }).Style(style.FontSize(TypeInput), style.TextColor(p.Ink), style.Padding(Space4, Space5), style.Background(p.Sunken)).Selectable()
 									})
-								}
+								})
 							})
-						}
-
-						if len(sh.AskAgents) > 0 {
-							agentsOpen := ui.NewSignal(sh.AskAgentsOpen)
-							ui.Watch(agentsOpen.Get, func(value, _ bool) { sh.AskAgentsOpen = value })
-							ui.Button(fmt.Sprintf("Subagent usage (%d)", len(sh.AskAgents))).Style(style.FontSize(TypeControl)).OnClick(func() {
+						})
+						ui.DynamicOn(func() uint64 {
+							s := watchAsk()
+							return s.AskGeneration<<32 | uint64(len(s.AskAgents))
+						}, func(uint64) {
+							s := watchAsk()
+							if len(s.AskAgents) == 0 {
+								return
+							}
+							agentsOpen := ui.NewSignal(s.AskAgentsOpen)
+							ui.Watch(agentsOpen.Get, func(value, _ bool) { s.AskAgentsOpen = value })
+							ui.Button(fmt.Sprintf("Subagent usage (%d)", len(s.AskAgents))).Style(style.FontSize(TypeControl)).OnClick(func() {
 								agentsOpen.Set(!agentsOpen.Peek())
 							})
 							ui.Show(agentsOpen.Get, func() {
 								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(180)).Children(func() {
 									ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
-										for _, agent := range sh.AskAgents {
-
+										for _, agent := range s.AskAgents {
 											ui.Text(agent.Label+" · "+agent.Value).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted)).Selectable()
 										}
 									})
 								})
 							})
-						}
+						})
 					})
 				})
 
 				ui.Row().Style(style.Width(style.Fill), style.Padding(Space5, panelPad, Space6, panelPad), style.Gap(Space4), style.Justify(style.End), style.BorderColor(p.Hairline), style.BorderWidth(1, 0, 0, 0)).Children(func() {
 
 					ui.Button("Cancel").Style(style.Padding(Space3, Space7), style.Radius(controlRadius), style.TextColor(p.Ink)).
-						Disabled(sh.AskBusy && h.Actions.CancelAsk == nil).
+						Disabled(func() bool { return watchAsk().AskBusy && h.Actions.CancelAsk == nil }).
 						OnClick(func() {
 							if sh.AskBusy {
 								if h.Actions.CancelAsk != nil {
@@ -1877,7 +1889,7 @@ func askDialog(h Host, sh *ShellState, p Palette) {
 							open.Set(false)
 						})
 
-					ui.PrimaryButton("Run").Style(style.Background(p.Ink), style.Padding(Space3, Space7)).Disabled(sh.AskBusy).
+					ui.PrimaryButton("Run").Style(style.Background(p.Ink), style.Padding(Space3, Space7)).Disabled(askDisabled).
 						OnClick(func() {
 							if sh.AskBusy {
 								return

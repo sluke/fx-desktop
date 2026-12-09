@@ -193,13 +193,16 @@ type chatSession struct {
 	// process, which gets its bounded stdin-EOF grace instead.
 	handshakeCtx    context.Context
 	handshakeCancel context.CancelFunc
-	notices         []string
-	mu              sync.Mutex
-	client          *acp.Client
-	cancel          context.CancelFunc
-	ctx             context.Context
-	project         string
-	executable      string
+	// handshakeTimeout bounds initialize and session open. Zero uses the
+	// default. Continue recovery does not use this budget: it is a turn.
+	handshakeTimeout time.Duration
+	notices          []string
+	mu               sync.Mutex
+	client           *acp.Client
+	cancel           context.CancelFunc
+	ctx              context.Context
+	project          string
+	executable       string
 	// bound is the fx identity this process was started with. A later
 	// install updates the coordinator's identity and leaves this one, so
 	// the status can show the running version beside the binary that is ready.
@@ -555,17 +558,46 @@ func (c *chatSession) boundVersionLabel() string {
 func (c *chatSession) exportPaused() []queuedPrompt {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := append([]queuedPrompt(nil), c.pausedQueued...)
-	return append(out, c.queued...)
+	items := make([]queuedPrompt, 0, len(c.pausedQueued)+len(c.queued))
+	items = append(items, c.pausedQueued...)
+	items = append(items, c.queued...)
+	return cloneQueuedPrompts(items)
 }
 
+// adoptPaused takes ownership of paused prompts on this connection. Message
+// rows are created here: ids from the connection that prepared the prompts
+// must not resolve onto a replayed history row. The mention backing array is
+// copied, so closing the old connection cannot blank this queue.
 func (c *chatSession) adoptPaused(items []queuedPrompt) {
 	if len(items) == 0 {
 		return
 	}
+	owned := cloneQueuedPrompts(items)
 	c.mu.Lock()
-	c.pausedQueued = append(c.pausedQueued, items...)
+	for i := range owned {
+		index := c.appendLocked("user", "", owned[i].text)
+		c.messages[index].Done = true
+		c.messages[index].Status = "paused"
+		owned[i].messageID = c.messages[index].ID
+		owned[i].messageIndex = index
+	}
+	c.pausedQueued = append(c.pausedQueued, owned...)
 	c.mu.Unlock()
+	c.invalidate()
+}
+
+func cloneQueuedPrompts(items []queuedPrompt) []queuedPrompt {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]queuedPrompt, len(items))
+	for i, item := range items {
+		out[i] = item
+		if len(item.mentions) > 0 {
+			out[i].mentions = append([]promptMention(nil), item.mentions...)
+		}
+	}
+	return out
 }
 
 // status is the per-frame read: no message slice is copied.
@@ -845,7 +877,7 @@ func (c *chatSession) start() (*acp.Client, error) {
 	// The opening RPCs are cancelled by Close, not by killing the process:
 	// a stalled initialize must release the close budget, while the process
 	// still gets its own stdin-EOF grace (§4.2, N3).
-	ctx, cancel := context.WithTimeout(c.handshakeCtx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(c.handshakeCtx, c.openingBudget())
 	defer cancel()
 	var init struct {
 		ProtocolVersion int `json:"protocolVersion"`
@@ -957,17 +989,14 @@ func (c *chatSession) start() (*acp.Client, error) {
 	if err := c.takeSession(result.SessionID); err != nil {
 		return client, c.abandonStart(client, err)
 	}
-	if c.continueRecovery && method == "session/load" {
-		if problem := c.continueLoadedTurn(ctx, client, result.SessionID); problem != "" {
-			c.mu.Lock()
-			c.problem = problem
-			c.mu.Unlock()
-		}
-	}
+	continueTurn := c.continueRecovery && method == "session/load"
 	c.mu.Lock()
 	c.sessionID = result.SessionID
 	c.bindCommandSessionLocked()
-	c.ready = true
+	// Ready waits until an interrupted turn has been resumed or refused.
+	// The handshake budget ends with this function's context; the resume
+	// itself is a stoppable turn on the session context.
+	c.ready = !continueTurn
 	c.mode = result.Modes.Current
 	c.steering = init.AgentCapabilities.Meta.FX.Steering
 	c.images = init.AgentCapabilities.PromptCapabilities.Image
@@ -983,8 +1012,24 @@ func (c *chatSession) start() (*acp.Client, error) {
 	c.finishMessagesLocked()
 	c.mu.Unlock()
 	c.invalidate()
+	if continueTurn {
+		c.continueLoadedTurn(client, result.SessionID)
+		c.mu.Lock()
+		if !c.closed {
+			c.ready = true
+		}
+		c.mu.Unlock()
+		c.invalidate()
+	}
 	c.applyInitialAdvanced(client)
 	return client, nil
+}
+
+func (c *chatSession) openingBudget() time.Duration {
+	if c.handshakeTimeout > 0 {
+		return c.handshakeTimeout
+	}
+	return 20 * time.Second
 }
 
 // applyInitialAdvanced sends launch-time choices that were not already
@@ -1019,7 +1064,7 @@ func (c *chatSession) applyInitialAdvanced(client *acp.Client) {
 		return
 	}
 	for _, request := range requests {
-		ctx, cancel := context.WithTimeout(c.handshakeCtx, 20*time.Second)
+		ctx, cancel := context.WithTimeout(c.handshakeCtx, c.openingBudget())
 		var result struct {
 			ConfigOptions []configOptionWire `json:"configOptions"`
 		}
@@ -1931,9 +1976,24 @@ func (c *chatSession) runCompact(client *acp.Client, sid string, turnGen int) {
 
 // continueLoadedTurn resumes an interrupted turn after session/load. The
 // prompt is empty: completed tool calls already arrived in the load replay,
-// and the desktop does not send them again. A cancelled turn and an upstream
-// "no turn" error are reported and not retried as a user message.
-func (c *chatSession) continueLoadedTurn(ctx context.Context, client *acp.Client, sessionID string) string {
+// and the desktop does not send them again. The call is a normal busy turn
+// on the session context, so Stop can cancel it and a short handshake budget
+// cannot. A cancelled turn and an upstream "no turn" error are reported and
+// not retried as a user message. The paused queue is not drained.
+func (c *chatSession) continueLoadedTurn(client *acp.Client, sessionID string) {
+	if !c.producers.enter() {
+		return
+	}
+	defer c.producers.exit()
+	c.mu.Lock()
+	c.busy = true
+	c.stopping = false
+	c.problem = ""
+	c.turnGen++
+	turnGen := c.turnGen
+	c.mu.Unlock()
+	c.invalidate()
+
 	var result struct {
 		StopReason string `json:"stopReason"`
 		Usage      *struct {
@@ -1941,29 +2001,41 @@ func (c *chatSession) continueLoadedTurn(ctx context.Context, client *acp.Client
 			OutputTokens int `json:"outputTokens"`
 		} `json:"usage"`
 	}
-	err := client.Call(ctx, "session/prompt", map[string]any{
+	err := client.Call(c.ctx, "session/prompt", map[string]any{
 		"sessionId": sessionID,
 		"prompt":    []any{},
 		"_meta":     map[string]any{"fx": map[string]any{"continueRecovery": true}},
 	}, &result)
-	if err != nil {
-		return "Could not continue the interrupted turn: " + err.Error()
+	c.mu.Lock()
+	if c.turnGen != turnGen {
+		c.mu.Unlock()
+		c.invalidate()
+		return
 	}
-	if strings.EqualFold(result.StopReason, "cancelled") {
-		return "The interrupted turn was cancelled and was not run again."
+	c.busy = false
+	c.stopping = false
+	c.ignoreRecovery = false
+	if !c.closed {
+		switch {
+		case err != nil:
+			c.problem = "Could not continue the interrupted turn: " + err.Error()
+		case strings.EqualFold(result.StopReason, "cancelled"):
+			c.problem = "The interrupted turn was cancelled and was not run again."
+		}
 	}
-	if result.Usage != nil {
-		c.mu.Lock()
+	if err == nil && result.Usage != nil {
 		if result.Usage.InputTokens > 0 {
 			c.inputTokens += result.Usage.InputTokens
 		}
 		if result.Usage.OutputTokens > 0 {
 			c.outputTokens += result.Usage.OutputTokens
 		}
-		c.mu.Unlock()
+	}
+	c.mu.Unlock()
+	if err == nil && result.Usage != nil {
 		c.saveStats()
 	}
-	return ""
+	c.invalidate()
 }
 
 // beginTurnLocked reserves the next prompt while c.mu is held, so a turn end

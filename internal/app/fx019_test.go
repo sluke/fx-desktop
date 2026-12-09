@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -246,6 +247,43 @@ func TestUpgradeSlotRejectsOverlapAndKeepsTheOldIdentityOnFailure(t *testing.T) 
 	if got := c.fxVersionSnapshot(); got != "fx v0.0.18" {
 		t.Fatalf("failed upgrade changed the identity to %s", got)
 	}
+}
+
+func TestContinueOutlivesAShortHandshakeBudget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	root := t.TempDir()
+	path := filepath.Join(root, "fake-fx")
+	script := `#!/bin/sh
+IFS= read -r initialize || exit 0
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+IFS= read -r load || exit 0
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture"}}'
+IFS= read -r prompt || exit 0
+case "$prompt" in
+  *continueRecovery*) sleep 2.5; echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":4}}}' ;;
+  *) exit 3 ;;
+esac
+while IFS= read -r other; do :; done
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	chat := newChatSession(path, root, []string{"--resume", "fixture"}, nil)
+	chat.continueRecovery = true
+	chat.handshakeTimeout = 1500 * time.Millisecond
+	t.Cleanup(chat.Close)
+	go chat.connect()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		st := chat.status()
+		if st.Ready && !st.Busy && !strings.Contains(st.Problem, "Could not continue") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("continue did not finish past the handshake budget: %+v", chat.status())
 }
 
 func hasText(s chatSnapshot, text string) bool {

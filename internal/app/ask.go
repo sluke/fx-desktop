@@ -583,7 +583,9 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 		defer stop()
 		ctx, cancel := context.WithTimeout(scope, wait)
 		defer cancel()
-		streams := managementStreamsOutput(ctx, executable, dir, 2*1024*1024, func(line string) {
+		dec := newAskStreamDecoder()
+		var lastProgress time.Time
+		streams := runManagementStreams(ctx, executable, dir, 2*1024*1024, func(line string) {
 			s.dispatch(func() {
 				// A progress line belongs to the request that produced it; a
 				// cancelled run must not paint over the next one.
@@ -593,11 +595,15 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 				s.shell.AskMeta = "fx: " + line
 				s.invalidate()
 			})
-		}, func(line string) {
-			note := askStreamLineProgress(line)
-			if note == "" {
+		}, nil, func(line string) {
+			if !dec.feed(strings.TrimSpace(line)) {
 				return
 			}
+			_, _, note := dec.finish()
+			if note == "" || time.Since(lastProgress) < progressInterval {
+				return
+			}
+			lastProgress = time.Now()
 			s.dispatch(func() {
 				if s.shell.AskGeneration != generation {
 					return

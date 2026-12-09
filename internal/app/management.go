@@ -659,7 +659,15 @@ type managementOutput struct {
 	latest        string
 	pending       string
 	published     string
+	// each receives every completed stdout line. emit stays throttled.
+	each func(string)
+	// finalFrame is the last legal result object. It is kept even after
+	// the bounded progress prefix has stopped growing.
+	finalFrame string
+	lineBuf    []string
 }
+
+const maxAskResultFrame = 1 << 20
 
 const (
 	progressInterval = 250 * time.Millisecond
@@ -689,8 +697,8 @@ func (b *managementOutput) Write(p []byte) (int, error) {
 
 	emit := b.emit
 	var fire string
+	b.feed(p)
 	if emit != nil {
-		b.feed(p)
 		// pending must always describe the newest unpublished fact (P6a).
 		// When the newest line returns to what was already published, an
 		// older throttled line is stale and must be withdrawn.
@@ -710,9 +718,16 @@ func (b *managementOutput) Write(p []byte) (int, error) {
 			b.pending = b.latest
 		}
 	}
+	lines := b.lineBuf
+	b.lineBuf = nil
 	b.mu.Unlock()
 	if fire != "" {
 		emit(fire)
+	}
+	if b.each != nil {
+		for _, line := range lines {
+			b.each(line)
+		}
 	}
 	return n, nil
 }
@@ -739,6 +754,10 @@ func (b *managementOutput) feed(data []byte) {
 		if trimmed := bytes.TrimSpace(b.current); len(trimmed) > 0 {
 			b.lastLine = append(b.lastLine[:0], trimmed...)
 			have = true
+			b.noteResult(trimmed)
+			if b.each != nil {
+				b.lineBuf = append(b.lineBuf, string(trimmed))
+			}
 		}
 		b.current = b.current[:0]
 		data = data[i+1:]
@@ -754,6 +773,25 @@ func (b *managementOutput) feed(data []byte) {
 // indexLineEnd finds \n or \r without allocating. IndexAny takes a string
 // and its general path can allocate per call, which a 2048-line chunk would
 // turn into one allocation per status line (O5).
+func (b *managementOutput) noteResult(line []byte) {
+	if len(line) == 0 || len(line) > maxAskResultFrame {
+		return
+	}
+	var head struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(line, &head) != nil || head.Type != "result" {
+		return
+	}
+	b.finalFrame = string(line)
+}
+
+func (b *managementOutput) resultFrame() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.finalFrame
+}
+
 func indexLineEnd(data []byte) int {
 	for i, c := range data {
 		if c == '\n' || c == '\r' {
@@ -1043,30 +1081,31 @@ type fxStreams struct {
 }
 
 func managementStreams(ctx context.Context, executable, dir string, limit int, args ...string) fxStreams {
-	return runManagementStreams(ctx, executable, dir, limit, nil, nil, args...)
+	return runManagementStreams(ctx, executable, dir, limit, nil, nil, nil, args...)
 }
 
 // managementStreamsProgress is managementStreams with a throttled stderr
 // sink. Quick Ask uses it so a long turn shows fx's latest line instead of
 // nothing until the process exits.
 func managementStreamsProgress(ctx context.Context, executable, dir string, limit int, progress func(string), args ...string) fxStreams {
-	return runManagementStreams(ctx, executable, dir, limit, progress, nil, args...)
+	return runManagementStreams(ctx, executable, dir, limit, progress, nil, nil, args...)
 }
 
 // managementStreamsOutput is managementStreamsProgress with a throttled
 // stdout sink as well. Quick Ask's event stream publishes the newest tool
 // line from stdout and keeps stderr as diagnostics.
 func managementStreamsOutput(ctx context.Context, executable, dir string, limit int, stderrProgress, stdoutProgress func(string), args ...string) fxStreams {
-	return runManagementStreams(ctx, executable, dir, limit, stderrProgress, stdoutProgress, args...)
+	return runManagementStreams(ctx, executable, dir, limit, stderrProgress, stdoutProgress, nil, args...)
 }
 
-func runManagementStreams(ctx context.Context, executable, dir string, limit int, progress, stdoutProgress func(string), args ...string) fxStreams {
+func runManagementStreams(ctx context.Context, executable, dir string, limit int, progress, stdoutProgress, stdoutLines func(string), args ...string) fxStreams {
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 100 * time.Millisecond
 	var stdout, stderr managementOutput
 	stdout.limit = limit
 	stdout.emit = stdoutProgress
+	stdout.each = stdoutLines
 	if limit <= 0 {
 		stdout.limit = 64 * 1024
 	}
@@ -1083,8 +1122,15 @@ func runManagementStreams(ctx context.Context, executable, dir string, limit int
 	// The process is done, so a status line that was held back by the
 	// throttle is now final. Publish it once, then never again (O5).
 	stderr.flushPending()
+	stdoutText := strings.TrimSpace(stdout.buffer.String())
+	if frame := stdout.resultFrame(); frame != "" && !strings.Contains(stdoutText, frame) {
+		if stdoutText != "" {
+			stdoutText += "\n"
+		}
+		stdoutText += frame
+	}
 	streams := fxStreams{
-		stdout:          strings.TrimSpace(stdout.buffer.String()),
+		stdout:          stdoutText,
 		stderr:          strings.TrimSpace(stderr.buffer.String()),
 		stdoutTruncated: stdout.truncated,
 		stderrTruncated: stderr.truncated,

@@ -1,6 +1,7 @@
 package chrome
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -62,5 +63,48 @@ func TestQuickAskRendersResultAndBusyState(t *testing.T) {
 	_ = ts.Click("Run")
 	if calls != 0 {
 		t.Fatal("busy Run dispatched a second request")
+	}
+}
+
+func TestAskDialogKeepsTheFormWhenTheAnswerChanges(t *testing.T) {
+	h, sh := testHost()
+	sh.AskOpen = true
+	sh.AskPrompt = "keep me"
+	first := strings.Repeat("a", 32)
+	sh.AskOutput = first
+	ts, publish := testPublishedHost(&h, float32(720), float32(640))
+	publish()
+	if err := ts.Click("provider/model"); err != nil {
+		t.Fatal(err)
+	}
+	ts.Type("m")
+	if !ts.Focused("provider/model") {
+		t.Fatal("model field did not take focus")
+	}
+	next := strings.Repeat("b", 32)
+	sh.AskOutput = next
+	sh.AskMeta = "read running"
+	sh.requestRefresh()
+	ts.Frame()
+	if !ts.Focused("provider/model") || sh.AskModel != "m" {
+		t.Fatalf("model field lost focus or its text: focused=%v model=%q", ts.Focused("provider/model"), sh.AskModel)
+	}
+	mustHave(t, ts, next, "read running")
+	mustNotHave(t, ts, first)
+	sh.AskMeta = "read completed"
+	sh.requestRefresh()
+	ts.Frame()
+	mustHave(t, ts, "read completed")
+	if !ts.Focused("provider/model") {
+		t.Fatal("model field lost focus when progress changed")
+	}
+	h.Appearance = "dark"
+	publish()
+	mustHave(t, ts, next)
+	if err := ts.Click("Cancel"); err != nil {
+		t.Fatal(err)
+	}
+	if sh.AskOpen {
+		t.Fatal("cancel left quick ask open")
 	}
 }

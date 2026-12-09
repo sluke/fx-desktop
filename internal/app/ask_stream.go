@@ -12,7 +12,9 @@ type askStreamEvent struct {
 	fxAskResult
 	Type       string `json:"type"`
 	ToolCallID string `json:"tool_call_id"`
+	CallID     string `json:"call_id"`
 	Name       string `json:"name"`
+	Status     string `json:"status"`
 }
 
 type askToolProgress struct {
@@ -33,6 +35,20 @@ func newAskStreamDecoder() *askStreamDecoder {
 	return &askStreamDecoder{tools: map[string]*askToolProgress{}}
 }
 
+// askToolTerminal is the status fx put on tool_end. An empty status stays
+// the older "done" word. The word is bounded so a huge status cannot grow
+// the progress line.
+func askToolTerminal(status string) string {
+	status = strings.TrimSpace(status)
+	if status == "" {
+		return "done"
+	}
+	if len(status) > 32 {
+		return status[:32]
+	}
+	return status
+}
+
 func (d *askStreamDecoder) feed(line string) bool {
 	var ev askStreamEvent
 	if json.Unmarshal([]byte(line), &ev) != nil || ev.Type == "" {
@@ -47,7 +63,10 @@ func (d *askStreamDecoder) feed(line string) bool {
 			d.model = ev.Model
 		}
 	case "tool_start", "tool_end":
-		id := ev.ToolCallID
+		id := ev.CallID
+		if id == "" {
+			id = ev.ToolCallID
+		}
 		if id == "" {
 			id = ev.Name
 		}
@@ -67,7 +86,7 @@ func (d *askStreamDecoder) feed(line string) bool {
 			tool.name = id
 		}
 		if ev.Type == "tool_end" {
-			tool.state = "done"
+			tool.state = askToolTerminal(ev.Status)
 		} else if tool.state == "" {
 			tool.state = "running"
 		}
@@ -103,6 +122,7 @@ func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
 	o := askOutcome{text: streams.stdout, stderr: streams.stderr, runErr: streams.err, stream: true}
 	dec := newAskStreamDecoder()
 	rest := streams.stdout
+	malformed := 0
 	for {
 		line, next, more := cutStreamLine(rest)
 		rest = next
@@ -114,7 +134,7 @@ func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
 		}
 		if !dec.feed(line) {
 			if more {
-				o.notes = append(o.notes, "fx ask stream skipped a malformed line.")
+				malformed++
 			} else {
 				o.notes = append(o.notes, "fx ask stream ended on a partial line.")
 			}
@@ -122,6 +142,9 @@ func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
 		if !more {
 			break
 		}
+	}
+	if malformed > 0 {
+		o.notes = append(o.notes, "fx ask stream skipped a malformed line.")
 	}
 	result, saw, progress := dec.finish()
 	o.result = result
@@ -134,7 +157,7 @@ func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
 	if noSave {
 		o.notes = append(o.notes, "This run was not saved.")
 	}
-	if streams.stdoutTruncated {
+	if streams.stdoutTruncated && !saw {
 		o.truncated = true
 		o.notes = append(o.notes, "fx ask output exceeded the capture limit; the answer is incomplete.")
 	}

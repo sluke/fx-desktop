@@ -431,6 +431,11 @@ func (c *Coordinator) refreshFx() {
 // A later refresh supersedes this result even when the executable path is
 // unchanged (e.g. an in-place upgrade).
 func (c *Coordinator) refreshFxVersion(path string, generation uint64) bool {
+	return c.refreshFxVersionAttempt(path, generation, 0)
+}
+
+func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, attempt int) bool {
+	before, beforeErr := os.Stat(path)
 	raw, err := fxbin.Version(path)
 	if err != nil {
 		log.Printf("fx version: %v", err)
@@ -488,11 +493,17 @@ func (c *Coordinator) refreshFxVersion(path string, generation uint64) bool {
 	// it is read once here and shared: the start screen can then say what
 	// fx said without every session re-asking.
 	auth := readFxAuth(path, "")
-	info, statErr := os.Stat(path)
-	if statErr != nil {
-		info = nil
+	after, statErr := os.Stat(path)
+	if beforeErr != nil || statErr != nil || !sameExecutable(before, after) {
+		// The version text and the file stamp are not one generation.
+		// Leave the last consistent identity in place and retry a bounded
+		// number of times while this probe is still current.
+		if attempt < 2 && c.fxProbeCurrent(path, generation) {
+			return c.refreshFxVersionAttempt(path, generation, attempt+1)
+		}
+		return false
 	}
-	identity := fxbin.ParseIdentity(raw).WithFile(path, info)
+	identity := fxbin.ParseIdentity(raw).WithFile(path, after)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.fxGeneration != generation || c.fxPath != path {
@@ -506,6 +517,16 @@ func (c *Coordinator) refreshFxVersion(path string, generation uint64) bool {
 	// this run found (it may have been repaired or replaced in place).
 	c.fxUnrunnable = withoutString(c.fxUnrunnable, path)
 	return true
+}
+
+func (c *Coordinator) fxProbeCurrent(path string, generation uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fxGeneration == generation && c.fxPath == path
+}
+
+func sameExecutable(a, b os.FileInfo) bool {
+	return a != nil && b != nil && os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // invalidateFxWindows runs on the app loop; picker/setup references are

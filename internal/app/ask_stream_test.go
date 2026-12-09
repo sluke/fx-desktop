@@ -82,3 +82,15 @@ func TestAskStreamMissingResultPartialLineAndNoSave(t *testing.T) {
 		t.Fatalf("cancel meta=%q problem=%q", meta, problem)
 	}
 }
+
+func TestAskStreamMalformedNoteDoesNotGrowPerLine(t *testing.T) {
+	var lines []string
+	for i := 0; i < 40; i++ {
+		lines = append(lines, "not json")
+	}
+	lines = append(lines, `{"type":"result","final_output":"ok","exit_code":0}`)
+	_, _, problem := resolveAskStream(fxStreams{stdout: strings.Join(lines, "\n") + "\n"}, false).presentation()
+	if strings.Count(problem, "malformed") != 1 {
+		t.Fatalf("malformed note grew with the bad lines: %q", problem)
+	}
+}
