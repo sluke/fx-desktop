@@ -117,7 +117,7 @@ type Status struct {
 	// belongs to the transcript view.
 	Permission                              bool
 	Steering, Images, Files                 bool
-	Queued                                  int
+	Queued, PausedQueued                    int
 	ContextUsed, ContextTotal, MessageCount int
 	InputTokens, OutputTokens               int
 	Problem, Model, Mode, SessionID         string

@@ -485,3 +485,52 @@ func TestMentionRankWarmDoesNotScaleWithProjectSize(t *testing.T) {
 		}
 	}
 }
+
+func TestMentionPickerCJKCaretMoveSwitchCandidateInsertAndResolve(t *testing.T) {
+	state := ConversationState{}
+	var sent []string
+	h := ConversationHost{
+		Ready:      true,
+		CanMention: true,
+		MentionFiles: []MentionFile{
+			{Path: "docs/main.go", Name: "main.go", Dir: "docs"},
+			{Path: "docs/my design.md", Name: "my design.md", Dir: "docs"},
+		},
+		Send: func(s string, _ []Attachment) bool {
+			sent = append(sent, s)
+			return true
+		},
+	}
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(800))
+	if err := ts.Click("Message fx"); err != nil {
+		t.Fatal(err)
+	}
+	ts.Type("请看 @docs 和说明")
+	if state.MentionOpen {
+		t.Fatal("picker should stay closed when caret is past the mention word")
+	}
+	// Move caret back over " 和说明" into "@docs".
+	for range []rune(" 和说明") {
+		ts.Key(0, ui.KeyLeft)
+	}
+	if !state.MentionOpen {
+		t.Fatal("moving caret back into @docs did not open picker")
+	}
+	// Switch to the second candidate (spaced path that requires quoting) and insert it.
+	ts.Key(0, ui.KeyDown)
+	ts.Key(0, ui.KeyEnter)
+	if state.MentionOpen {
+		t.Fatal("picker stayed open after inserting candidate")
+	}
+	wantDraft := `请看 @"docs/my design.md"  和说明`
+	if state.Draft != wantDraft {
+		t.Fatalf("draft = %q, want %q", state.Draft, wantDraft)
+	}
+	ts.Key(0, ui.KeyEnter)
+	if len(sent) != 1 || sent[0] != wantDraft {
+		t.Fatalf("sent = %#v, want [%q]", sent, wantDraft)
+	}
+	if paths := MentionPaths(sent[0]); !slices.Equal(paths, []string{"docs/my design.md"}) {
+		t.Fatalf("MentionPaths(sent) = %#v, want [docs/my design.md]", paths)
+	}
+}

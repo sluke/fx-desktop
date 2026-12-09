@@ -755,3 +755,60 @@ func TestConversationReportsEveryKindOfDraftEdit(t *testing.T) {
 		t.Fatalf("the mention was not inserted: %q", state.Draft)
 	}
 }
+
+func TestConversationPausedQueueVisibleWhenIdleAndActionable(t *testing.T) {
+	state := ConversationState{}
+	resumed, discarded := 0, 0
+	h := ConversationHost{
+		Ready:        true,
+		Busy:         false,
+		Problem:      "upstream error",
+		PausedQueued: 2,
+		Messages: []ChatMessage{
+			{ID: 1, Version: 1, Role: "user", Text: "first prompt", Done: true},
+			{ID: 2, Version: 1, Role: "user", Text: "queued follow-up", Status: "paused", Done: true},
+		},
+		ResumeQueued:  func() { resumed++ },
+		DiscardQueued: func() { discarded++ },
+	}
+	ts, publish := testPublishedConversation(&state, &h, float32(1000), float32(700))
+	mustHave(t, ts,
+		"upstream error",
+		"Not sent · paused",
+		"2 queued messages paused (not sent)",
+		"2 queued messages paused",
+		"Send queued",
+		"Discard",
+	)
+
+	if err := ts.Click("Send queued"); err != nil {
+		t.Fatalf("click Send queued: %v", err)
+	}
+	if resumed != 1 {
+		t.Fatalf("resumed = %d, want 1", resumed)
+	}
+
+	// While another turn is busy, Send queued is disabled, while Discard remains actionable.
+	h.Busy = true
+	publish()
+	if err := ts.Click("Send queued"); err != nil {
+		t.Fatalf("click disabled Send queued: %v", err)
+	}
+	if resumed != 1 {
+		t.Fatalf("Send queued fired while busy: resumed=%d", resumed)
+	}
+	if err := ts.Click("Discard"); err != nil {
+		t.Fatalf("click Discard while busy: %v", err)
+	}
+	if discarded != 1 {
+		t.Fatalf("discarded = %d, want 1", discarded)
+	}
+
+	h.Busy = false
+	h.PausedQueued = 0
+	h.Messages[1].Status = "discarded"
+	h.Messages[1].Version = 2
+	publish()
+	mustHave(t, ts, "Not sent · discarded", "upstream error")
+	mustNotHave(t, ts, "Send queued", "2 queued messages paused (not sent)")
+}

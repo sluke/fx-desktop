@@ -195,3 +195,173 @@ func TestClientReportsRPCErrorAndRejectsMalformedFrames(t *testing.T) {
 		t.Fatal("invalid frame did not close connection")
 	}
 }
+
+func TestCallWriteBudgetTimesOutAndClosesConnection(t *testing.T) {
+	oldTimeout := writeTimeout
+	writeTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { writeTimeout = oldTimeout })
+
+	c, _, _, stop := NewPipe(nil)
+	defer stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- c.Call(ctx, "session/prompt", nil, nil) }()
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("write error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		cancel()
+		<-result
+		t.Fatal("Call was still blocked after the configured write budget")
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("blocked write timeout did not close Done")
+	}
+	select {
+	case <-c.Exited():
+	case <-time.After(time.Second):
+		t.Fatal("blocked write timeout did not close Exited on pipe client")
+	}
+}
+
+func TestCallReplyCanExceedWriteBudget(t *testing.T) {
+	oldTimeout := writeTimeout
+	writeTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { writeTimeout = oldTimeout })
+
+	c, decoder, encoder := pipeClient(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	var reply map[string]string
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Call(ctx, "session/prompt", map[string]string{"sessionId": "s1"}, &reply)
+	}()
+
+	var req Packet
+	if err := decoder.Decode(&req); err != nil {
+		t.Fatal(err)
+	}
+	// Wait longer than writeTimeout before sending the reply; Call must use the
+	// caller's ctx once the frame write has been acknowledged.
+	time.Sleep(80 * time.Millisecond)
+	if err := encoder.Encode(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      req.ID,
+		"result":  map[string]string{"stopReason": "end_turn"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Call failed after slow reply: %v", err)
+	}
+	if reply["stopReason"] != "end_turn" {
+		t.Fatalf("reply = %+v, want stopReason=end_turn", reply)
+	}
+}
+
+type recordingBlockingWriter struct {
+	mu      sync.Mutex
+	frames  []string
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *recordingBlockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.started)
+		<-w.release
+	})
+	w.mu.Lock()
+	w.frames = append(w.frames, string(p))
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *recordingBlockingWriter) Close() error { return nil }
+
+func TestCallQueuedTimeoutWritesNoFrameAndLeavesConnectionUsable(t *testing.T) {
+	oldTimeout := writeTimeout
+	writeTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { writeTimeout = oldTimeout })
+
+	w := &recordingBlockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+	c := &Client{
+		input:   w,
+		done:    make(chan struct{}),
+		exited:  make(chan struct{}),
+		pending: map[string]chan Packet{},
+		cancel:  func() {},
+	}
+	c.startWritePump()
+	t.Cleanup(c.Close)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	go func() { _ = c.Call(ctx1, "hold", nil, nil) }()
+	select {
+	case <-w.started:
+	case <-time.After(time.Second):
+		t.Fatal("first write did not start")
+	}
+
+	// Second call expires while queued behind the first write.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	err := c.Call(ctx2, "never-sent", nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued timeout err = %v, want context.DeadlineExceeded", err)
+	}
+
+	close(w.release)
+	if err := c.Notify("after-queued-timeout", map[string]string{"ok": "1"}); err != nil {
+		t.Fatalf("connection unusable after queued timeout: %v", err)
+	}
+	select {
+	case <-c.Done():
+		t.Fatal("timeout before write started closed the connection")
+	default:
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, f := range w.frames {
+		var p Packet
+		if err := json.Unmarshal([]byte(f), &p); err != nil {
+			t.Fatalf("bad written frame %q: %v", f, err)
+		}
+		if p.Method == "never-sent" {
+			t.Fatalf("timed-out queued call still wrote a frame: %s", f)
+		}
+	}
+}
+
+func TestCallShorterCallerDeadlineWinsOverWriteBudget(t *testing.T) {
+	oldTimeout := writeTimeout
+	writeTimeout = 2 * time.Second
+	t.Cleanup(func() { writeTimeout = oldTimeout })
+
+	c, _, _, stop := NewPipe(nil)
+	defer stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := c.Call(ctx, "session/prompt", nil, nil)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("Call took %v, did not honor shorter caller deadline", elapsed)
+	}
+}

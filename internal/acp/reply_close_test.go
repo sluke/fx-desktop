@@ -122,3 +122,37 @@ func TestCallKeepsReplyDeliveredBeforeClose(t *testing.T) {
 		})
 	}
 }
+
+func TestCallKeepsReplyDeliveredBeforeWriteBudgetExpiry(t *testing.T) {
+	oldTimeout := writeTimeout
+	writeTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { writeTimeout = oldTimeout })
+
+	w := &deliveredWriter{delivered: make(chan struct{}), closed: make(chan struct{})}
+	c := &Client{input: w, done: make(chan struct{}), pending: make(map[string]chan Packet), cancel: func() {}}
+	t.Cleanup(c.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	var payload struct{ StopReason string }
+	go func() { result <- c.Call(ctx, "session/prompt", nil, &payload) }()
+	select {
+	case <-w.delivered:
+	case <-ctx.Done():
+		t.Fatal("peer did not receive request")
+	}
+	frame := `{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}` + "\n"
+	if err := c.read(strings.NewReader(frame)); err != nil {
+		t.Fatal(err)
+	}
+	// Do not close manually: let writeTimeout fire while Write is still blocked.
+	// The reply already published before closure must still win.
+	if err := <-result; err != nil || payload.StopReason != "end_turn" {
+		t.Fatalf("reply=%+v err=%v, want end_turn and nil err", payload, err)
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("write timeout did not close connection")
+	}
+}

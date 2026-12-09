@@ -911,8 +911,9 @@ func TestChatStatusMatchesSnapshot(t *testing.T) {
 	c := &chatSession{
 		ready: true, busy: true, stopping: true, configuring: true,
 		steering: true, images: true, files: true,
-		queued:      []queuedPrompt{{text: "waiting"}, {text: "and waiting"}},
-		contextUsed: 1200, contextTotal: 8192,
+		queued:       []queuedPrompt{{text: "waiting"}, {text: "and waiting"}},
+		pausedQueued: []queuedPrompt{{text: "paused"}},
+		contextUsed:  1200, contextTotal: 8192,
 		problem: "boom", model: "gpt", mode: "ask", sessionID: "session-1", title: "A title",
 		permission: &chrome.ChatPermission{ID: "p1"},
 		messages:   []chrome.ChatMessage{{ID: 1}, {ID: 2}},
@@ -922,7 +923,7 @@ func TestChatStatusMatchesSnapshot(t *testing.T) {
 	if st.Ready != s.Ready || st.Busy != s.Busy || st.Stopping != s.Stopping || st.ConfigChanging != s.ConfigChanging {
 		t.Fatalf("status flags %+v do not match the snapshot", st)
 	}
-	if st.Steering != s.Steering || st.Images != s.Images || st.Files != s.Files || st.Queued != s.Queued {
+	if st.Steering != s.Steering || st.Images != s.Images || st.Files != s.Files || st.Queued != s.Queued || st.PausedQueued != s.PausedQueued {
 		t.Fatalf("status capabilities %+v do not match the snapshot", st)
 	}
 	if st.ContextUsed != s.ContextUsed || st.ContextTotal != s.ContextTotal {

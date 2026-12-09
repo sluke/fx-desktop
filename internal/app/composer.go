@@ -317,3 +317,22 @@ func (s *ProjectWindow) preparingRequest() *submitRequest {
 // preparingSubmit reports whether a submission is being prepared, for the
 // composer's status line.
 func (s *ProjectWindow) preparingSubmit() bool { return s.preparingRequest() != nil }
+
+// resumeQueued explicitly sends paused queued messages after a stopped or
+// failed turn. It shares the same quit and in-flight preparation guards as
+// sendDraft so a resumed prompt cannot race with a new submission being read.
+func (s *ProjectWindow) resumeQueued() {
+	if s.chat == nil || (s.coord != nil && s.coord.quitting()) || s.preparingRequest() != nil {
+		return
+	}
+	s.chat.resumeQueued()
+}
+
+// discardQueued drops paused unsent messages and frees any @ file contents
+// they held, leaving already-sent turns and any active turn untouched.
+func (s *ProjectWindow) discardQueued() {
+	if s.chat == nil || (s.coord != nil && s.coord.quitting()) {
+		return
+	}
+	s.chat.discardQueued()
+}

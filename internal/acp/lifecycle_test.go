@@ -153,3 +153,41 @@ func TestShutdownConcurrentWriteDoesNotPrematurelyKillChild(t *testing.T) {
 		t.Fatalf("child was killed before finishing its graceful exit: %v", err)
 	}
 }
+
+func TestShutdownConcurrentCallDoesNotPrematurelyKillChild(t *testing.T) {
+	oldTimeout := writeTimeout
+	writeTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { writeTimeout = oldTimeout })
+
+	marker := filepath.Join(t.TempDir(), "graceful-call.ok")
+	child := stubChild(t, "/bin/cat > /dev/null\n/bin/sleep 0.15\nprintf ok > '"+marker+"'\n")
+	c, err := Start(context.Background(), child, t.TempDir(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done <- c.Shutdown(ctx, 2*time.Second)
+	}()
+	// Wait briefly so Shutdown starts closing stdin, then issue Calls during
+	// the grace window; none may escalate to finish/SIGKILL.
+	time.Sleep(15 * time.Millisecond)
+	deadline := time.Now().Add(80 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		err := c.Call(ctx, "session/prompt", map[string]string{"sessionId": "s1"}, nil)
+		cancel()
+		if err != nil && !errors.Is(err, ErrClosed) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected Call error during Shutdown: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("child was killed before finishing its graceful exit: %v", err)
+	}
+}

@@ -7,7 +7,6 @@ package workspace
 import (
 	"fmt"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -141,17 +140,51 @@ func MentionPaths(text string) []string {
 	if strings.IndexByte(text, '@') < 0 {
 		return nil
 	}
-	runes := []rune(text)
 	var paths []string
-	seen := map[string]bool{}
-	for i := 0; i < len(runes); {
-		path, next, ok := mentionSpan(runes, i)
-		if next <= i {
-			i++
+	var seen map[string]bool
+	for b := 0; b < len(text); {
+		rel := strings.IndexByte(text[b:], '@')
+		if rel < 0 {
+			break
+		}
+		b += rel
+		if b > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(text[:b])
+			if !MentionBreak(prev) {
+				b++
+				continue
+			}
+		}
+		var path string
+		if b+1 < len(text) && text[b+1] == '"' {
+			closeByte, _, closed := quotedEndUTF8(text, b+2, 0)
+			if !closed {
+				break
+			}
+			path = unescapeMentionUTF8(text[b+2 : closeByte])
+			b = closeByte + 1
+		} else {
+			start := b + 1
+			end := start
+			for end < len(text) {
+				r, size := utf8.DecodeRuneInString(text[end:])
+				if MentionEnd(r) {
+					break
+				}
+				end += size
+			}
+			path = TrimMention(cloneValidUTF8(text[start:end]))
+			b = end
+		}
+		if path == "" {
 			continue
 		}
-		i = next
-		if !ok || path == "" || seen[path] {
+		if seen == nil {
+			seen = map[string]bool{path: true}
+			paths = append(paths, path)
+			continue
+		}
+		if seen[path] {
 			continue
 		}
 		seen[path] = true
@@ -163,122 +196,200 @@ func MentionPaths(text string) []string {
 // MentionAt reads the mention the caret is inside, using rune offsets. The
 // returned range covers the whole token, while the query ends at the caret.
 // A quoted mention decodes escapes into the query.
+//
+// The scan streams UTF-8 directly instead of materializing []rune(text), and
+// clones the returned query so caches and queues do not retain a large draft.
 func MentionAt(text string, caret int) (query string, start, end int, ok bool) {
-	if strings.IndexByte(text, '@') < 0 {
+	if caret <= 0 || strings.IndexByte(text, '@') < 0 {
 		return "", 0, 0, false
 	}
-	runes := []rune(text)
-	if caret < 0 {
-		caret = 0
-	}
-	if caret > len(runes) {
-		caret = len(runes)
-	}
-	for i := 0; i < len(runes); {
-		if runes[i] != '@' || (i > 0 && !MentionBreak(runes[i-1])) {
-			i++
+	b, runeIdx := 0, 0
+	for b < len(text) {
+		rel := strings.IndexByte(text[b:], '@')
+		if rel < 0 {
+			return "", 0, 0, false
+		}
+		if rel > 0 {
+			runeIdx += utf8.RuneCountInString(text[b : b+rel])
+			b += rel
+		}
+		if runeIdx >= caret {
+			return "", 0, 0, false
+		}
+		if b > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(text[:b])
+			if !MentionBreak(prev) {
+				b++
+				runeIdx++
+				continue
+			}
+		}
+		if b+1 < len(text) && text[b+1] == '"' {
+			contentByte, contentRune := b+2, runeIdx+2
+			closeByte, closeRune, closed := quotedEndUTF8(text, contentByte, contentRune)
+			replaceEndByte, replaceEndRune := closeByte, closeRune
+			if closed {
+				replaceEndByte++
+				replaceEndRune++
+			}
+			effectiveCaret := caret
+			if replaceEndByte == len(text) && effectiveCaret > replaceEndRune {
+				effectiveCaret = replaceEndRune
+			}
+			if effectiveCaret > runeIdx && effectiveCaret <= replaceEndRune {
+				contentEndRune := effectiveCaret
+				if contentEndRune < contentRune {
+					contentEndRune = contentRune
+				}
+				if contentEndRune > closeRune {
+					contentEndRune = closeRune
+				}
+				queryEndByte := advanceRunesUTF8(text, contentByte, contentEndRune-contentRune)
+				return unescapeMentionUTF8(text[contentByte:queryEndByte]), runeIdx, replaceEndRune, true
+			}
+			if !closed {
+				return "", 0, 0, false
+			}
+			b = replaceEndByte
+			runeIdx = replaceEndRune
 			continue
 		}
-		if i+1 < len(runes) && runes[i+1] == '"' {
-			closeAt, closed := quotedEnd(runes, i+2)
-			spanEnd := len(runes)
-			if closed {
-				spanEnd = closeAt
-			}
-			replaceEnd := spanEnd
-			if closed {
-				replaceEnd++
-			}
-			if caret > i && caret <= replaceEnd {
-				contentEnd := caret
-				if contentEnd < i+2 {
-					contentEnd = i + 2
-				}
-				if contentEnd > spanEnd {
-					contentEnd = spanEnd
-				}
-				return unescapeMention(runes[i+2 : contentEnd]), i, replaceEnd, true
-			}
-			if closed {
-				i = closeAt + 1
-			} else {
-				i = len(runes)
-			}
-			continue
+		contentStartByte := b + 1
+		contentByte := contentStartByte
+		contentRune := runeIdx + 1
+		caretByte := -1
+		if caret == contentRune {
+			caretByte = contentByte
 		}
-		contentEnd := i + 1
-		for contentEnd < len(runes) && !MentionEnd(runes[contentEnd]) {
-			contentEnd++
+		for contentByte < len(text) {
+			r, size := utf8.DecodeRuneInString(text[contentByte:])
+			if MentionEnd(r) {
+				break
+			}
+			contentByte += size
+			contentRune++
+			if caret == contentRune {
+				caretByte = contentByte
+			}
+		}
+		effectiveCaret := caret
+		if contentByte == len(text) && effectiveCaret > contentRune {
+			effectiveCaret = contentRune
+			caretByte = contentByte
 		}
 		// A caret sitting on the delimiter still belongs to the mention: the
 		// path is everything before that rune, and the delimiter stays in
 		// the draft. A caret past the delimiter is the next word.
-		if caret > i && caret <= contentEnd {
-			return string(runes[i+1 : caret]), i, contentEnd, true
+		if effectiveCaret > runeIdx && effectiveCaret <= contentRune {
+			return cloneValidUTF8(text[contentStartByte:caretByte]), runeIdx, contentRune, true
 		}
-		if contentEnd < len(runes) {
-			i = contentEnd
-		} else {
-			i = len(runes)
-		}
+		b = contentByte
+		runeIdx = contentRune
 	}
 	return "", 0, 0, false
 }
 
-// mentionSpan parses the mention that starts at i, when one does. next is the
-// rune index to resume from. ok is false for an unclosed quote.
-func mentionSpan(runes []rune, i int) (path string, next int, ok bool) {
-	if i >= len(runes) || runes[i] != '@' || (i > 0 && !MentionBreak(runes[i-1])) {
-		return "", i + 1, false
-	}
-	if i+1 < len(runes) && runes[i+1] == '"' {
-		closeAt, closed := quotedEnd(runes, i+2)
-		if !closed {
-			return "", len(runes), false
-		}
-		return unescapeMention(runes[i+2 : closeAt]), closeAt + 1, true
-	}
-	end := i + 1
-	for end < len(runes) && !MentionEnd(runes[end]) {
-		end++
-	}
-	return TrimMention(string(runes[i+1 : end])), end, true
-}
-
-// quotedEnd scans the body of a quoted mention starting at the first content
-// rune. closeAt is the index of the closing quote when closed is true.
-func quotedEnd(runes []rune, start int) (closeAt int, closed bool) {
-	for j := start; j < len(runes); j++ {
-		if runes[j] == '\\' && j+1 < len(runes) {
-			j++
-			continue
-		}
-		if runes[j] == '"' {
-			return j, true
-		}
-	}
-	return len(runes), false
-}
-
-func unescapeMention(runes []rune) string {
-	var b strings.Builder
-	for i := 0; i < len(runes); i++ {
-		if runes[i] == '\\' && i+1 < len(runes) {
-			i++
-			if runes[i] == 'x' && i+2 < len(runes) {
-				value, err := strconv.ParseUint(string(runes[i+1:i+3]), 16, 8)
-				if err == nil && value >= utf8.RuneSelf {
-					b.WriteByte(byte(value))
-					i += 2
-					continue
-				}
+// quotedEndUTF8 scans the body of a quoted mention starting at the first
+// content byte/rune. closeByte/closeRune point at the closing quote when
+// closed is true.
+func quotedEndUTF8(text string, startByte, startRune int) (closeByte, closeRune int, closed bool) {
+	b, rIdx := startByte, startRune
+	for b < len(text) {
+		if text[b] == '\\' {
+			b++
+			rIdx++
+			if b < len(text) {
+				_, size := utf8.DecodeRuneInString(text[b:])
+				b += size
+				rIdx++
 			}
-			b.WriteRune(runes[i])
 			continue
 		}
-		b.WriteRune(runes[i])
+		if text[b] == '"' {
+			return b, rIdx, true
+		}
+		_, size := utf8.DecodeRuneInString(text[b:])
+		b += size
+		rIdx++
+	}
+	return b, rIdx, false
+}
+
+func advanceRunesUTF8(text string, startByte, count int) int {
+	b := startByte
+	for i := 0; i < count && b < len(text); i++ {
+		_, size := utf8.DecodeRuneInString(text[b:])
+		b += size
+	}
+	return b
+}
+
+func cloneValidUTF8(s string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	if utf8.ValidString(s) {
+		return strings.Clone(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		b.WriteRune(r)
+		s = s[size:]
 	}
 	return b.String()
+}
+
+func unescapeMentionUTF8(s string) string {
+	if len(s) == 0 {
+		return ""
+	}
+	if strings.IndexByte(s, '\\') < 0 && utf8.ValidString(s) {
+		return strings.Clone(s)
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			if s[i] == 'x' && i+2 < len(s) {
+				r1, n1 := utf8.DecodeRuneInString(s[i+1:])
+				r2, n2 := utf8.DecodeRuneInString(s[i+1+n1:])
+				if v1, ok1 := hexDigit(r1); ok1 {
+					if v2, ok2 := hexDigit(r2); ok2 {
+						value := (v1 << 4) | v2
+						if value >= utf8.RuneSelf {
+							b.WriteByte(value)
+							i += 1 + n1 + n2
+							continue
+						}
+					}
+				}
+			}
+			r, size := utf8.DecodeRuneInString(s[i:])
+			b.WriteRune(r)
+			i += size
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		b.WriteRune(r)
+		i += size
+	}
+	return b.String()
+}
+
+func hexDigit(r rune) (byte, bool) {
+	switch {
+	case r >= '0' && r <= '9':
+		return byte(r - '0'), true
+	case r >= 'a' && r <= 'f':
+		return byte(r-'a') + 10, true
+	case r >= 'A' && r <= 'F':
+		return byte(r-'A') + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // ResolvePath resolves a mention to a file in the project. An absolute path,

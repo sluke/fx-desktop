@@ -138,6 +138,10 @@ func (c *Client) performWrite(job writeJob) {
 			finished <- ErrClosed
 			return
 		}
+		if err := job.ctx.Err(); err != nil {
+			finished <- err
+			return
+		}
 		_, err := c.input.Write(job.data)
 		if err != nil {
 			if c.shuttingDown.Load() {
@@ -173,6 +177,9 @@ func (c *Client) performWrite(job writeJob) {
 func (c *Client) enqueueWrite(ctx context.Context, data []byte, started chan struct{}) error {
 	if c.shuttingDown.Load() {
 		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	c.startWritePump()
 	job := writeJob{data: data, ctx: ctx, done: make(chan error, 1), started: started}
@@ -410,8 +417,9 @@ func (c *Client) Err() error { c.mu.Lock(); defer c.mu.Unlock(); return c.err }
 // ExitErr is cmd.Wait's result, meaningful only after Exited is closed.
 func (c *Client) ExitErr() error { c.mu.Lock(); defer c.mu.Unlock(); return c.exitErr }
 
-// writeTimeout bounds uncontextualized JSON-RPC writes (Notify, Respond, Reject)
-// so a wedged stdin pipe cannot stall the write pump forever.
+// writeTimeout bounds outbound JSON-RPC writes (Notify, Respond, Reject, and
+// Call's enqueue/write phase) so a wedged stdin pipe cannot stall the write
+// pump forever.
 var writeTimeout = 5 * time.Second
 
 func (c *Client) write(v any) error {
@@ -444,7 +452,9 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 		return err
 	}
 	payload = append(payload, '\n')
-	err = c.enqueueWrite(ctx, payload, nil)
+	writeCtx, cancelWrite := context.WithTimeout(ctx, writeTimeout)
+	err = c.enqueueWrite(writeCtx, payload, nil)
+	cancelWrite()
 	if err == nil {
 		select {
 		case p := <-ch:

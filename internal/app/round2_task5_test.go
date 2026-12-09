@@ -114,12 +114,17 @@ func TestRound2Task5SendRejectsWhileStoppingAndRunTurnDoesNotDrainQueuedOnError(
 	chat2.mu.Lock()
 	problem := chat2.problem
 	queuedLen := len(chat2.queued)
+	pausedLen := len(chat2.pausedQueued)
 	chat2.mu.Unlock()
 	if !strings.Contains(problem, "boom") {
 		t.Fatalf("problem = %q, want boom error preserved", problem)
 	}
-	if queuedLen != 1 {
-		t.Fatalf("queued len = %d, want 1", queuedLen)
+	if queuedLen != 0 || pausedLen != 1 {
+		t.Fatalf("queued=%d paused=%d, want 0 active and 1 paused", queuedLen, pausedLen)
+	}
+	st := chat2.status()
+	if st.Queued != 0 || st.PausedQueued != 1 {
+		t.Fatalf("status queued=%d paused=%d, want 0/1", st.Queued, st.PausedQueued)
 	}
 }
 

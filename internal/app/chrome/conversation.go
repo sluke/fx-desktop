@@ -123,7 +123,12 @@ type ConversationHost struct {
 	// steers, without it the app queues it for the turn's end.
 	CanSteer bool
 	// Queued is how many messages are already waiting for the turn to end.
-	Queued int
+	// PausedQueued is how many queued messages were paused after a stop or
+	// turn error and require an explicit resume or discard.
+	Queued        int
+	PausedQueued  int
+	ResumeQueued  func()
+	DiscardQueued func()
 	// Preparing says the app is reading the files this message names; the
 	// draft stays in the composer until that finishes.
 	Preparing bool
@@ -465,6 +470,23 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						})
 					})
 				})
+				ui.Show(func() bool {
+					revision()
+					return current().PausedQueued > 0
+				}, func() {
+					ui.DynamicOn(func() string {
+						revision()
+						h := current()
+						return fmt.Sprintf("%d\x1e%t\x1e%t\x1e%t\x1e%t\x1e%t\x1e%t\x1e%t",
+							h.PausedQueued, h.Ready, h.Busy, h.Stopping, h.ConfigChanging, h.Preparing, h.ResumeQueued != nil, h.DiscardQueued != nil)
+					}, func(string) {
+						h := current()
+						if h.PausedQueued <= 0 {
+							return
+						}
+						pausedQueueBanner(current, h, p)
+					})
+				})
 				ui.Watch(func() bool {
 					configRevision.Get()
 					revision()
@@ -762,8 +784,8 @@ func composerRowDynamicKey(h ConversationHost, state *ConversationState) string 
 
 func composerRowDynamicKeyWithDraft(h ConversationHost, state *ConversationState, hasDraft bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "busy=%t\x1estop=%t\x1erec=%s\x1ethought=%s\x1eprep=%t\x1eperm=%t\x1eq=%d\x1eatt=%d\x1esteer=%t\x1ecfgchg=%t\x1eprob=%s\x1eready=%t\x1esw=%t\x1edraft=%t\x1ecfg=%s\x1e",
-		h.Busy, h.Stopping, h.Recovery, h.Thought, h.Preparing, h.Permission != nil, h.Queued,
+	fmt.Fprintf(&b, "busy=%t\x1estop=%t\x1erec=%s\x1ethought=%s\x1eprep=%t\x1eperm=%t\x1eq=%d\x1epq=%d\x1eatt=%d\x1esteer=%t\x1ecfgchg=%t\x1eprob=%s\x1eready=%t\x1esw=%t\x1edraft=%t\x1ecfg=%s\x1e",
+		h.Busy, h.Stopping, h.Recovery, h.Thought, h.Preparing, h.Permission != nil, h.Queued, h.PausedQueued,
 		len(state.Attachments), h.CanSteer, h.ConfigChanging, h.Problem, h.Ready, h.SwitchWorkspace != nil,
 		hasDraft, state.ConfigOpen)
 	for _, o := range selectableConfigs(h.Configs) {
@@ -909,6 +931,10 @@ func composerStatus(h ConversationHost, state *ConversationState) string {
 		return "Changing setting…"
 	case h.Problem != "" && !h.Ready:
 		return "Connection unavailable"
+	case h.PausedQueued == 1:
+		return "1 queued message paused"
+	case h.PausedQueued > 1:
+		return fmt.Sprintf("%d queued messages paused", h.PausedQueued)
 	case h.Ready:
 		return "Ready"
 	}
@@ -1317,6 +1343,54 @@ func permissionCard(host func() ConversationHost, p Palette, permission *ChatPer
 	})
 }
 
+func pausedQueueBanner(host func() ConversationHost, h ConversationHost, p Palette) {
+	label := "1 queued message paused (not sent)"
+	if h.PausedQueued > 1 {
+		label = fmt.Sprintf("%d queued messages paused (not sent)", h.PausedQueued)
+	}
+	ui.Row().Style(style.Width(style.Fill), style.Padding(Space4, Space6), style.Gap(Space4), style.Radius(RadiusControl), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Warn), style.Align(style.Center)).Children(func() {
+		ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(Space3)).Children(func() {
+			signalDot(p.Warn, 6)
+			ui.Text(label).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0))
+		})
+		ui.Row().Style(style.Gap(Space3), style.Align(style.Center), style.NoShrink(true)).Children(func() {
+			ui.Button("Send queued").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX), style.Radius(RadiusControl), style.NoShrink(true)).Disabled(func() bool {
+				h := host()
+				return !h.Ready || h.Busy || h.Stopping || h.ConfigChanging || h.Preparing || h.ResumeQueued == nil
+			}).OnClick(func() {
+				h := host()
+				if !h.Ready || h.Busy || h.Stopping || h.ConfigChanging || h.Preparing || h.ResumeQueued == nil {
+					return
+				}
+				h.ResumeQueued()
+			})
+			ui.Button("Discard").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX), style.Radius(RadiusControl), style.NoShrink(true)).Disabled(func() bool {
+				h := host()
+				return h.PausedQueued <= 0 || h.DiscardQueued == nil
+			}).OnClick(func() {
+				h := host()
+				if h.PausedQueued <= 0 || h.DiscardQueued == nil {
+					return
+				}
+				h.DiscardQueued()
+			})
+		})
+	})
+}
+
+func userMessageStatus(status string, p Palette) (string, style.Color) {
+	switch status {
+	case "queued":
+		return "Queued", p.InkMuted
+	case "paused":
+		return "Not sent · paused", p.Warn
+	case "discarded":
+		return "Not sent · discarded", p.InkFaint
+	default:
+		return "", p.InkMuted
+	}
+}
+
 // thinkingPending reports whether the "Thinking…" row belongs in the flow:
 // the turn is running, and the latest transcript entry is not already an
 // in-flight reply or tool call that shows its own progress.
@@ -1350,11 +1424,15 @@ func chatMessageRowKey(m ChatMessage) string {
 	case "notice":
 		return m.Text
 	case "user":
-		if len(m.Images) == 0 {
+		if len(m.Images) == 0 && m.Status == "" {
 			return m.Text
 		}
 		var b strings.Builder
 		b.WriteString(m.Text)
+		if m.Status != "" {
+			b.WriteByte('\x1e')
+			b.WriteString(m.Status)
+		}
 		for _, img := range m.Images {
 			b.WriteByte('\x1e')
 			b.WriteString(img)
@@ -1455,6 +1533,9 @@ func conversationMessage(state *ConversationState, m ChatMessage, p Palette) {
 			}
 
 			ui.Text(m.Text).Selectable().Style(style.FontSize(ContentBody), style.TextColor(p.Ink), style.MaxWidth(600), style.Padding(Space5, Space7), style.Radius(RadiusBubble), style.Background(p.SurfaceHi))
+			if statusText, statusCol := userMessageStatus(m.Status, p); statusText != "" {
+				mono(ui.Text(statusText)).Style(style.FontSize(TypeBadge), style.TextColor(statusCol))
+			}
 		})
 	case "tool":
 		expanded := ui.NewSignal(state.Expanded[m.ID])

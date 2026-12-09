@@ -29,10 +29,21 @@ const (
 // queuedPrompt is one message waiting for the running turn to end. The text
 // and the files it named travel together: the file contents were read when
 // the message was sent, and must not be looked up again under a different
-// project state.
+// project state. messageID points at the transcript row appended when the
+// message was accepted so delivery state updates happen in place.
 type queuedPrompt struct {
-	text     string
-	mentions []promptMention
+	messageID uint64
+	text      string
+	mentions  []promptMention
+}
+
+func releaseQueuedPrompts(items []queuedPrompt) {
+	for i := range items {
+		for j := range items[i].mentions {
+			items[i].mentions[j] = promptMention{}
+		}
+		items[i] = queuedPrompt{}
+	}
 }
 
 // chatSession is independent of frame state. Workers publish snapshots; rendering
@@ -215,8 +226,13 @@ type chatSession struct {
 	// queued holds the messages typed while a turn was running on an fx that
 	// cannot steer. They are delivered in order as the turn ends, so no
 	// message that is already in the transcript is silently dropped, with the
-	// files each named, which are read from the project when it is delivered.
-	queued []queuedPrompt
+	// files each named, which were read from the project when it was accepted.
+	//
+	// pausedQueued holds previously queued messages that were paused because
+	// the running turn stopped or failed. A later independent turn never
+	// unpauses them automatically; the user must explicitly resume or discard.
+	queued       []queuedPrompt
+	pausedQueued []queuedPrompt
 	// contextUsed/contextTotal mirror fx's usage_update: provider-confirmed
 	// context consumption and the window size, both 0 until fx knows.
 	contextUsed, contextTotal int
@@ -308,8 +324,9 @@ type chatSnapshot struct {
 	Ready, Busy, Stopping, ConfigChanging bool
 	// Steering is fx's capability; Queued is how many messages are waiting
 	// for the running turn to end.
-	Steering bool
-	Queued   int
+	Steering     bool
+	Queued       int
+	PausedQueued int
 	// Images is fx's promptCapabilities.image: whether the composer may
 	// offer to attach pictures at all.
 	Images bool
@@ -456,6 +473,7 @@ func (c *chatSession) statusLocked() chatStatus {
 		Images:         c.images,
 		Files:          c.files,
 		Queued:         len(c.queued),
+		PausedQueued:   len(c.pausedQueued),
 		ContextUsed:    c.contextUsed,
 		ContextTotal:   c.contextTotal,
 		InputTokens:    c.inputTokens,
@@ -560,7 +578,7 @@ func (c *chatSession) snapshotLocked(messages []conversation.Message) chatSnapsh
 	s := chatSnapshot{
 		Ready: st.Ready, Busy: st.Busy, Stopping: st.Stopping, ConfigChanging: st.ConfigChanging,
 		Problem: st.Problem, Model: st.Model, Mode: st.Mode, SessionID: st.SessionID,
-		Steering: st.Steering, Images: st.Images, Files: st.Files, Queued: st.Queued,
+		Steering: st.Steering, Images: st.Images, Files: st.Files, Queued: st.Queued, PausedQueued: st.PausedQueued,
 		ContextUsed: st.ContextUsed, ContextTotal: st.ContextTotal,
 		InputTokens: st.InputTokens, OutputTokens: st.OutputTokens,
 		Configs: c.configs, Modes: c.modes,
@@ -658,6 +676,7 @@ func (c *chatSession) fail(err error) {
 	c.stopping = false
 	c.permission = nil
 	c.permissionQueue = nil
+	c.pauseQueuedLocked()
 	c.finishMessagesLocked()
 	c.mu.Unlock()
 	c.invalidate()
@@ -1058,6 +1077,7 @@ func (c *chatSession) Close() {
 		return
 	}
 	c.closed = true
+	c.clearAllQueuedLocked()
 	started := c.started
 	c.mu.Unlock()
 	if c.handshakeCancel != nil {
@@ -1127,6 +1147,7 @@ func (c *chatSession) abandon(err error) {
 	// a closed session, and this one never had a turn to end.
 	c.problem = err.Error()
 	c.closed = true
+	c.clearAllQueuedLocked()
 	c.mu.Unlock()
 	if c.handshakeCancel != nil {
 		c.handshakeCancel()
@@ -1649,9 +1670,14 @@ func (c *chatSession) send(text string, images []promptImage, mentions []promptM
 			go c.deliverSteer(client, sid, text, mentions)
 			return true
 		}
-		c.queued = append(c.queued, queuedPrompt{text: text, mentions: mentions})
 		index := c.appendLocked("user", "", text)
 		c.messages[index].Done = true
+		c.messages[index].Status = "queued"
+		c.queued = append(c.queued, queuedPrompt{
+			messageID: c.messages[index].ID,
+			text:      text,
+			mentions:  mentions,
+		})
 		c.mu.Unlock()
 		c.invalidate()
 		return true
@@ -1739,8 +1765,12 @@ func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []pro
 	}
 	var next activeTurn
 	var hasNext bool
-	if err == nil && !wasStopping {
+	if c.closed {
+		c.clearAllQueuedLocked()
+	} else if err == nil && !wasStopping && result.StopReason != "cancelled" {
 		next, hasNext = c.nextQueuedLocked()
+	} else {
+		c.pauseQueuedLocked()
 	}
 	c.mu.Unlock()
 	if result.Usage != nil {
@@ -1767,17 +1797,136 @@ type activeTurn struct {
 // holds c.mu, so the transcript order and the order fx receives match even if
 // the UI is typing at the same moment.
 func (c *chatSession) nextQueuedLocked() (activeTurn, bool) {
-	if len(c.queued) == 0 || c.closed || !c.ready || c.client == nil {
+	if len(c.queued) == 0 {
+		return activeTurn{}, false
+	}
+	if c.closed || !c.ready || c.client == nil {
+		if !c.closed {
+			c.pauseQueuedLocked()
+		}
 		return activeTurn{}, false
 	}
 	prompt := c.queued[0]
+	if problem := promptOversizeProblem(prompt.text, nil, prompt.mentions); problem != "" {
+		c.problem = problem
+		c.pauseQueuedLocked()
+		return activeTurn{}, false
+	}
 	c.queued[0] = queuedPrompt{}
 	c.queued = c.queued[1:]
 	if len(c.queued) == 0 {
 		c.queued = nil
 	}
+	c.setMessageStatusByIDLocked(prompt.messageID, "")
 	client, sid := c.beginTurnLocked(prompt.text, nil, false)
 	return activeTurn{client: client, sid: sid, prompt: prompt}, true
+}
+
+func (c *chatSession) setMessageStatusByIDLocked(id uint64, status string) {
+	if id == 0 {
+		return
+	}
+	for i := len(c.messages) - 1; i >= 0; i-- {
+		if c.messages[i].ID == id {
+			if c.messages[i].Status != status {
+				c.messages[i].Status = status
+				c.markMessageDirtyLocked(i)
+			}
+			return
+		}
+	}
+}
+
+func (c *chatSession) pauseQueuedLocked() {
+	if len(c.queued) == 0 {
+		return
+	}
+	for _, item := range c.queued {
+		c.setMessageStatusByIDLocked(item.messageID, "paused")
+	}
+	c.pausedQueued = append(c.pausedQueued, c.queued...)
+	for i := range c.queued {
+		c.queued[i] = queuedPrompt{}
+	}
+	c.queued = nil
+}
+
+func (c *chatSession) clearAllQueuedLocked() {
+	if len(c.queued) > 0 {
+		releaseQueuedPrompts(c.queued)
+		c.queued = nil
+	}
+	if len(c.pausedQueued) > 0 {
+		releaseQueuedPrompts(c.pausedQueued)
+		c.pausedQueued = nil
+	}
+}
+
+// resumeQueued explicitly sends the paused queued messages in FIFO order.
+// Queue transition, FIFO dequeue, size validation and turn reservation happen
+// in one c.mu critical section so a concurrent send, stop, or close cannot
+// interleave or deliver a message twice.
+func (c *chatSession) resumeQueued() bool {
+	if c.producers.stopped() {
+		return false
+	}
+	c.mu.Lock()
+	if len(c.pausedQueued) == 0 || !c.ready || c.busy || c.stopping || c.configuring || c.closed || c.client == nil {
+		c.mu.Unlock()
+		return false
+	}
+	prompt := c.pausedQueued[0]
+	if problem := promptOversizeProblem(prompt.text, nil, prompt.mentions); problem != "" {
+		c.problem = problem
+		c.mu.Unlock()
+		c.invalidate()
+		return false
+	}
+	if !c.producers.enter() {
+		c.mu.Unlock()
+		return false
+	}
+	var rest []queuedPrompt
+	if len(c.pausedQueued) > 1 {
+		rest = make([]queuedPrompt, len(c.pausedQueued)-1)
+		copy(rest, c.pausedQueued[1:])
+		for _, item := range rest {
+			c.setMessageStatusByIDLocked(item.messageID, "queued")
+		}
+	}
+	for i := range c.pausedQueued {
+		c.pausedQueued[i] = queuedPrompt{}
+	}
+	c.pausedQueued = nil
+	if len(rest) > 0 {
+		c.queued = append(rest, c.queued...)
+	}
+	c.setMessageStatusByIDLocked(prompt.messageID, "")
+	client, sid := c.beginTurnLocked(prompt.text, nil, false)
+	c.mu.Unlock()
+	c.invalidate()
+	go c.runTurn(client, sid, prompt.text, nil, prompt.mentions)
+	return true
+}
+
+// discardQueued drops paused unsent messages and frees any @ file contents
+// they carried. Sent messages and any running turn or its active queue are
+// left untouched.
+func (c *chatSession) discardQueued() int {
+	c.mu.Lock()
+	if len(c.pausedQueued) == 0 {
+		c.mu.Unlock()
+		return 0
+	}
+	dropped := len(c.pausedQueued)
+	for _, item := range c.pausedQueued {
+		c.setMessageStatusByIDLocked(item.messageID, "discarded")
+	}
+	releaseQueuedPrompts(c.pausedQueued)
+	c.pausedQueued = nil
+	c.mu.Unlock()
+	c.invalidate()
+	return dropped
 }
 
 // promptBlocks builds the ACP prompt: the text, then one inline image block
@@ -1907,9 +2056,14 @@ func (c *chatSession) queue(text string, mentions []promptMention) bool {
 		c.mu.Unlock()
 		return false
 	}
-	c.queued = append(c.queued, queuedPrompt{text: text, mentions: mentions})
 	index := c.appendLocked("user", "", text)
 	c.messages[index].Done = true
+	c.messages[index].Status = "queued"
+	c.queued = append(c.queued, queuedPrompt{
+		messageID: c.messages[index].ID,
+		text:      text,
+		mentions:  mentions,
+	})
 	c.mu.Unlock()
 	c.invalidate()
 	return true
@@ -1924,6 +2078,7 @@ func (c *chatSession) stopTurn() {
 	c.ignoreRecovery = true
 	c.recovery = ""
 	c.thought = ""
+	c.pauseQueuedLocked()
 	client, sid := c.client, c.sessionID
 	// ACP: after session/cancel the client answers every pending
 	// session/request_permission with the cancelled outcome. An agent that

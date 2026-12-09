@@ -83,10 +83,19 @@ func historyDate(ms int64, now time.Time) string {
 }
 
 // historyRow is one line of the list: a date heading when group is set,
-// otherwise the session at index.
+// otherwise the session identified by id at index in the published Entries.
 type historyRow struct {
 	group string
+	id    string
 	index int
+}
+
+// historyRowsSnapshot binds one laid-out row slice to its monotonic cache
+// build version so memo equality is O(1) on unchanged frames while every
+// new publication (including equal-shape replacements) notifies the list.
+type historyRowsSnapshot struct {
+	version uint64
+	rows    []historyRow
 }
 
 // historyGroupKey and historySessionKey are the list's stable item keys. They
@@ -101,7 +110,13 @@ func historyRowKey(entries []HistorySession, r historyRow) any {
 	if r.group != "" {
 		return historyGroupKey(r.group)
 	}
-	return historySessionKey(entries[r.index].ID)
+	if r.id != "" {
+		return historySessionKey(r.id)
+	}
+	if r.index >= 0 && r.index < len(entries) {
+		return historySessionKey(entries[r.index].ID)
+	}
+	return historySessionKey("")
 }
 
 // historyRows lays entries out under their date headings. It is the cold
@@ -120,7 +135,7 @@ func historyRows(entries []HistorySession, now time.Time) []historyRow {
 			rows = append(rows, historyRow{group: group})
 			last = group
 		}
-		rows = append(rows, historyRow{index: i})
+		rows = append(rows, historyRow{id: entries[i].ID, index: i})
 	}
 	return rows
 }
@@ -148,9 +163,9 @@ type historyRowCache struct {
 	builds int
 }
 
-// rowsFor returns the rows for the state's entries at now, building them only
-// when something they depend on changed.
-func (state *HistoryState) rowsFor(now time.Time) []historyRow {
+// rowsSnapshot returns the rows and publication version for the state's
+// entries at now, building them only when something they depend on changed.
+func (state *HistoryState) rowsSnapshot(now time.Time) historyRowsSnapshot {
 	cache := &state.rowCache
 	var first *HistorySession
 	if len(state.Entries) > 0 {
@@ -159,13 +174,44 @@ func (state *HistoryState) rowsFor(now time.Time) []historyRow {
 	day := historyDayOf(now)
 	if cache.valid && cache.revision == state.Revision && cache.first == first &&
 		cache.count == len(state.Entries) && cache.day == day && cache.zone == now.Location() {
-		return cache.rows
+		return historyRowsSnapshot{version: uint64(cache.builds), rows: cache.rows}
 	}
 	cache.rows = historyRows(state.Entries, now)
 	cache.valid, cache.revision, cache.first, cache.count = true, state.Revision, first, len(state.Entries)
 	cache.day, cache.zone = day, now.Location()
 	cache.builds++
-	return cache.rows
+	return historyRowsSnapshot{version: uint64(cache.builds), rows: cache.rows}
+}
+
+// rowsFor returns the rows for the state's entries at now, building them only
+// when something they depend on changed.
+func (state *HistoryState) rowsFor(now time.Time) []historyRow {
+	return state.rowsSnapshot(now).rows
+}
+
+func findHistoryEntry(state *HistoryState, snap historyRowsSnapshot, sessionID string, rowIdx, entryHint int) (HistorySession, bool) {
+	if rowIdx >= 0 && rowIdx < len(snap.rows) {
+		row := snap.rows[rowIdx]
+		if row.group == "" && row.id == sessionID && row.index >= 0 && row.index < len(state.Entries) && state.Entries[row.index].ID == sessionID {
+			return state.Entries[row.index], true
+		}
+	}
+	if entryHint >= 0 && entryHint < len(state.Entries) && state.Entries[entryHint].ID == sessionID {
+		return state.Entries[entryHint], true
+	}
+	for i := range state.Entries {
+		if state.Entries[i].ID == sessionID {
+			return state.Entries[i], true
+		}
+	}
+	return HistorySession{}, false
+}
+
+func historyEntryTitle(e HistorySession) string {
+	if strings.TrimSpace(e.Title) != "" {
+		return e.Title
+	}
+	return e.ID
 }
 
 // releaseRows drops the cached rows. A closed panel keeps nothing derived.
@@ -288,42 +334,36 @@ func historyDialog(state *HistoryState, readHistory func() HistoryHost, p Palett
 
 			ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.Hairline))
 
-			rowsMemo := ui.NewMemoFunc(func() []historyRow {
+			rowsMemo := ui.NewMemoFunc(func() historyRowsSnapshot {
 				h := readHistory()
 				now := h.Now
 				if now.IsZero() {
 					now = time.Now()
 				}
-				return state.rowsFor(now)
-			}, func(a, b []historyRow) bool {
-				if len(a) != len(b) {
-					return false
-				}
-				for i := range a {
-					if a[i] != b[i] {
-						return false
-					}
-				}
-				return true
+				return state.rowsSnapshot(now)
+			}, func(a, b historyRowsSnapshot) bool {
+				return a.version == b.version
 			})
 
-			ui.Show(func() bool { return len(rowsMemo.Get()) > 0 }, func() {
-				state.List = ui.List(rowsMemo.Get, func(row historyRow) any { return historyRowKey(state.Entries, row) }, func(r historyRow, _ ui.ListRow) {
+			ui.Show(func() bool { return len(rowsMemo.Get().rows) > 0 }, func() {
+				state.List = ui.List(func() []historyRow { return rowsMemo.Get().rows }, func(row historyRow) any { return historyRowKey(state.Entries, row) }, func(r historyRow, lr ui.ListRow) {
 					if r.group != "" {
 
 						ui.Text(r.group).Style(s.FontSize(TypeControl), s.FontWeight(500), s.TextColor(p.InkMuted), s.Padding(Space6, Space7, Space3, Space7))
 						return
 					}
-					if r.index < 0 || r.index >= len(state.Entries) {
-						return
+					sessionID := r.id
+					if sessionID == "" {
+						if r.index < 0 || r.index >= len(state.Entries) {
+							return
+						}
+						sessionID = state.Entries[r.index].ID
 					}
-					e := state.Entries[r.index]
-					title := e.Title
-					if strings.TrimSpace(title) == "" {
-						title = e.ID
+					currentEntry := func() (HistorySession, bool) {
+						return findHistoryEntry(state, rowsMemo.Get(), sessionID, lr.Index(), r.index)
 					}
-					isLive := func() bool { return readHistory().Live[e.ID] }
-					isActive := func() bool { return readHistory().ActiveID == e.ID }
+					isLive := func() bool { return readHistory().Live[sessionID] }
+					isActive := func() bool { return readHistory().ActiveID == sessionID }
 					// The sidebar marks its selected history row with a
 					// rounded SurfaceHi chip inset 8px from both list edges.
 					// The drawer once painted a flat, full-bleed Sunken band
@@ -331,66 +371,92 @@ func historyDialog(state *HistoryState, readHistory func() HistoryHost, p Palett
 					// controls. The outer row supplies the inset; the inner
 					// one is the surface that lights up.
 					ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, Space4)).Children(func() {
-						line := ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, Space3, Space0, Space3), s.Gap(Space1), s.Align(s.Center), s.Radius(controlRadius)).Label("History row " + e.ID)
+						line := ui.Row().Style(s.Width(s.Fill), s.Padding(Space0, Space3, Space0, Space3), s.Gap(Space1), s.Align(s.Center), s.Radius(controlRadius)).Label("History row " + sessionID)
 
 						stateSurfaceWhen(line, p, isActive)
 						line.Children(func() {
-							button := ui.ButtonBase().Label("Resume history " + e.ID).Style(s.Grow(1), s.MinWidth(0), s.Padding(Space4, Space0), s.Gap(Space1), s.Direction(s.Vertical), s.Align(s.Stretch)).Disabled(func() bool {
+							button := ui.ButtonBase().Label("Resume history " + sessionID).Style(s.Grow(1), s.MinWidth(0), s.Padding(Space4, Space0), s.Gap(Space1), s.Direction(s.Vertical), s.Align(s.Stretch)).Disabled(func() bool {
 								return readHistory().Resume == nil || state.Deleting
 							}).OnClick(func() {
 								h := readHistory()
 								if h.Resume != nil && !state.Deleting {
-									h.Resume(e.ID, e.Workspace)
+									if e, ok := currentEntry(); ok {
+										h.Resume(e.ID, e.Workspace)
+									}
 								}
 							})
 							button.Children(func() {
-								// The row is the sidebar History section's row
-								// at drawer width: clock icon, 12px title, the
-								// 10px turn count at the right edge, and the
-								// 10px relative time under the title.
-								ui.Row().Style(s.Width(s.Fill), s.Gap(Space4), s.Align(s.Center)).Children(func() {
-
-									ui.Icon(IconClock).Style(s.FontSize(IconMedium), s.TextColor(p.InkMuted), s.NoShrink(true))
-
-									ui.Text(title).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-									if e.Turns > 0 {
-
-										ui.Text(itoa(e.Turns)+" turns").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
-									}
-									ui.DynamicOn(func() string {
-										if isActive() {
-											return "Current"
-										}
-										if isLive() {
-											return "Open"
-										}
-										return ""
-									}, func(badge string) {
-										if badge != "" {
-											ui.Text(badge).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
-										}
-									})
-								})
-								h := readHistory()
-								when := ""
-								if h.Rel != nil {
-									when = h.Rel(e.UpdatedAtMS)
+								type historyEntryKey struct {
+									title     string
+									workspace string
+									turns     int
+									when      string
+									showAll   bool
 								}
-								ui.Show(func() bool { readHistory(); return when != "" || state.All && e.Workspace != "" }, func() {
-									ui.Row().Style(s.Width(s.Fill), s.Gap(Space3), s.Padding(Space0, Space0, Space0, Space10)).Children(func() {
-										if when != "" {
+								ui.DynamicOn(func() historyEntryKey {
+									h := readHistory()
+									e, ok := currentEntry()
+									if !ok {
+										return historyEntryKey{}
+									}
+									when := ""
+									if h.Rel != nil {
+										when = h.Rel(e.UpdatedAtMS)
+									}
+									return historyEntryKey{
+										title:     historyEntryTitle(e),
+										workspace: e.Workspace,
+										turns:     e.Turns,
+										when:      when,
+										showAll:   state.All,
+									}
+								}, func(k historyEntryKey) {
+									if k.title == "" {
+										return
+									}
+									// The row is the sidebar History section's row
+									// at drawer width: clock icon, 12px title, the
+									// 10px turn count at the right edge, and the
+									// 10px relative time under the title.
+									ui.Row().Style(s.Width(s.Fill), s.Gap(Space4), s.Align(s.Center)).Children(func() {
 
-											ui.Text(when).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
+										ui.Icon(IconClock).Style(s.FontSize(IconMedium), s.TextColor(p.InkMuted), s.NoShrink(true))
+
+										ui.Text(k.title).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+										if k.turns > 0 {
+
+											ui.Text(itoa(k.turns)+" turns").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
 										}
-										ui.Show(func() bool { readHistory(); return state.All && e.Workspace != "" }, func() {
-
-											ui.Text(e.Workspace).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.MinWidth(0), s.SingleLine(true)).Tooltip(e.Workspace)
+										ui.DynamicOn(func() string {
+											if isActive() {
+												return "Current"
+											}
+											if isLive() {
+												return "Open"
+											}
+											return ""
+										}, func(badge string) {
+											if badge != "" {
+												ui.Text(badge).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
+											}
 										})
 									})
+									if k.when != "" || k.showAll && k.workspace != "" {
+										ui.Row().Style(s.Width(s.Fill), s.Gap(Space3), s.Padding(Space0, Space0, Space0, Space10)).Children(func() {
+											if k.when != "" {
+
+												ui.Text(k.when).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.NoShrink(true))
+											}
+											if k.showAll && k.workspace != "" {
+
+												ui.Text(k.workspace).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.MinWidth(0), s.SingleLine(true)).Tooltip(k.workspace)
+											}
+										})
+									}
 								})
 							})
 							ui.Show(func() bool { return readHistory().Fork != nil }, func() {
-								ui.Button("Fork").Label("Fork saved session "+e.ID).
+								ui.Button("Fork").Label("Fork saved session "+sessionID).
 									Style(s.FontSize(TypeControl), s.Padding(InlinePadY, InlinePadX)).Disabled(func() bool {
 									readHistory()
 									return state.Deleting
@@ -398,19 +464,23 @@ func historyDialog(state *HistoryState, readHistory func() HistoryHost, p Palett
 									OnClick(func() {
 										h := readHistory()
 										if h.Fork != nil && !state.Deleting {
-											h.Fork(e.ID)
+											if e, ok := currentEntry(); ok {
+												h.Fork(e.ID)
+											}
 										}
 									})
 							})
 							ui.Show(func() bool { return readHistory().Delete != nil }, func() {
-								del := ui.Button("").Label("Delete saved session "+e.ID).
+								del := ui.Button("").Label("Delete saved session "+sessionID).
 									Tooltip(historyDeleteTip(isLive())).Style(s.Width(28), s.Height(28), s.Padding(Space0), s.Radius(RadiusChip), s.BorderWidth(0), s.Background(s.Transparent)).Disabled(func() bool {
 									return isLive() || state.Deleting
 								}).
 									OnClick(func() {
 										h := readHistory()
-										if h.Delete != nil && !h.Live[e.ID] && !state.Deleting {
-											h.Delete(e.ID, title)
+										if h.Delete != nil && !h.Live[sessionID] && !state.Deleting {
+											if e, ok := currentEntry(); ok {
+												h.Delete(e.ID, historyEntryTitle(e))
+											}
 										}
 									})
 								hovered := ui.NewSignal(false)

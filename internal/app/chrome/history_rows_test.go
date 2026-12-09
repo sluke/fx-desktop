@@ -226,3 +226,167 @@ func BenchmarkHistoryRowsWarm(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkHistoryMountedPublish measures a quiet publish on a mounted history
+// panel at 100 / 1,000 / 10,000 rows. Memo equality is O(1) on publication
+// version rather than scanning every row.
+func BenchmarkHistoryMountedPublish(b *testing.B) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	for _, count := range []int{100, 1000, 10000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			host, shell := testHost()
+			host.Actions.OpenHistory = noop
+			host.History = HistoryHost{Run: func(string) {}, Now: now}
+			shell.History.Open = true
+			shell.History.Apply(shell.History.Generation, history.Result{Entries: historyEntries(count, now, "session-")})
+			_, publish := testPublishedHost(&host, 720, 560)
+			publish()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				publish()
+			}
+		})
+	}
+}
+
+func TestHistoryMountedEqualShapeReplacementAndActions(t *testing.T) {
+	for _, updateID := range []bool{false, true} {
+		t.Run(fmt.Sprintf("newID=%t", updateID), func(t *testing.T) {
+			now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+			host, shell := testHost()
+			host.Actions.OpenHistory = noop
+			var resumedID, resumedWorkspace, forkedID, deletedID, deletedTitle string
+			host.History = HistoryHost{
+				Run:    func(string) {},
+				Now:    now,
+				Rel:    func(ms int64) string { return fmt.Sprintf("ts:%d", ms) },
+				Resume: func(id, workspace string) { resumedID, resumedWorkspace = id, workspace },
+				Fork:   func(id string) { forkedID = id },
+				Delete: func(id, title string) { deletedID, deletedTitle = id, title },
+			}
+			shell.History.Open = true
+			shell.History.All = true
+			before := HistorySession{ID: "old-id", Title: "old-history-title", Workspace: "/old", UpdatedAtMS: now.UnixMilli(), Turns: 2}
+			shell.History.Apply(shell.History.Generation, history.Result{Entries: []HistorySession{before}})
+			tester, publish := testPublishedHost(&host, 720, 560)
+			publish()
+			mustHave(t, tester, before.Title, "/old", "2 turns")
+
+			shell.History.Reset("new", true)
+			after := before
+			after.Title = "new-history-title"
+			after.Workspace = "/new"
+			after.Turns = 7
+			after.UpdatedAtMS = now.Add(time.Minute).UnixMilli()
+			if updateID {
+				after.ID = "new-id"
+			}
+			shell.History.Apply(shell.History.Generation, history.Result{Entries: []HistorySession{after}})
+			publish()
+			mustHave(t, tester, after.Title, "/new", "7 turns", fmt.Sprintf("ts:%d", after.UpdatedAtMS))
+			mustNotHave(t, tester, before.Title, "/old")
+
+			if err := tester.Click("Resume history " + after.ID); err != nil {
+				t.Fatalf("click Resume: %v", err)
+			}
+			if resumedID != after.ID || resumedWorkspace != after.Workspace {
+				t.Errorf("Resume got (%q, %q), want (%q, %q)", resumedID, resumedWorkspace, after.ID, after.Workspace)
+			}
+			if err := tester.Click("Fork saved session " + after.ID); err != nil {
+				t.Fatalf("click Fork: %v", err)
+			}
+			if forkedID != after.ID {
+				t.Errorf("Fork got %q, want %q", forkedID, after.ID)
+			}
+			if err := tester.Click("Delete saved session " + after.ID); err != nil {
+				t.Fatalf("click Delete: %v", err)
+			}
+			if deletedID != after.ID || deletedTitle != after.Title {
+				t.Errorf("Delete got (%q, %q), want (%q, %q)", deletedID, deletedTitle, after.ID, after.Title)
+			}
+		})
+	}
+}
+
+func TestHistoryMountedReorderMidnightPaginationAndStaleGeneration(t *testing.T) {
+	zone := time.FixedZone("east", 8*3600)
+	evening := time.Date(2026, 12, 8, 23, 58, 0, 0, zone)
+	host, shell := testHost()
+	host.Actions.OpenHistory = noop
+	var resumedID, resumedWorkspace, deletedID, deletedTitle string
+	host.History = HistoryHost{
+		Run:    func(string) {},
+		Now:    evening,
+		Resume: func(id, workspace string) { resumedID, resumedWorkspace = id, workspace },
+		Delete: func(id, title string) { deletedID, deletedTitle = id, title },
+	}
+	shell.History.Open = true
+	a := HistorySession{ID: "a", Title: "Alpha", Workspace: "/ws-a", UpdatedAtMS: evening.Add(-time.Minute).UnixMilli()}
+	b := HistorySession{ID: "b", Title: "Beta", Workspace: "/ws-b", UpdatedAtMS: evening.Add(-2 * time.Minute).UnixMilli()}
+	shell.History.Apply(shell.History.Generation, history.Result{Entries: []HistorySession{a, b}})
+	tester, publish := testPublishedHost(&host, 720, 560)
+	publish()
+	mustHave(t, tester, "Today", "Alpha", "Beta")
+
+	// Reorder so Beta is newer and updated, while Alpha also changes workspace.
+	shell.History.Generation++
+	staleGen := shell.History.Generation - 1
+	shell.History.Reset("", false)
+	b2 := HistorySession{ID: "b", Title: "Beta v2", Workspace: "/ws-b2", UpdatedAtMS: evening.UnixMilli()}
+	a2 := HistorySession{ID: "a", Title: "Alpha v2", Workspace: "/ws-a2", UpdatedAtMS: evening.Add(-3 * time.Minute).UnixMilli()}
+	shell.History.Apply(shell.History.Generation, history.Result{Entries: []HistorySession{b2, a2}})
+	publish()
+	mustHave(t, tester, "Beta v2", "Alpha v2")
+
+	// Late stale generation result must be ignored.
+	if shell.History.Apply(staleGen, history.Result{Entries: []HistorySession{{ID: "stale", Title: "Stale row", UpdatedAtMS: evening.UnixMilli()}}}) {
+		t.Fatal("stale generation Apply was accepted")
+	}
+	publish()
+	mustNotHave(t, tester, "Stale row")
+
+	// Pagination append adds a third entry.
+	c := HistorySession{ID: "c", Title: "Gamma", Workspace: "/ws-c", UpdatedAtMS: evening.Add(-5 * time.Minute).UnixMilli()}
+	shell.History.Apply(shell.History.Generation, history.Result{Entries: []HistorySession{c}})
+	publish()
+	mustHave(t, tester, "Gamma")
+
+	// Midnight rollover moves Today -> Yesterday while mounted.
+	host.History.Now = evening.Add(5 * time.Minute)
+	publish()
+	mustHave(t, tester, "Yesterday", "Beta v2", "Alpha v2", "Gamma")
+	mustNotHaveToken(t, tester, "Today")
+
+	// Verify actions target the latest updated fields for reordered and appended rows.
+	if err := tester.Click("Resume history a"); err != nil {
+		t.Fatal(err)
+	}
+	if resumedID != "a" || resumedWorkspace != "/ws-a2" {
+		t.Fatalf("Resume a = (%q, %q), want (a, /ws-a2)", resumedID, resumedWorkspace)
+	}
+	if err := tester.Click("Delete saved session b"); err != nil {
+		t.Fatal(err)
+	}
+	if deletedID != "b" || deletedTitle != "Beta v2" {
+		t.Fatalf("Delete b = (%q, %q), want (b, Beta v2)", deletedID, deletedTitle)
+	}
+	if err := tester.Click("Resume history c"); err != nil {
+		t.Fatal(err)
+	}
+	if resumedID != "c" || resumedWorkspace != "/ws-c" {
+		t.Fatalf("Resume c = (%q, %q), want (c, /ws-c)", resumedID, resumedWorkspace)
+	}
+
+	// Direct Entries replacement without Reset/Apply still updates mounted rows.
+	shell.History.Entries = []HistorySession{{ID: "direct", Title: "Direct Title", Workspace: "/direct", UpdatedAtMS: host.History.Now.UnixMilli()}}
+	publish()
+	mustHave(t, tester, "Today", "Direct Title")
+	mustNotHave(t, tester, "Beta v2")
+	if err := tester.Click("Resume history direct"); err != nil {
+		t.Fatal(err)
+	}
+	if resumedID != "direct" || resumedWorkspace != "/direct" {
+		t.Fatalf("Resume direct = (%q, %q), want (direct, /direct)", resumedID, resumedWorkspace)
+	}
+}
