@@ -107,7 +107,7 @@ func TestRound2Task5SendRejectsWhileStoppingAndRunTurnDoesNotDrainQueuedOnError(
 		}
 	}()
 
-	chat2.runTurn(client, "s1", "first prompt", nil, nil)
+	chat2.runTurn(client, "s1", chat2.turnGen, "first prompt", nil, nil)
 	if calls != 1 {
 		t.Fatalf("prompt calls = %d, want 1 (queued prompt must not auto-run after turn error)", calls)
 	}

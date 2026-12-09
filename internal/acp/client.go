@@ -439,6 +439,13 @@ func (c *Client) write(v any) error {
 }
 
 func (c *Client) Call(ctx context.Context, method string, params any, result any) error {
+	return c.CallWithID(ctx, method, params, result, nil)
+}
+
+// CallWithID sends a JSON-RPC request like Call and, if onID is non-nil,
+// reports the assigned request ID after registering the pending slot and
+// before writing the frame to the peer.
+func (c *Client) CallWithID(ctx context.Context, method string, params any, result any, onID func(string)) error {
 	c.mu.Lock()
 	c.next++
 	key := strconv.FormatUint(c.next, 10)
@@ -446,6 +453,9 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 	c.pending[key] = ch
 	c.mu.Unlock()
 	defer func() { c.mu.Lock(); delete(c.pending, key); c.mu.Unlock() }()
+	if onID != nil {
+		onID(key)
+	}
 
 	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(key), "method": method, "params": params})
 	if err != nil {

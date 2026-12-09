@@ -26,15 +26,44 @@ const (
 	shutdownTimeout = 5 * time.Second
 )
 
+// messageRef identifies one local transcript row in O(1) by its slice index
+// paired with its unique message ID. Checking both guards against stale or
+// uninitialized indices if rows are ever removed, reordered, or hand-built in
+// tests.
+type messageRef struct {
+	id    uint64
+	index int
+}
+
+// promptDelivery tracks one in-flight user prompt (the active turn or an
+// active steer) so ACP user_message_chunk echoes can be attributed back to its
+// existing local transcript row without duplicating text or swallowing
+// unrelated messages.
+type promptDelivery struct {
+	ref          messageRef
+	turnGen      int
+	requestID    string
+	text         string
+	remoteID     string
+	matchedBytes int
+	echoComplete bool
+}
+
 // queuedPrompt is one message waiting for the running turn to end. The text
 // and the files it named travel together: the file contents were read when
 // the message was sent, and must not be looked up again under a different
-// project state. messageID points at the transcript row appended when the
-// message was accepted so delivery state updates happen in place.
+// project state. messageID and messageIndex point at the transcript row
+// appended when the message was accepted so delivery state updates happen in
+// place in O(1).
 type queuedPrompt struct {
-	messageID uint64
-	text      string
-	mentions  []promptMention
+	messageID    uint64
+	messageIndex int
+	text         string
+	mentions     []promptMention
+}
+
+func (q queuedPrompt) ref() messageRef {
+	return messageRef{id: q.messageID, index: q.messageIndex}
 }
 
 func releaseQueuedPrompts(items []queuedPrompt) {
@@ -233,6 +262,11 @@ type chatSession struct {
 	// unpauses them automatically; the user must explicitly resume or discard.
 	queued       []queuedPrompt
 	pausedQueued []queuedPrompt
+	// activeDelivery and activeSteers track the local transcript rows currently
+	// in flight on ACP so user_message_chunk echoes bind back to their own row
+	// rather than guessing from the tail of messages.
+	activeDelivery *promptDelivery
+	activeSteers   []*promptDelivery
 	// contextUsed/contextTotal mirror fx's usage_update: provider-confirmed
 	// context consumption and the window size, both 0 until fx knows.
 	contextUsed, contextTotal int
@@ -676,6 +710,8 @@ func (c *chatSession) fail(err error) {
 	c.stopping = false
 	c.permission = nil
 	c.permissionQueue = nil
+	c.activeDelivery = nil
+	c.activeSteers = nil
 	c.pauseQueuedLocked()
 	c.finishMessagesLocked()
 	c.mu.Unlock()
@@ -1077,6 +1113,8 @@ func (c *chatSession) Close() {
 		return
 	}
 	c.closed = true
+	c.activeDelivery = nil
+	c.activeSteers = nil
 	c.clearAllQueuedLocked()
 	started := c.started
 	c.mu.Unlock()
@@ -1147,6 +1185,8 @@ func (c *chatSession) abandon(err error) {
 	// a closed session, and this one never had a turn to end.
 	c.problem = err.Error()
 	c.closed = true
+	c.activeDelivery = nil
+	c.activeSteers = nil
 	c.clearAllQueuedLocked()
 	c.mu.Unlock()
 	if c.handshakeCancel != nil {
@@ -1163,6 +1203,9 @@ func (c *chatSession) appendLocked(role, key, text string) int {
 	c.messages = append(c.messages, conversation.Message{ID: c.next, Version: 1, Role: role, Text: text})
 	index := len(c.messages) - 1
 	if key != "" {
+		if c.byID == nil {
+			c.byID = make(map[string]int)
+		}
 		c.byID[key] = index
 	}
 	return index
@@ -1347,7 +1390,8 @@ func (c *chatSession) event(p acp.Packet) {
 					Tool struct {
 						Internal bool `json:"internal"`
 					} `json:"toolCall"`
-					Recovery recoveryValue `json:"modelResponseRecovery"`
+					Recovery recoveryValue   `json:"modelResponseRecovery"`
+					Steering json.RawMessage `json:"steering"`
 				} `json:"fx"`
 			} `json:"_meta"`
 		} `json:"update"`
@@ -1385,23 +1429,39 @@ func (c *chatSession) event(p acp.Packet) {
 			c.mu.Unlock()
 			return
 		}
-		role := "assistant"
 		if u.Kind == "user_message_chunk" {
-			role = "user"
+			isSteer, steerReqID := parseSteeringMeta(u.Meta.Fx.Steering)
+			handled, priorPrefix := c.matchUserEchoLocked(u.MessageID, isSteer, steerReqID, content.Text)
+			if handled {
+				if !recoveryChanged {
+					c.mu.Unlock()
+					return
+				}
+				break
+			}
+			key := ""
+			if u.MessageID != "" {
+				key = "user:" + u.MessageID
+			}
+			var index int
+			var ok bool
+			if key != "" {
+				index, ok = c.byID[key]
+			}
+			if !ok {
+				index = c.appendLocked("user", key, priorPrefix)
+			}
+			c.appendStreamText(index, content.Text)
+			chatOnly = !recoveryChanged && prevCount > 0
+			break
 		}
-		key := role + ":" + u.MessageID
+		key := "assistant:" + u.MessageID
 		index, ok := c.byID[key]
-		if ok && role == "assistant" && index != len(c.messages)-1 {
-			index = c.appendLocked(role, key, "")
+		if ok && index != len(c.messages)-1 {
+			index = c.appendLocked("assistant", key, "")
 		}
 		if !ok {
-			// fx may echo a submitted user message; bind the remote ID without duplicating it.
-			if role == "user" && len(c.messages) > 0 && c.messages[len(c.messages)-1].Role == "user" && c.messages[len(c.messages)-1].Text == content.Text {
-				c.byID[key] = len(c.messages) - 1
-				c.mu.Unlock()
-				return
-			}
-			index = c.appendLocked(role, key, "")
+			index = c.appendLocked("assistant", key, "")
 		}
 		c.appendStreamText(index, content.Text)
 		chatOnly = !recoveryChanged && prevCount > 0
@@ -1663,20 +1723,20 @@ func (c *chatSession) send(text string, images []promptImage, mentions []promptM
 				return false
 			}
 			client, sid := c.client, c.sessionID
-			index := c.appendLocked("user", "", text)
-			c.messages[index].Done = true
+			delivery := c.beginSteerLocked(text)
 			c.mu.Unlock()
 			c.invalidate()
-			go c.deliverSteer(client, sid, text, mentions)
+			go c.deliverSteer(client, sid, delivery, text, mentions)
 			return true
 		}
 		index := c.appendLocked("user", "", text)
 		c.messages[index].Done = true
 		c.messages[index].Status = "queued"
 		c.queued = append(c.queued, queuedPrompt{
-			messageID: c.messages[index].ID,
-			text:      text,
-			mentions:  mentions,
+			messageID:    c.messages[index].ID,
+			messageIndex: index,
+			text:         text,
+			mentions:     mentions,
 		})
 		c.mu.Unlock()
 		c.invalidate()
@@ -1688,26 +1748,27 @@ func (c *chatSession) send(text string, images []promptImage, mentions []promptM
 		c.mu.Unlock()
 		return false
 	}
-	client, sid := c.beginTurnLocked(text, images, appending)
+	client, sid, turnGen := c.beginTurnLocked(messageRef{}, text, images, appending)
 	c.mu.Unlock()
 	c.invalidate()
-	go c.runTurn(client, sid, text, images, mentions)
+	go c.runTurn(client, sid, turnGen, text, images, mentions)
 	return true
 }
 
 // beginTurnLocked reserves the next prompt while c.mu is held, so a turn end
 // and a newly typed message cannot both believe the session is idle. It also
-// forgets the reply and tool bindings of the last turn: a new prompt is a new
-// reply even if fx reuses a message or tool-call ID across prompts.
-func (c *chatSession) beginTurnLocked(text string, images []promptImage, appending bool) (*acp.Client, string) {
+// forgets the reply, user and tool bindings of the last turn: a new prompt is
+// a new reply even if fx reuses a message or tool-call ID across prompts.
+func (c *chatSession) beginTurnLocked(ref messageRef, text string, images []promptImage, appending bool) (*acp.Client, string, int) {
 	c.busy = true
 	c.problem = ""
 	c.turnGen++
 	c.ignoreRecovery = false
 	c.recovery = ""
 	c.thought = ""
+	c.activeSteers = nil
 	for key := range c.byID {
-		if strings.HasPrefix(key, "assistant:") || strings.HasPrefix(key, "tool:") || strings.HasPrefix(key, "hidden-tool:") {
+		if strings.HasPrefix(key, "user:") || strings.HasPrefix(key, "assistant:") || strings.HasPrefix(key, "tool:") || strings.HasPrefix(key, "hidden-tool:") {
 			delete(c.byID, key)
 		}
 	}
@@ -1716,15 +1777,27 @@ func (c *chatSession) beginTurnLocked(text string, images []promptImage, appendi
 		index := c.appendLocked("user", "", text)
 		c.messages[index].Done = true
 		c.messages[index].Images = imageNames(images)
+		ref = messageRef{id: c.messages[index].ID, index: index}
+	} else if idx := c.resolveMessageLocked(ref); idx >= 0 {
+		ref.index = idx
 	}
-	return client, sid
+	if ref.id != 0 {
+		c.activeDelivery = &promptDelivery{
+			ref:     ref,
+			turnGen: c.turnGen,
+			text:    text,
+		}
+	} else {
+		c.activeDelivery = nil
+	}
+	return client, sid, c.turnGen
 }
 
 // runTurn owns one session/prompt call. When it ends, the next queued message
 // is reserved under the same lock that clears busy: otherwise a message typed
 // in the gap could start first, and the queued message would then be refused
 // and lost even though it was already in the transcript.
-func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []promptImage, mentions []promptMention) {
+func (c *chatSession) runTurn(client *acp.Client, sid string, turnGen int, text string, images []promptImage, mentions []promptMention) {
 	var result struct {
 		StopReason string `json:"stopReason"`
 		// Usage is the provider-reported total for this ACP prompt, which
@@ -1742,6 +1815,10 @@ func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []pro
 	c.busy = false
 	c.stopping = false
 	c.ignoreRecovery = false
+	if c.activeDelivery != nil && c.activeDelivery.turnGen == turnGen {
+		c.activeDelivery = nil
+	}
+	c.clearSteersForTurnLocked(turnGen)
 	if strings.HasPrefix(c.recovery, "Retrying") {
 		c.recovery = ""
 	}
@@ -1780,7 +1857,7 @@ func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []pro
 	if hasNext {
 		// The producer slot travels with the chain: a queued turn is still
 		// the same stats producer, not a new one the drain could miss.
-		go c.runTurn(next.client, next.sid, next.prompt.text, nil, next.prompt.mentions)
+		go c.runTurn(next.client, next.sid, next.turnGen, next.prompt.text, nil, next.prompt.mentions)
 		return
 	}
 	c.producers.exit()
@@ -1788,9 +1865,10 @@ func (c *chatSession) runTurn(client *acp.Client, sid, text string, images []pro
 
 // activeTurn is a queued message that has just been reserved as a prompt.
 type activeTurn struct {
-	client *acp.Client
-	sid    string
-	prompt queuedPrompt
+	client  *acp.Client
+	sid     string
+	turnGen int
+	prompt  queuedPrompt
 }
 
 // nextQueuedLocked removes and reserves the oldest queued message. The caller
@@ -1817,24 +1895,47 @@ func (c *chatSession) nextQueuedLocked() (activeTurn, bool) {
 	if len(c.queued) == 0 {
 		c.queued = nil
 	}
-	c.setMessageStatusByIDLocked(prompt.messageID, "")
-	client, sid := c.beginTurnLocked(prompt.text, nil, false)
-	return activeTurn{client: client, sid: sid, prompt: prompt}, true
+	c.setMessageStatusLocked(prompt.ref(), "")
+	client, sid, turnGen := c.beginTurnLocked(prompt.ref(), prompt.text, nil, false)
+	return activeTurn{client: client, sid: sid, turnGen: turnGen, prompt: prompt}, true
+}
+
+// resolveMessageLocked locates ref in c.messages in O(1) for stable
+// append-only transcripts while verifying the message ID so stale indices
+// or synthetic fixtures still resolve safely.
+func (c *chatSession) resolveMessageLocked(ref messageRef) int {
+	if ref.id == 0 {
+		return -1
+	}
+	if ref.index >= 0 && ref.index < len(c.messages) && c.messages[ref.index].ID == ref.id {
+		return ref.index
+	}
+	if ref.id <= uint64(len(c.messages)) {
+		if idx := int(ref.id - 1); c.messages[idx].ID == ref.id {
+			return idx
+		}
+	}
+	for i := len(c.messages) - 1; i >= 0; i-- {
+		if c.messages[i].ID == ref.id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *chatSession) setMessageStatusLocked(ref messageRef, status string) {
+	index := c.resolveMessageLocked(ref)
+	if index < 0 {
+		return
+	}
+	if c.messages[index].Status != status {
+		c.messages[index].Status = status
+		c.markMessageDirtyLocked(index)
+	}
 }
 
 func (c *chatSession) setMessageStatusByIDLocked(id uint64, status string) {
-	if id == 0 {
-		return
-	}
-	for i := len(c.messages) - 1; i >= 0; i-- {
-		if c.messages[i].ID == id {
-			if c.messages[i].Status != status {
-				c.messages[i].Status = status
-				c.markMessageDirtyLocked(i)
-			}
-			return
-		}
-	}
+	c.setMessageStatusLocked(messageRef{id: id, index: -1}, status)
 }
 
 func (c *chatSession) pauseQueuedLocked() {
@@ -1842,7 +1943,7 @@ func (c *chatSession) pauseQueuedLocked() {
 		return
 	}
 	for _, item := range c.queued {
-		c.setMessageStatusByIDLocked(item.messageID, "paused")
+		c.setMessageStatusLocked(item.ref(), "paused")
 	}
 	c.pausedQueued = append(c.pausedQueued, c.queued...)
 	for i := range c.queued {
@@ -1891,7 +1992,7 @@ func (c *chatSession) resumeQueued() bool {
 		rest = make([]queuedPrompt, len(c.pausedQueued)-1)
 		copy(rest, c.pausedQueued[1:])
 		for _, item := range rest {
-			c.setMessageStatusByIDLocked(item.messageID, "queued")
+			c.setMessageStatusLocked(item.ref(), "queued")
 		}
 	}
 	for i := range c.pausedQueued {
@@ -1901,11 +2002,11 @@ func (c *chatSession) resumeQueued() bool {
 	if len(rest) > 0 {
 		c.queued = append(rest, c.queued...)
 	}
-	c.setMessageStatusByIDLocked(prompt.messageID, "")
-	client, sid := c.beginTurnLocked(prompt.text, nil, false)
+	c.setMessageStatusLocked(prompt.ref(), "")
+	client, sid, turnGen := c.beginTurnLocked(prompt.ref(), prompt.text, nil, false)
 	c.mu.Unlock()
 	c.invalidate()
-	go c.runTurn(client, sid, prompt.text, nil, prompt.mentions)
+	go c.runTurn(client, sid, turnGen, prompt.text, nil, prompt.mentions)
 	return true
 }
 
@@ -1920,7 +2021,7 @@ func (c *chatSession) discardQueued() int {
 	}
 	dropped := len(c.pausedQueued)
 	for _, item := range c.pausedQueued {
-		c.setMessageStatusByIDLocked(item.messageID, "discarded")
+		c.setMessageStatusLocked(item.ref(), "discarded")
 	}
 	releaseQueuedPrompts(c.pausedQueued)
 	c.pausedQueued = nil
@@ -2011,6 +2112,207 @@ func imageNames(images []promptImage) []string {
 	return names
 }
 
+func parseSteeringMeta(raw json.RawMessage) (isSteer bool, requestID string) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "false" {
+		return false, ""
+	}
+	if trimmed == "true" {
+		return true, ""
+	}
+	var obj struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return true, parseSteeringRequestID(obj.RequestID)
+	}
+	return false, ""
+}
+
+func parseSteeringRequestID(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		var s string
+		if json.Unmarshal([]byte(trimmed), &s) == nil {
+			return strings.TrimSpace(s)
+		}
+	}
+	return trimmed
+}
+
+// matchUserEchoLocked attributes an incoming user_message_chunk to the active
+// prompt delivery or an in-flight steer of the current turn when the event has
+// sufficient identity to prove it echoes a local row. History replays during
+// session/load have no active delivery and are never suppressed.
+//
+// If a chunked echo previously matched a prefix under a remote messageId and a
+// later chunk diverges, the binding is released and the already-matched prefix
+// is returned so the caller appends the full remote row without losing bytes.
+func (c *chatSession) matchUserEchoLocked(messageID string, isSteer bool, steerReqID, text string) (handled bool, priorPrefix string) {
+	if isSteer {
+		if steerReqID != "" {
+			for _, d := range c.activeSteers {
+				if d.turnGen == c.turnGen && d.requestID == steerReqID {
+					return c.consumeDeliveryEchoLocked(d, messageID, true, text)
+				}
+			}
+			for _, d := range c.activeSteers {
+				if d.turnGen == c.turnGen && d.requestID == "" {
+					if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, true, text); matched || prior != "" {
+						return matched, prior
+					}
+				}
+			}
+			return false, ""
+		}
+		if messageID != "" {
+			for _, d := range c.activeSteers {
+				if d.turnGen == c.turnGen && d.remoteID == messageID {
+					return c.consumeDeliveryEchoLocked(d, messageID, false, text)
+				}
+			}
+		}
+		for _, d := range c.activeSteers {
+			if d.turnGen == c.turnGen && d.remoteID == "" && !d.echoComplete {
+				if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, false, text); matched || prior != "" {
+					return matched, prior
+				}
+			}
+		}
+		return false, ""
+	}
+
+	if messageID != "" {
+		if d := c.activeDelivery; d != nil && d.turnGen == c.turnGen && d.remoteID == messageID {
+			return c.consumeDeliveryEchoLocked(d, messageID, false, text)
+		}
+		for _, d := range c.activeSteers {
+			if d.turnGen == c.turnGen && d.remoteID == messageID {
+				return c.consumeDeliveryEchoLocked(d, messageID, false, text)
+			}
+		}
+		if _, exists := c.byID["user:"+messageID]; exists {
+			return false, ""
+		}
+	}
+
+	if d := c.activeDelivery; d != nil && d.turnGen == c.turnGen && d.remoteID == "" && !d.echoComplete {
+		if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, false, text); matched || prior != "" {
+			return matched, prior
+		}
+	}
+
+	for _, d := range c.activeSteers {
+		if d.turnGen == c.turnGen && d.remoteID == "" && !d.echoComplete {
+			if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, false, text); matched || prior != "" {
+				return matched, prior
+			}
+		}
+	}
+	return false, ""
+}
+
+func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID string, strongReqID bool, text string) (handled bool, priorPrefix string) {
+	if d == nil {
+		return false, ""
+	}
+	idx := c.resolveMessageLocked(d.ref)
+	if idx < 0 || c.messages[idx].Role != "user" {
+		return false, ""
+	}
+	if (d.remoteID != "" && messageID != "" && d.remoteID == messageID) || (strongReqID && d.matchedBytes > 0) {
+		if d.echoComplete {
+			return true, ""
+		}
+		if text == "" {
+			return true, ""
+		}
+		remaining := d.text[d.matchedBytes:]
+		if strings.HasPrefix(remaining, text) {
+			if d.remoteID == "" && messageID != "" {
+				d.remoteID = messageID
+			}
+			d.matchedBytes += len(text)
+			if d.matchedBytes == len(d.text) {
+				d.echoComplete = true
+			}
+			return true, ""
+		}
+		prior := d.text[:d.matchedBytes]
+		d.remoteID = ""
+		d.matchedBytes = 0
+		d.echoComplete = false
+		return false, prior
+	}
+	if d.echoComplete || d.remoteID != "" || text == "" {
+		return false, ""
+	}
+	// A remote messageId or matching steering requestId provides enough identity
+	// to correlate chunked echoes; missing identity requires an exact full-text
+	// match so unrelated user chunks are never partly swallowed.
+	if messageID != "" || strongReqID {
+		if strings.HasPrefix(d.text, text) {
+			d.remoteID = messageID
+			d.matchedBytes = len(text)
+			if d.matchedBytes == len(d.text) {
+				d.echoComplete = true
+			}
+			return true, ""
+		}
+		return false, ""
+	}
+	if d.matchedBytes == 0 && text == d.text {
+		d.matchedBytes = len(text)
+		d.echoComplete = true
+		return true, ""
+	}
+	return false, ""
+}
+
+func (c *chatSession) beginSteerLocked(text string) *promptDelivery {
+	index := c.appendLocked("user", "", text)
+	c.messages[index].Done = true
+	delivery := &promptDelivery{
+		ref:     messageRef{id: c.messages[index].ID, index: index},
+		turnGen: c.turnGen,
+		text:    text,
+	}
+	c.activeSteers = append(c.activeSteers, delivery)
+	return delivery
+}
+
+func (c *chatSession) removeSteerDeliveryLocked(target *promptDelivery) {
+	if target == nil || len(c.activeSteers) == 0 {
+		return
+	}
+	for i, d := range c.activeSteers {
+		if d == target {
+			c.activeSteers = append(c.activeSteers[:i], c.activeSteers[i+1:]...)
+			return
+		}
+	}
+}
+
+func (c *chatSession) clearSteersForTurnLocked(turnGen int) {
+	if len(c.activeSteers) == 0 {
+		return
+	}
+	kept := c.activeSteers[:0]
+	for _, d := range c.activeSteers {
+		if d.turnGen != turnGen {
+			kept = append(kept, d)
+		}
+	}
+	if len(kept) == 0 {
+		c.activeSteers = nil
+	} else {
+		c.activeSteers = kept
+	}
+}
+
 // steer delivers a message into a running turn. It is a separate call path
 // on purpose: the turn is still owned by its own session/prompt, so this
 // call must not clear busy or mark the transcript done (§8 step 7).
@@ -2021,25 +2323,32 @@ func (c *chatSession) steer(text string, mentions []promptMention) bool {
 		return false
 	}
 	client, sid := c.client, c.sessionID
-	index := c.appendLocked("user", "", text)
-	c.messages[index].Done = true
+	delivery := c.beginSteerLocked(text)
 	c.mu.Unlock()
 	c.invalidate()
-	go c.deliverSteer(client, sid, text, mentions)
+	go c.deliverSteer(client, sid, delivery, text, mentions)
 	return true
 }
 
-func (c *chatSession) deliverSteer(client *acp.Client, sid, text string, mentions []promptMention) {
+func (c *chatSession) deliverSteer(client *acp.Client, sid string, delivery *promptDelivery, text string, mentions []promptMention) {
 	params := map[string]any{
 		"sessionId": sid,
 		"prompt":    promptBlocks(text, nil, mentions),
 		"_meta":     map[string]any{"fx": map[string]bool{"steer": true}},
 	}
 	var result json.RawMessage
-	if err := client.Call(c.ctx, "session/prompt", params, &result); err != nil {
+	err := client.CallWithID(c.ctx, "session/prompt", params, &result, func(id string) {
+		c.mu.Lock()
+		if delivery != nil && c.turnGen == delivery.turnGen {
+			delivery.requestID = id
+		}
+		c.mu.Unlock()
+	})
+	if err != nil {
 		// The turn itself is still running; report the failure without
 		// ending it, so the user can decide to stop or retry.
 		c.mu.Lock()
+		c.removeSteerDeliveryLocked(delivery)
 		if !c.closed {
 			c.problem = err.Error()
 		}
@@ -2060,9 +2369,10 @@ func (c *chatSession) queue(text string, mentions []promptMention) bool {
 	c.messages[index].Done = true
 	c.messages[index].Status = "queued"
 	c.queued = append(c.queued, queuedPrompt{
-		messageID: c.messages[index].ID,
-		text:      text,
-		mentions:  mentions,
+		messageID:    c.messages[index].ID,
+		messageIndex: index,
+		text:         text,
+		mentions:     mentions,
 	})
 	c.mu.Unlock()
 	c.invalidate()

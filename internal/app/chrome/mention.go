@@ -2,6 +2,7 @@ package chrome
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -70,10 +71,96 @@ func mentionText(path string) string { return workspace.FormatMention(path) }
 // mentionInsertion replaces the mention at [start, end) with path, leaving the
 // rest of the draft alone.
 func mentionInsertion(text string, start, end int, path string) string {
-	runes := []rune(text)
-	start = min(max(start, 0), len(runes))
-	end = min(max(end, start), len(runes))
-	return string(runes[:start]) + mentionText(path) + string(runes[end:])
+	draft, _ := mentionInsertionWithCaret(text, start, end, path)
+	return draft
+}
+
+// mentionInsertionWithCaret maps rune bounds [start, end) to UTF-8 byte
+// boundaries in one pass, formats path once, builds the updated draft in a
+// single allocation when the preserved slices are valid UTF-8, and returns the
+// updated draft and new rune caret position.
+func mentionInsertionWithCaret(text string, start, end int, path string) (string, int) {
+	if start < 0 {
+		start = 0
+	}
+	if end < start {
+		end = start
+	}
+	startByte, endByte, clampedStart, prefixInvalid := runeBoundsToBytes(text, start, end)
+	inserted := mentionText(path)
+	caret := clampedStart + utf8.RuneCountInString(inserted)
+
+	prefix := text[:startByte]
+	suffix := text[endByte:]
+	if !prefixInvalid && utf8.ValidString(suffix) {
+		return prefix + inserted + suffix, caret
+	}
+
+	buf := make([]byte, 0, len(prefix)+len(inserted)+len(suffix))
+	buf = appendSanitizedUTF8(buf, prefix)
+	buf = append(buf, inserted...)
+	buf = appendSanitizedUTF8(buf, suffix)
+	return string(buf), caret
+}
+
+func runeBoundsToBytes(text string, start, end int) (startByte, endByte, clampedStart int, prefixInvalid bool) {
+	n := len(text)
+	i, rIdx := 0, 0
+	for rIdx < start && i < n {
+		if text[i] < utf8.RuneSelf {
+			i++
+			rIdx++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			prefixInvalid = true
+		}
+		i += size
+		rIdx++
+	}
+	startByte = i
+	clampedStart = rIdx
+	for rIdx < end && i < n {
+		if text[i] < utf8.RuneSelf {
+			i++
+			rIdx++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(text[i:])
+		i += size
+		rIdx++
+	}
+	endByte = i
+	return startByte, endByte, clampedStart, prefixInvalid
+}
+
+func appendSanitizedUTF8(dst []byte, s string) []byte {
+	if utf8.ValidString(s) {
+		return append(dst, s...)
+	}
+	last := 0
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if i > last {
+				dst = append(dst, s[last:i]...)
+			}
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+			i++
+			last = i
+			continue
+		}
+		i += size
+	}
+	if last < len(s) {
+		dst = append(dst, s[last:]...)
+	}
+	return dst
 }
 
 // rankMentionFiles orders the files that match a query the way fx's picker
@@ -213,8 +300,8 @@ func dismissMention(state *ConversationState) {
 // through h.DraftEdited so a submission in flight keeps the field it did not
 // take (§B5).
 func acceptMention(state *ConversationState, h ConversationHost, file MentionFile) {
-	caret := state.MentionStart + len([]rune(mentionText(file.Path)))
-	state.Draft = mentionInsertion(state.Draft, state.MentionStart, state.MentionEnd, file.Path)
+	var caret int
+	state.Draft, caret = mentionInsertionWithCaret(state.Draft, state.MentionStart, state.MentionEnd, file.Path)
 	if h.DraftEdited != nil {
 		h.DraftEdited()
 	}
