@@ -21,11 +21,15 @@ import (
 // own state embeds it, so the fields the user edits and the fields that are
 // validated are the same ones, named once.
 type Form struct {
-	Provider, Name, Transport, Command, Arguments, URL, Directory               string
-	Period, SessionID, Model, Ultra, LogPath, Channel, Effort, Fast             string
-	ContextLimits, AddDirs, ProviderOverride                                    string
-	Headers, Environment                                                        string
-	ConfigKey, ConfigValue, Tail                                                string
+	Provider, Name, Transport, Command, Arguments, URL, Directory   string
+	Period, SessionID, Model, Ultra, LogPath, Channel, Effort, Fast string
+	ContextLimits, AddDirs, ProviderOverride                        string
+	Headers, Environment                                            string
+	ConfigKey, ConfigValue, Tail                                    string
+	// ConfigRelease is "", "before-0.0.19" or "0.0.19". DeprecatedKeys are
+	// names the last config schema marked deprecated.
+	ConfigRelease                                                               string
+	DeprecatedKeys                                                              []string
 	MCPProject, NoAdditionalDirs, MCPNoLogin, LiveAll, MCPNoBrowser             bool
 	ProviderDefault, MCPScope, Profile, Instances, CompletionShell, ConfigScope string
 	Project                                                                     string
@@ -278,13 +282,13 @@ func command(action string, form Form, checkFS bool) ([]string, bool, error) {
 	case "config-schema-project":
 		return []string{"config", "schema", "--project"}, false, nil
 	case "config-set":
-		args, err := fxconfig.SetArgs(form.ConfigKey, form.ConfigValue)
+		args, err := fxconfig.SetArgsFor(form.ConfigRelease, form.DeprecatedKeys, form.ConfigKey, form.ConfigValue)
 		if err != nil {
 			return nil, false, err
 		}
 		return args, true, nil
 	case "config-unset":
-		args, err := fxconfig.UnsetArgs(form.ConfigKey)
+		args, err := fxconfig.UnsetArgsFor(form.ConfigRelease, form.DeprecatedKeys, form.ConfigKey)
 		if err != nil {
 			return nil, false, err
 		}

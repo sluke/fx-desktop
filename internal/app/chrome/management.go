@@ -20,20 +20,23 @@ type ManagementState struct {
 	Page       string
 	// BodyScroll is the tools body's scroll offset. The page switch resets
 	// it, so a shorter page does not inherit the previous page's position.
-	BodyScroll    *ui.ScrollState
-	Output        string
-	Completion    string
-	Generation    uint64
-	Details       []DetailSection
-	Doctor        []DoctorCheck
-	Credits       string
-	SlackLoaded   bool
-	Slack         SlackStatus
-	SlackProblem  string
-	GitHub        GitHubState
-	Models        []ModelInfo
-	ModelQuery    string
-	ModelsProblem string
+	BodyScroll *ui.ScrollState
+	Output     string
+	// SchemaDeprecated is filled from the last user or project schema.
+	// A key marked deprecated is not written, whatever the release table says.
+	SchemaDeprecated []string
+	Completion       string
+	Generation       uint64
+	Details          []DetailSection
+	Doctor           []DoctorCheck
+	Credits          string
+	SlackLoaded      bool
+	Slack            SlackStatus
+	SlackProblem     string
+	GitHub           GitHubState
+	Models           []ModelInfo
+	ModelQuery       string
+	ModelsProblem    string
 	// MCP reads are structured from fx's --json output, never guessed.
 	MCPServers            []MCPServerInfo
 	MCPDetail             *MCPServerDetail
@@ -369,7 +372,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 								for _, provider := range []string{"", "vercel", "codex", "grok"} {
 									label := provider
 									if label == "" {
-										label = "Default"
+										label = "Choose in terminal"
 									}
 									// A radio list set larger than the fields
 									// beside it reads as another panel.
@@ -395,6 +398,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 							ui.Row().Style(style.Gap(Space4)).Children(func() {
 								button("Add Slack", "mcp-add-slack")
 								button("Approve all project servers", "mcp-approve-all")
+								button("Trust future servers", "launch-terminal")
 							})
 							section("Add server")
 							field("Server name", &state.Name)
@@ -1142,7 +1146,7 @@ func mcpStatusColor(p Palette, status string) style.Color {
 		return p.OK
 	case strings.Contains(s, "error") || s == "failed":
 		return p.Danger
-	case s == "retrying" || s == "starting" || s == "connecting":
+	case s == "retrying" || s == "starting" || s == "connecting" || strings.Contains(s, "approval"):
 		return p.Warn
 	default:
 		return p.InkMuted

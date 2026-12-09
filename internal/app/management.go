@@ -19,7 +19,9 @@ import (
 	"fx-desktop/internal/app/chrome"
 	"fx-desktop/internal/app/presenter"
 	"fx-desktop/internal/cmdlimit"
+	"fx-desktop/internal/fxbin"
 	"fx-desktop/internal/fxcli"
+	"fx-desktop/internal/fxconfig"
 	"fx-desktop/internal/fxhome"
 	"fx-desktop/internal/fxlive"
 	"fx-desktop/internal/fxprofile"
@@ -172,12 +174,24 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 // Unknown and dev builds are allowed to report their own capability errors.
 // Block features known to be unavailable only on identified older releases.
 func (c *Coordinator) fxSupports018() bool {
-	version := strings.TrimSpace(strings.TrimPrefix(c.fxVersionSnapshot(), "fx "))
-	version = strings.TrimPrefix(version, "v")
-	var major, minor, patch int
-	var suffix string
-	n, _ := fmt.Sscanf(version, "%d.%d.%d%s", &major, &minor, &patch, &suffix)
-	return n != 3 || major != 0 || minor != 0 || patch >= 18
+	id := c.fxIdentitySnapshot()
+	if id.Raw == "" && id.Label == "" {
+		return versionAllows018(c.fxVersionSnapshot())
+	}
+	if !id.Exact {
+		return true
+	}
+	return id.AtLeast(0, 0, 18)
+}
+
+// versionAllows018 parses a display label when no file identity has been
+// published yet. An unparseable label is allowed through.
+func versionAllows018(label string) bool {
+	id := fxbin.ParseIdentity(label)
+	if !id.Exact {
+		return true
+	}
+	return id.AtLeast(0, 0, 18)
 }
 
 func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
@@ -193,6 +207,8 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 	if state.Busy {
 		return
 	}
+	state.ConfigRelease = c.configRelease()
+	state.DeprecatedKeys = append([]string(nil), state.SchemaDeprecated...)
 	switch action {
 	case "session-fork", "doctor-deep", "settings-migrate", "capture-on", "capture-off", "mcp-share", "mcp-isolate":
 		if !c.fxSupports018() {
@@ -1027,22 +1043,30 @@ type fxStreams struct {
 }
 
 func managementStreams(ctx context.Context, executable, dir string, limit int, args ...string) fxStreams {
-	return runManagementStreams(ctx, executable, dir, limit, nil, args...)
+	return runManagementStreams(ctx, executable, dir, limit, nil, nil, args...)
 }
 
 // managementStreamsProgress is managementStreams with a throttled stderr
 // sink. Quick Ask uses it so a long turn shows fx's latest line instead of
 // nothing until the process exits.
 func managementStreamsProgress(ctx context.Context, executable, dir string, limit int, progress func(string), args ...string) fxStreams {
-	return runManagementStreams(ctx, executable, dir, limit, progress, args...)
+	return runManagementStreams(ctx, executable, dir, limit, progress, nil, args...)
 }
 
-func runManagementStreams(ctx context.Context, executable, dir string, limit int, progress func(string), args ...string) fxStreams {
+// managementStreamsOutput is managementStreamsProgress with a throttled
+// stdout sink as well. Quick Ask's event stream publishes the newest tool
+// line from stdout and keeps stderr as diagnostics.
+func managementStreamsOutput(ctx context.Context, executable, dir string, limit int, stderrProgress, stdoutProgress func(string), args ...string) fxStreams {
+	return runManagementStreams(ctx, executable, dir, limit, stderrProgress, stdoutProgress, args...)
+}
+
+func runManagementStreams(ctx context.Context, executable, dir string, limit int, progress, stdoutProgress func(string), args ...string) fxStreams {
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 100 * time.Millisecond
 	var stdout, stderr managementOutput
 	stdout.limit = limit
+	stdout.emit = stdoutProgress
 	if limit <= 0 {
 		stdout.limit = 64 * 1024
 	}
@@ -1403,6 +1427,14 @@ func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []str
 			}
 			state.Busy = false
 			state.Output = truncateText(result.output, maxToolsTextBytes)
+			if action == "config-schema" || action == "config-schema-project" {
+				keys, err := fxconfig.DeprecatedKeys([]byte(result.output))
+				if err != nil {
+					state.SchemaDeprecated = nil
+				} else {
+					state.SchemaDeprecated = keys
+				}
+			}
 			if action == "details" {
 				state.Details = result.details
 			}

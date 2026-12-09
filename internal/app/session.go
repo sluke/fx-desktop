@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -58,6 +59,10 @@ type ProjectWindow struct {
 	// property the test can actually observe rather than inherit from the
 	// inline fallback (§2.1).
 	loop func(func())
+	// confirmContinue answers the dialog that keeps an unsent draft and a
+	// paused queue when an interrupted turn is continued. Nil uses the
+	// native dialog. A test supplies the answer.
+	confirmContinue func(message string) bool
 	// draftVersion names submissions; draftRevision counts composer edits and
 	// draftSeen is the text the last count was taken at (§B5). App loop only,
 	// like chatUI.
@@ -71,7 +76,7 @@ type ProjectWindow struct {
 	actionsKey   actionsCacheKey
 	actionsCache chrome.Actions
 	coord        *Coordinator
-	appearance      terminalAppearance
+	appearance   terminalAppearance
 	// win is assigned by the app loop and read by terminal callbacks that
 	// run on their own goroutine, so it carries a lock of its own. It is
 	// deliberately not guarded by mu: sessionData holds mu while it reads
@@ -172,11 +177,11 @@ func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 		SetAdvanced:     s.chat.setAdvanced,
 		SwitchWorkspace: func() { c.pickFolder(s.winSnapshot()) },
 		Auth:            s.authNotice(), SignIn: func() { mygo.App.WhenReady(func() { c.signIn(s) }) },
-		CanAttach:       snapshot.Images,
-		AttachFiles:     func(paths []string) { c.attachImageFiles(s, paths) },
-		PickImage:       func() { c.pickImage(s) },
+		CanAttach:        snapshot.Images,
+		AttachFiles:      func(paths []string) { c.attachImageFiles(s, paths) },
+		PickImage:        func() { c.pickImage(s) },
 		RemoveAttachment: func(id uint64) { c.removeAttachment(s, id) },
-		MentionFiles: mentionFiles, MentionLoading: mentionLoading, MentionProblem: mentionProblem,
+		MentionFiles:     mentionFiles, MentionLoading: mentionLoading, MentionProblem: mentionProblem,
 		MentionEpoch: mentionEpoch, MentionRoot: s.project,
 		CanMention:   snapshot.Files,
 		OpenMentions: func() { c.openMentions(s) },
@@ -184,7 +189,7 @@ func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 		Send:         s.sendDraft,
 		DraftEdited:  s.draftEdited,
 		Stop:         s.chat.stopTurn, ChoosePermission: s.chat.choosePermission, SetConfig: s.chat.setConfig,
-		Changed:      s.invalidate,
+		Changed: s.invalidate,
 	}
 }
 
@@ -338,10 +343,20 @@ func (s *ProjectWindow) syncTerminalAppearance(dark, emerald bool) {
 // left out — they already appear, closer to the work, in the session bar
 // and the agent strip.
 func (s *ProjectWindow) statusLeft(version string) []string {
-	if version == "" {
+	running := ""
+	if s.chat != nil {
+		running = s.chat.boundVersionLabel()
+	}
+	switch {
+	case running != "" && version != "" && running != version:
+		return []string{running + " · running", version + " · ready"}
+	case running != "":
+		return []string{running}
+	case version != "":
+		return []string{version}
+	default:
 		return nil
 	}
-	return []string{version}
 }
 
 // statusHi highlights the working-tree state, or nothing when clean.
@@ -705,6 +720,7 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 	// window's tasks, while fx is stopped through Close's bounded shutdown
 	// (stdin EOF, then a grace period) rather than by cancellation (§2.1).
 	s.chat = newChatSession(c.fxPathSnapshot(), project, args, s.invalidate)
+	s.chat.bindIdentity(c.fxIdentitySnapshot())
 	s.chat.chatChanged = s.invalidateChat
 	s.chat.stats = c.stats
 	s.swap.window = s
@@ -872,6 +888,52 @@ func itoa3(n int) string {
 	return string(b[i:])
 }
 
+// continueInterrupted reopens the current session after its process ended
+// and asks fx to continue the interrupted turn. History replay does not use
+// this path. An unsent draft and a paused queue stay unsent until the user
+// agrees, and they are not delivered again by the reconnect.
+func (s *ProjectWindow) continueInterrupted() {
+	if s.coord != nil && s.coord.quitting() || s.chat == nil {
+		return
+	}
+	st := s.chat.status()
+	if st.Ready || st.Busy || st.SessionID == "" {
+		return
+	}
+	draft := s.chatUI.Draft
+	attachments := append([]chrome.Attachment(nil), s.chatUI.Attachments...)
+	paused := s.chat.exportPaused()
+	if strings.TrimSpace(draft) != "" || len(attachments) > 0 || len(paused) > 0 {
+		message := "Continue the interrupted turn? Unsent text and paused messages stay in the composer and are not sent again."
+		if !s.askContinue(message) {
+			return
+		}
+	}
+	s.replaceConversationKept([]string{"--resume", st.SessionID}, "", keptComposer{
+		keep:             true,
+		draft:            draft,
+		attachments:      attachments,
+		continueRecovery: true,
+		paused:           paused,
+	})
+}
+
+func (s *ProjectWindow) askContinue(message string) bool {
+	if s.confirmContinue != nil {
+		return s.confirmContinue(message)
+	}
+	result, err := mygo.Dialog.Message(mygo.MessageOptions{
+		Parent:        s.winSnapshot(),
+		Type:          mygo.MessageQuestion,
+		Title:         "Continue interrupted turn",
+		Message:       message,
+		Buttons:       []string{"Cancel", "Continue"},
+		DefaultButton: 0,
+		CancelButton:  0,
+	})
+	return err == nil && result.Button == 1
+}
+
 // replaceConversation keeps one project window while fx owns each saved thread.
 // The prior process finishes shutdown before its replacement is started.
 func (s *ProjectWindow) replaceConversation(args []string) {
@@ -879,6 +941,20 @@ func (s *ProjectWindow) replaceConversation(args []string) {
 }
 
 func (s *ProjectWindow) replaceConversationWithInstructions(args []string, instructions string) {
+	s.replaceConversationKept(args, instructions, keptComposer{})
+}
+
+// keptComposer is what a continue-interrupted reconnect puts back. The draft
+// and the paused queue are not sent again; the user confirms before they move.
+type keptComposer struct {
+	keep             bool
+	draft            string
+	attachments      []chrome.Attachment
+	continueRecovery bool
+	paused           []queuedPrompt
+}
+
+func (s *ProjectWindow) replaceConversationKept(args []string, instructions string, kept keptComposer) {
 	if s.coord != nil && s.coord.quitting() {
 		return
 	}
@@ -897,9 +973,14 @@ func (s *ProjectWindow) replaceConversationWithInstructions(args []string, instr
 		args = append([]string{"--model", model}, args...)
 	}
 	next := newChatSession(s.coord.fxPathSnapshot(), s.project, args, s.invalidate)
+	next.bindIdentity(s.coord.fxIdentitySnapshot())
 	next.chatChanged = s.invalidateChat
 	next.stats = s.coord.stats
 	next.systemInstructions = instructions
+	next.continueRecovery = kept.continueRecovery
+	if kept.continueRecovery {
+		next.adoptPaused(kept.paused)
+	}
 	s.chat = next
 	s.conversationKey++
 	// A submission prepared against the old conversation must not land in
@@ -909,6 +990,11 @@ func (s *ProjectWindow) replaceConversationWithInstructions(args []string, instr
 	s.retireImageBatches()
 	s.chatUI = chrome.ConversationState{}
 	s.draftSeen = ""
+	if kept.keep {
+		s.chatUI.Draft = kept.draft
+		s.chatUI.Attachments = kept.attachments
+		s.draftSeen = kept.draft
+	}
 	if previous != nil {
 		previous.Close()
 	}

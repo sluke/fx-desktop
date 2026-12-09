@@ -94,7 +94,11 @@ func TestChatACPProcess(t *testing.T) {
 				continue
 			}
 			steering := os.Getenv("FX_DESKTOP_ACP_TEST_NO_STEER") != "1"
-			out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{
+			protocol := 1
+			if os.Getenv("FX_DESKTOP_ACP_TEST_PROTOCOL") == "2" {
+				protocol = 2
+			}
+			out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"protocolVersion": protocol, "agentCapabilities": map[string]any{
 				"promptCapabilities": map[string]bool{"image": true, "audio": false, "embeddedContext": embedded},
 				"_meta":              map[string]any{"fx": map[string]bool{"steering": steering}},
 			}}})
@@ -121,18 +125,46 @@ func TestChatACPProcess(t *testing.T) {
 			if p.Method == "session/load" {
 				update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "old-user", "content": map[string]string{"type": "text", "text": "Earlier question"}})
 				update(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "old-agent", "content": map[string]string{"type": "text", "text": "Earlier answer"}})
+				if os.Getenv("FX_DESKTOP_ACP_TEST_REPLAY_TOOL") == "1" {
+					update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "done-tool", "title": "Read old", "status": "completed"})
+				}
+			}
+			if os.Getenv("FX_DESKTOP_ACP_TEST_COMMANDS") == "1" {
+				update(map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []map[string]string{{"name": "compact"}}})
 			}
 			out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"sessionId": "fixture-session", "configOptions": configOptions(), "modes": modes()}})
 		case "session/prompt":
+			if path := os.Getenv("FX_DESKTOP_ACP_TEST_PROMPTS"); path != "" {
+				f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+				if err == nil {
+					_, _ = f.Write(append(append([]byte{}, p.Params...), '\n'))
+					f.Close()
+				}
+			}
 			var params struct {
 				Prompt []promptBlock `json:"prompt"`
 				Meta   struct {
 					FX struct {
-						Steer bool `json:"steer"`
+						Steer            bool `json:"steer"`
+						ContinueRecovery bool `json:"continueRecovery"`
 					} `json:"fx"`
 				} `json:"_meta"`
 			}
 			json.Unmarshal(p.Params, &params)
+			if params.Meta.FX.ContinueRecovery {
+				if os.Getenv("FX_DESKTOP_ACP_TEST_NO_TURN") == "1" {
+					out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "error": acp.Error{Code: -32603, Message: "no turn to continue"}})
+					continue
+				}
+				out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 3, "outputTokens": 4}}})
+				continue
+			}
+			if len(params.Prompt) == 1 && params.Prompt[0].Type == "text" && params.Prompt[0].Text == "/compact" {
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "compact-agent", "content": map[string]string{"type": "text", "text": "Compacted summary"}})
+				update(map[string]any{"sessionUpdate": "usage_update", "used": 10, "size": 100})
+				out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"stopReason": "end_turn", "usage": map[string]int{"inputTokens": 9, "outputTokens": 4}}})
+				continue
+			}
 			// Images and files are hard contracts, like the MCP opt-in above:
 			// the shapes measured against fx 0.0.14 are
 			// {"type":"image","mimeType":…,"data":<base64>} and
@@ -290,6 +322,13 @@ func chatFixture(t *testing.T, args ...string) *chatSession {
 // the ACP session is opened.
 func chatFixtureSetup(t *testing.T, setup func(*chatSession), args ...string) *chatSession {
 	t.Helper()
+	c := startChatFixture(t, setup, args...)
+	awaitChat(t, c, func(s chatSnapshot) bool { return s.Ready })
+	return c
+}
+
+func startChatFixture(t *testing.T, setup func(*chatSession), args ...string) *chatSession {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture")
 	}
@@ -309,7 +348,6 @@ func chatFixtureSetup(t *testing.T, setup func(*chatSession), args ...string) *c
 	}
 	t.Cleanup(c.Close)
 	go c.connect()
-	awaitChat(t, c, func(s chatSnapshot) bool { return s.Ready })
 	return c
 }
 func awaitChat(t *testing.T, c *chatSession, check func(chatSnapshot) bool) chatSnapshot {

@@ -54,3 +54,60 @@ func TestSetUnboundedMaxIntErrorAndLeadingDashString(t *testing.T) {
 		t.Fatal("accepted leading-dash effort value")
 	}
 }
+
+func TestStartupScrollbackFollowsTheRelease(t *testing.T) {
+	args, err := SetArgsFor(ReleaseBefore0019, nil, "startup_scrollback", "true")
+	if err != nil || !reflect.DeepEqual(args, []string{"config", "set", "startup_scrollback", "true"}) {
+		t.Fatalf("0.0.18 args=%v err=%v", args, err)
+	}
+	if _, err := UnsetArgsFor(ReleaseBefore0019, nil, "startup_scrollback"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = SetArgsFor(ReleaseAtLeast0019, nil, "startup_scrollback", "false")
+	if err == nil || !strings.Contains(err.Error(), "deprecated") || !strings.Contains(err.Error(), "left unchanged") {
+		t.Fatalf("0.0.19 set error = %v", err)
+	}
+	_, err = UnsetArgsFor(ReleaseAtLeast0019, nil, "startup_scrollback")
+	if err == nil || !strings.Contains(err.Error(), "left unchanged") {
+		t.Fatalf("0.0.19 unset error = %v", err)
+	}
+	if _, err := SetArgsFor(ReleaseUnknown, nil, "startup_scrollback", "true"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExperimentalKeysAreVersionGated(t *testing.T) {
+	if _, err := SetArgsFor(ReleaseBefore0019, nil, "experimental.monitor", "true"); err == nil || !strings.Contains(err.Error(), "0.0.19") {
+		t.Fatalf("old fx accepted monitor: %v", err)
+	}
+	args, err := SetArgsFor(ReleaseAtLeast0019, nil, "experimental.sandbox_execution", "false")
+	if err != nil || !reflect.DeepEqual(args, []string{"config", "set", "experimental.sandbox_execution", "false"}) {
+		t.Fatalf("args=%v err=%v", args, err)
+	}
+	if _, err := SetArgsFor(ReleaseUnknown, nil, "experimental.monitor", "true"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSchemaDeprecatedMarkerRefusesTheWrite(t *testing.T) {
+	schema := []byte(`{"properties":{"startup_scrollback":{"type":"boolean","deprecated":true},"fast_mode":{"type":"boolean","description":"not a deprecated flag"}}}`)
+	keys, err := DeprecatedKeys(schema)
+	if err != nil || !reflect.DeepEqual(keys, []string{"startup_scrollback"}) {
+		t.Fatalf("keys=%v err=%v", keys, err)
+	}
+	_, err = SetArgsFor(ReleaseBefore0019, keys, "startup_scrollback", "true")
+	if err == nil || !strings.Contains(err.Error(), "schema marks startup_scrollback deprecated") {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := SetArgsFor(ReleaseBefore0019, keys, "fast_mode", "true"); err != nil {
+		t.Fatal(err)
+	}
+	array := []byte(`[{"name":"theme","x-deprecated":"deprecated"}]`)
+	keys, err = DeprecatedKeys(array)
+	if err != nil || !reflect.DeepEqual(keys, []string{"theme"}) {
+		t.Fatalf("array keys=%v err=%v", keys, err)
+	}
+	if _, err := DeprecatedKeys([]byte("{")); err == nil {
+		t.Fatal("accepted a broken schema")
+	}
+}

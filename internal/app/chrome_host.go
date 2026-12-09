@@ -129,6 +129,8 @@ type actionsCacheKey struct {
 	hasProject      bool
 	canTakeImages   bool
 	canInterrupt    bool
+	canCompact      bool
+	canContinue     bool
 	canChooseConfig bool
 	canChooseModel  bool
 	notRepo         bool
@@ -150,6 +152,8 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 		s.chat.mu.Lock()
 		key.canTakeImages = s.chat.images
 		key.canInterrupt = s.chat.busy && !s.chat.stopping && s.chat.client != nil
+		key.canCompact = s.chat.compactAdvertised && s.chat.ready && !s.chat.busy && !s.chat.stopping && !s.chat.compacting && s.chat.client != nil && s.chat.sessionID != ""
+		key.canContinue = !s.chat.ready && !s.chat.busy && s.chat.sessionID != "" && s.chat.problem != ""
 		if s.chat.ready && !s.chat.busy && !s.chat.configuring && len(s.chat.configs) > 0 {
 			key.canChooseConfig = true
 			for _, opt := range s.chat.configs {
@@ -199,6 +203,12 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 	if s.chat != nil {
 		if key.canInterrupt {
 			a.InterruptSession = s.chat.stopTurn
+		}
+		if key.canCompact {
+			a.CompactSession = func() { _ = s.chat.send("/compact", nil, nil, true) }
+		}
+		if key.canContinue {
+			a.ContinueSession = func() { s.continueInterrupted() }
 		}
 		if key.canChooseConfig {
 			a.ChooseConfig = s.openConfig
@@ -466,6 +476,12 @@ func (c *Coordinator) runCommand(s *ProjectWindow, id string) {
 		} else if s.term != nil {
 			s.term.Send([]byte{0x03})
 		}
+	case "session-compact":
+		if s.chat != nil {
+			_ = s.chat.send("/compact", nil, nil, true)
+		}
+	case "session-continue":
+		s.continueInterrupted()
 	case "refresh-status":
 		s.startFxRefresh()
 	case "focus-attention":

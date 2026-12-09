@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"fx-desktop/internal/app/chrome"
 	"fx-desktop/internal/brand"
 	"fx-desktop/internal/fxbin"
+	"fx-desktop/internal/fxconfig"
 	"fx-desktop/internal/fxhome"
 	"fx-desktop/internal/prefs"
 	"fx-desktop/internal/projects"
@@ -45,8 +45,16 @@ type Coordinator struct {
 	// path, a worker publishes its version, and session goroutines read both.
 	fxPath       string
 	fxVersion    string
+	fxIdentity   fxbin.Identity
 	fxAuth       FxAuth
 	fxGeneration uint64
+	// upgradeRunning is the one desktop-started `fx upgrade`. Launch checks
+	// and the manual upgrade share it. fx's own auto_upgrade is not this
+	// slot: launchUpgradeAllowed keeps the desktop from starting one when
+	// fx is already going to.
+	upgradeMu      sync.Mutex
+	upgradeRunning bool
+	upgradeSource  string
 	// fxBroken records that a resolved fx exists but refuses to run. The
 	// setup screen then offers a fresh download instead of letting every
 	// session fail against the broken binary.
@@ -343,11 +351,7 @@ func (c *Coordinator) Launch() {
 		// Resolve on this thread: the goroutine below must not read
 		// c.fxPath, which refreshFx rewrites on the app loop.
 		fxPath := c.fxPathSnapshot()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), fxbin.DefaultHTTPTimeout)
-			defer cancel()
-			_ = fxbin.Upgrade(ctx, fxPath)
-		}()
+		c.startUpgrade("launch", fxPath)
 	}
 	for _, arg := range os.Args[1:] {
 		request, ok := ProjectRequestFromArg(arg, "")
@@ -406,11 +410,13 @@ func (c *Coordinator) refreshFx() {
 	if err != nil {
 		c.fxPath = ""
 		c.fxVersion = ""
+		c.fxIdentity = fxbin.Identity{}
 		c.mu.Unlock()
 		return
 	}
 	if c.fxPath != path {
 		c.fxVersion = ""
+		c.fxIdentity = fxbin.Identity{}
 	}
 	c.fxPath = path
 	c.mu.Unlock()
@@ -456,6 +462,7 @@ func (c *Coordinator) refreshFxVersion(path string, generation uint64) bool {
 			} else {
 				c.fxPath = ""
 				c.fxVersion = ""
+				c.fxIdentity = fxbin.Identity{}
 				c.fxBroken = true
 			}
 		}
@@ -481,12 +488,18 @@ func (c *Coordinator) refreshFxVersion(path string, generation uint64) bool {
 	// it is read once here and shared: the start screen can then say what
 	// fx said without every session re-asking.
 	auth := readFxAuth(path, "")
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		info = nil
+	}
+	identity := fxbin.ParseIdentity(raw).WithFile(path, info)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.fxGeneration != generation || c.fxPath != path {
 		return false
 	}
-	c.fxVersion = fxVersionLabel(raw)
+	c.fxIdentity = identity
+	c.fxVersion = c.fxIdentity.Label
 	c.fxAuth = auth
 	c.fxBroken = false
 	// A path that answered is not unrunnable, whatever an earlier query in
@@ -610,6 +623,36 @@ func (c *Coordinator) fxVersionSnapshot() string {
 	return c.fxVersion
 }
 
+// fxIdentitySnapshot is the resolved executable's version and file stamp.
+// Sessions copy it when they start so a later install does not change the
+// version a process that is already running was launched as.
+func (c *Coordinator) fxIdentitySnapshot() fxbin.Identity {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fxIdentity
+}
+
+// configRelease is the settings-writer's view of the resolved fx.
+// An empty label is unknown: dev and custom builds are not switched locally.
+func (c *Coordinator) configRelease() string {
+	id := c.fxIdentitySnapshot()
+	if !id.Exact {
+		return fxconfig.ReleaseUnknown
+	}
+	if id.AtLeast(0, 0, 19) {
+		return fxconfig.ReleaseAtLeast0019
+	}
+	return fxconfig.ReleaseBefore0019
+}
+
+// askStreamEvents reports whether Quick Ask's non-interactive path should
+// request --stream-events. Exact 0.0.19 and later do. Older and unknown
+// builds stay on --json.
+func (c *Coordinator) askStreamEvents() bool {
+	id := c.fxIdentitySnapshot()
+	return id.Exact && id.AtLeast(0, 0, 19)
+}
+
 // fxAuthNotice is the goroutine-safe read of fx's sign-in state, in the shape
 // the shell renders.
 func (c *Coordinator) fxAuthNotice() chrome.AuthNotice {
@@ -705,21 +748,7 @@ func (c *Coordinator) addSession(s *ProjectWindow) {
 // fxVersionLabel normalises the CLI's version output to the form the shell
 // displays everywhere: "fx v0.0.13". The CLI may answer "0.0.13", "v0.0.13"
 // or a full banner depending on build.
-func fxVersionLabel(v string) string {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return ""
-	}
-	low := strings.ToLower(v)
-	switch {
-	case strings.HasPrefix(low, "fx v"), strings.HasPrefix(low, "fx "):
-		return v
-	case strings.HasPrefix(low, "v"):
-		return "fx " + v
-	default:
-		return "fx v" + v
-	}
-}
+func fxVersionLabel(v string) string { return fxbin.VersionLabel(v) }
 
 // OpenProject opens or focuses a project in a new session window.
 func (c *Coordinator) OpenProject(path string) {
@@ -1293,7 +1322,7 @@ func drawPrefs(p *prefs.Prefs, appearance *ui.Signal[prefs.Appearance], onChoose
 					ui.Text("Conversations use the app's font.").Style(style.FontSize(chrome.TypeControl), style.TextColor(muted))
 				})
 				group("Updates", func() {
-					toggle("Check on launch", "Look for newer fx releases on launch", &p.CheckUpdatesOnStart, true)
+					toggle("Check on launch", "Look for a newer fx on launch when fx is not set to update itself", &p.CheckUpdatesOnStart, true)
 				})
 			})
 		})
@@ -1330,24 +1359,79 @@ func (c *Coordinator) checkUpdates() {
 		mygo.Dialog.Error("Upgrade fx CLI", "fx is not installed")
 		return
 	}
+	if !c.startUpgrade("manual", fxPath) {
+		mygo.Dialog.Error("Upgrade fx CLI", "An fx update is already running.")
+	}
+}
+
+// runFxUpgrade is fxbin.Upgrade, replaced in tests.
+var runFxUpgrade = fxbin.Upgrade
+
+// startUpgrade runs one desktop-owned upgrade. Launch checks decline when
+// fx itself is set to auto-upgrade. A manual request always tries, and
+// both share one slot so they cannot overlap. The running session is not
+// restarted here: the next conversation reads the new file, and it is
+// admitted only through conversationSwap after the previous writer is gone.
+func (c *Coordinator) startUpgrade(source, fxPath string) bool {
+	if fxPath == "" {
+		return false
+	}
+	if source == "launch" {
+		env, envSet := os.LookupEnv("FX_AUTO_UPGRADE")
+		known, enabled := readAutoUpgrade()
+		allowed, _ := launchUpgradeAllowed(true, env, envSet, known, enabled)
+		if !allowed {
+			return false
+		}
+	}
+	if !c.beginUpgrade(source) {
+		return false
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), fxbin.DefaultHTTPTimeout)
 		defer cancel()
-		err := fxbin.Upgrade(ctx, fxPath)
+		err := runFxUpgrade(ctx, fxPath)
+		// The process is finished, so the slot is free before the UI reports
+		// it. A queued dialog must not keep a second update from starting,
+		// and it must not be what releases the slot.
+		c.endUpgrade()
 		mygo.App.WhenReady(func() {
 			if err != nil {
-				mygo.Dialog.Error("Update failed", err.Error())
+				if source == "manual" {
+					mygo.Dialog.Error("Update failed", err.Error())
+				}
 				return
 			}
 			c.refreshFx()
-			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
-				Type:    mygo.MessageInfo,
-				Title:   "fx CLI",
-				Message: "Update finished",
-				Detail:  "New sessions use the updated CLI.",
-			})
+			if source == "manual" {
+				_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+					Type:    mygo.MessageInfo,
+					Title:   "fx CLI",
+					Message: "Update finished",
+					Detail:  "Sessions that are already open keep running. New sessions use the updated CLI.",
+				})
+			}
 		})
 	}()
+	return true
+}
+
+func (c *Coordinator) beginUpgrade(source string) bool {
+	c.upgradeMu.Lock()
+	defer c.upgradeMu.Unlock()
+	if c.upgradeRunning {
+		return false
+	}
+	c.upgradeRunning = true
+	c.upgradeSource = source
+	return true
+}
+
+func (c *Coordinator) endUpgrade() {
+	c.upgradeMu.Lock()
+	c.upgradeRunning = false
+	c.upgradeSource = ""
+	c.upgradeMu.Unlock()
 }
 
 func (c *Coordinator) showAllWindows() {

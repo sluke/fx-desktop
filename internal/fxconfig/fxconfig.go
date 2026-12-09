@@ -6,7 +6,9 @@
 package fxconfig
 
 import (
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -48,7 +50,6 @@ var writable = map[string]field{
 	"sound.attention_required": {kind: kindBool},
 	"sound.max":                {kind: kindBool},
 	"sound.turn_end":           {kind: kindBool},
-	"startup_scrollback":       {kind: kindBool},
 	"status_line.context":      {kind: kindBool},
 	"status_line.session":      {kind: kindBool},
 	"status_line.workspace":    {kind: kindBool},
@@ -71,13 +72,35 @@ var reservedKeys = map[string]bool{
 	"$schema": true,
 }
 
-// SetArgs validates one preference and returns `config set` argv.
+// Release names which fx the desktop is writing settings for.
+// Unknown leaves removed and added keys to fx itself. An exact release
+// switches the writable set: startup_scrollback stays writable before
+// 0.0.19 and is refused on 0.0.19, whose schema marks it deprecated.
+// experimental.monitor and experimental.sandbox_execution are writable
+// only on an exact 0.0.19 or later, or on an unknown build.
+const (
+	ReleaseUnknown     = ""
+	ReleaseBefore0019  = "before-0.0.19"
+	ReleaseAtLeast0019 = "0.0.19"
+)
+
+// SetArgs validates one preference for an unknown fx and returns `config set` argv.
 func SetArgs(key, value string) ([]string, error) {
+	return SetArgsFor(ReleaseUnknown, nil, key, value)
+}
+
+// SetArgsFor validates one preference for a known release. deprecated keys
+// come from `config schema` and are refused on every release, including one
+// that still lists the name, so a deprecated marker is not treated as writable.
+func SetArgsFor(release string, deprecated []string, key, value string) ([]string, error) {
 	key, err := cleanKey(key)
 	if err != nil {
 		return nil, err
 	}
-	field, ok := writable[key]
+	if err := releaseKey(release, deprecated, key); err != nil {
+		return nil, err
+	}
+	field, ok := fieldsFor(release)[key]
 	if !ok {
 		return nil, fmt.Errorf("fx config cannot set %s", key)
 	}
@@ -89,16 +112,142 @@ func SetArgs(key, value string) ([]string, error) {
 	return []string{"config", "set", key, canonical}, nil
 }
 
-// UnsetArgs validates one preference and returns `config unset` argv.
+// UnsetArgs validates one preference for an unknown fx and returns `config unset` argv.
 func UnsetArgs(key string) ([]string, error) {
+	return UnsetArgsFor(ReleaseUnknown, nil, key)
+}
+
+// UnsetArgsFor is UnsetArgs for a known release. Refusing startup_scrollback
+// on 0.0.19 leaves a value that is already in the settings file where it is.
+func UnsetArgsFor(release string, deprecated []string, key string) ([]string, error) {
 	key, err := cleanKey(key)
 	if err != nil {
 		return nil, err
 	}
-	if _, ok := writable[key]; !ok {
+	if err := releaseKey(release, deprecated, key); err != nil {
+		return nil, err
+	}
+	if _, ok := fieldsFor(release)[key]; !ok {
 		return nil, fmt.Errorf("fx config cannot unset %s", key)
 	}
 	return []string{"config", "unset", key}, nil
+}
+
+func releaseKey(release string, deprecated []string, key string) error {
+	for _, item := range deprecated {
+		if item == key {
+			return fmt.Errorf("fx config schema marks %s deprecated", key)
+		}
+	}
+	switch key {
+	case "startup_scrollback":
+		if release == ReleaseAtLeast0019 {
+			return fmt.Errorf("startup_scrollback is deprecated on fx 0.0.19; the value already in the settings file is left unchanged")
+		}
+	case "experimental.monitor", "experimental.sandbox_execution":
+		if release == ReleaseBefore0019 {
+			return fmt.Errorf("%s requires fx 0.0.19 or later", key)
+		}
+	}
+	return nil
+}
+
+func fieldsFor(release string) map[string]field {
+	out := make(map[string]field, len(writable)+3)
+	for key, value := range writable {
+		out[key] = value
+	}
+	scrollback := field{kind: kindBool}
+	monitor := field{kind: kindBool}
+	sandbox := field{kind: kindBool}
+	switch release {
+	case ReleaseBefore0019:
+		out["startup_scrollback"] = scrollback
+	case ReleaseAtLeast0019:
+		out["experimental.monitor"] = monitor
+		out["experimental.sandbox_execution"] = sandbox
+	default:
+		out["startup_scrollback"] = scrollback
+		out["experimental.monitor"] = monitor
+		out["experimental.sandbox_execution"] = sandbox
+	}
+	return out
+}
+
+// DeprecatedKeys reads a `config schema` document and returns the keys it
+// marks deprecated. A boolean deprecated or x-deprecated field is the marker.
+// Description text is not: a sentence that mentions the word is not a flag.
+func DeprecatedKeys(schema []byte) ([]string, error) {
+	if len(strings.TrimSpace(string(schema))) == 0 {
+		return nil, nil
+	}
+	var doc any
+	if err := json.Unmarshal(schema, &doc); err != nil {
+		return nil, err
+	}
+	found := map[string]bool{}
+	walkSchema(doc, "", found)
+	keys := make([]string, 0, len(found))
+	for key := range found {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func walkSchema(v any, name string, found map[string]bool) {
+	switch node := v.(type) {
+	case []any:
+		for _, item := range node {
+			walkSchema(item, "", found)
+		}
+	case map[string]any:
+		key := schemaKey(node, name)
+		if key != "" && schemaDeprecated(node) {
+			found[key] = true
+		}
+		for childName, child := range node {
+			if childName == "properties" {
+				props, ok := child.(map[string]any)
+				if !ok {
+					continue
+				}
+				for propName, prop := range props {
+					walkSchema(prop, propName, found)
+				}
+				continue
+			}
+			walkSchema(child, "", found)
+		}
+	}
+}
+
+func schemaKey(node map[string]any, name string) string {
+	if name != "" {
+		return name
+	}
+	for _, field := range []string{"key", "name", "id"} {
+		if text, ok := node[field].(string); ok && strings.TrimSpace(text) != "" {
+			return strings.TrimSpace(text)
+		}
+	}
+	return ""
+}
+
+func schemaDeprecated(node map[string]any) bool {
+	for _, field := range []string{"deprecated", "x-deprecated"} {
+		switch value := node[field].(type) {
+		case bool:
+			if value {
+				return true
+			}
+		case string:
+			if strings.EqualFold(strings.TrimSpace(value), "true") || strings.EqualFold(strings.TrimSpace(value), "deprecated") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func cleanKey(key string) (string, error) {

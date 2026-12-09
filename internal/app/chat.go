@@ -15,9 +15,14 @@ import (
 	"fx-desktop/internal/acp"
 	"fx-desktop/internal/brand"
 	"fx-desktop/internal/conversation"
+	"fx-desktop/internal/fxbin"
 	"fx-desktop/internal/sessionstats"
 	"fx-desktop/internal/workspace"
 )
+
+// compactProgress is the desktop's own compact status. Agent text and
+// stopReason end_turn are not compact progress: fx uses both for ordinary turns.
+const compactProgress = "Compacting context…"
 
 // shutdownGrace is how long fx is given to exit after stdin EOF before it is
 // terminated; shutdownTimeout bounds the whole teardown, kill included.
@@ -195,6 +200,18 @@ type chatSession struct {
 	ctx             context.Context
 	project         string
 	executable      string
+	// bound is the fx identity this process was started with. A later
+	// install updates the coordinator's identity and leaves this one, so
+	// the status can show the running version beside the binary that is ready.
+	bound fxbin.Identity
+	// compactAdvertised is the session's available_commands_update for
+	// compact. commandSession is the session id that advertisement named.
+	compactAdvertised bool
+	commandSession    string
+	compacting        bool
+	// continueRecovery asks start to follow session/load with the empty
+	// prompt fx uses to resume an interrupted turn. History replay does not set it.
+	continueRecovery bool
 	// registry is the app-level record of which saved conversations this app
 	// may write to, and which conversation may write which one (T9, T15). It
 	// is deliberately not the window list: a conversation whose window has
@@ -521,6 +538,34 @@ func (c *chatSession) statusLocked() chatStatus {
 		Recovery:       c.recovery,
 		Thought:        c.thought,
 	}
+}
+
+func (c *chatSession) bindIdentity(id fxbin.Identity) {
+	c.mu.Lock()
+	c.bound = id
+	c.mu.Unlock()
+}
+
+func (c *chatSession) boundVersionLabel() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bound.Label
+}
+
+func (c *chatSession) exportPaused() []queuedPrompt {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := append([]queuedPrompt(nil), c.pausedQueued...)
+	return append(out, c.queued...)
+}
+
+func (c *chatSession) adoptPaused(items []queuedPrompt) {
+	if len(items) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.pausedQueued = append(c.pausedQueued, items...)
+	c.mu.Unlock()
 }
 
 // status is the per-frame read: no message slice is copied.
@@ -881,6 +926,7 @@ func (c *chatSession) start() (*acp.Client, error) {
 		params["sessionId"] = resume
 		c.mu.Lock()
 		c.sessionID = resume
+		c.bindCommandSessionLocked()
 		c.mu.Unlock()
 		// fx sends no usage_update when it loads a conversation, so the
 		// last numbers we saw are the only ones available until this
@@ -911,8 +957,16 @@ func (c *chatSession) start() (*acp.Client, error) {
 	if err := c.takeSession(result.SessionID); err != nil {
 		return client, c.abandonStart(client, err)
 	}
+	if c.continueRecovery && method == "session/load" {
+		if problem := c.continueLoadedTurn(ctx, client, result.SessionID); problem != "" {
+			c.mu.Lock()
+			c.problem = problem
+			c.mu.Unlock()
+		}
+	}
 	c.mu.Lock()
 	c.sessionID = result.SessionID
+	c.bindCommandSessionLocked()
 	c.ready = true
 	c.mode = result.Modes.Current
 	c.steering = init.AgentCapabilities.Meta.FX.Steering
@@ -1383,8 +1437,14 @@ func (c *chatSession) event(p acp.Packet) {
 			Content       json.RawMessage `json:"content"`
 			// usage_update carries provider-confirmed context usage:
 			// {"sessionUpdate":"usage_update","used":N,"size":N}.
-			Used int `json:"used"`
-			Size int `json:"size"`
+			Used              int `json:"used"`
+			Size              int `json:"size"`
+			AvailableCommands []struct {
+				Name string `json:"name"`
+			} `json:"availableCommands"`
+			Commands []struct {
+				Name string `json:"name"`
+			} `json:"commands"`
 			Meta struct {
 				Fx struct {
 					Tool struct {
@@ -1414,6 +1474,18 @@ func (c *chatSession) event(p acp.Packet) {
 	prevCount := len(c.messages)
 	chatOnly := false
 	switch u.Kind {
+	case "available_commands_update":
+		names := make([]string, 0, len(u.AvailableCommands)+len(u.Commands))
+		for _, command := range u.AvailableCommands {
+			names = append(names, command.Name)
+		}
+		for _, command := range u.Commands {
+			names = append(names, command.Name)
+		}
+		c.noteCommandsLocked(params.SessionID, names)
+		c.mu.Unlock()
+		c.invalidate()
+		return
 	case "agent_thought_chunk":
 		var content struct{ Type, Text string }
 		if json.Unmarshal(u.Content, &content) == nil && content.Type == "text" && content.Text != "" {
@@ -1712,6 +1784,9 @@ func (c *chatSession) send(text string, images []promptImage, mentions []promptM
 		c.mu.Unlock()
 		return false
 	}
+	if bareCompact(text, images, mentions) {
+		return c.beginCompactLocked()
+	}
 	if c.busy {
 		if len(images) > 0 || !appending || c.stopping {
 			c.mu.Unlock()
@@ -1753,6 +1828,142 @@ func (c *chatSession) send(text string, images []promptImage, mentions []promptM
 	c.invalidate()
 	go c.runTurn(client, sid, turnGen, text, images, mentions)
 	return true
+}
+
+func bareCompact(text string, images []promptImage, mentions []promptMention) bool {
+	return strings.TrimSpace(text) == "/compact" && len(images) == 0 && len(mentions) == 0
+}
+
+func (c *chatSession) noteCommandsLocked(sessionID string, names []string) {
+	if sessionID != "" && c.sessionID != "" && sessionID != c.sessionID {
+		return
+	}
+	c.commandSession = sessionID
+	c.compactAdvertised = false
+	for _, name := range names {
+		switch strings.TrimPrefix(strings.TrimSpace(name), "/") {
+		case "compact":
+			c.compactAdvertised = true
+		}
+	}
+}
+
+func (c *chatSession) bindCommandSessionLocked() {
+	if c.commandSession != "" && c.sessionID != "" && c.commandSession != c.sessionID {
+		c.compactAdvertised = false
+	}
+}
+
+// beginCompactLocked starts /compact while c.mu is held. It always returns
+// false so the composer keeps the draft, the attachments and the paused queue.
+// The command is not a user message and it is not steering.
+func (c *chatSession) beginCompactLocked() bool {
+	switch {
+	case c.compacting || c.busy || c.stopping:
+		c.problem = "/compact waits until the session is idle."
+	case !c.compactAdvertised || c.client == nil || c.sessionID == "":
+		c.problem = "This session has not offered /compact."
+	case !c.producers.enter():
+		c.mu.Unlock()
+		return false
+	default:
+		client, sid := c.client, c.sessionID
+		c.busy = true
+		c.compacting = true
+		c.problem = ""
+		c.recovery = compactProgress
+		c.turnGen++
+		turnGen := c.turnGen
+		c.mu.Unlock()
+		c.invalidate()
+		go c.runCompact(client, sid, turnGen)
+		return false
+	}
+	c.mu.Unlock()
+	c.invalidate()
+	return false
+}
+
+func (c *chatSession) runCompact(client *acp.Client, sid string, turnGen int) {
+	defer c.producers.exit()
+	var result struct {
+		StopReason string `json:"stopReason"`
+		Usage      *struct {
+			InputTokens  int `json:"inputTokens"`
+			OutputTokens int `json:"outputTokens"`
+		} `json:"usage"`
+	}
+	err := client.Call(c.ctx, "session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    promptBlocks("/compact", nil, nil),
+	}, &result)
+	c.mu.Lock()
+	wasStopping := c.stopping
+	if c.turnGen == turnGen {
+		c.busy = false
+		c.compacting = false
+		c.stopping = false
+		if c.recovery == compactProgress {
+			c.recovery = ""
+		}
+	}
+	if result.Usage != nil {
+		if result.Usage.InputTokens > 0 {
+			c.inputTokens += result.Usage.InputTokens
+		}
+		if result.Usage.OutputTokens > 0 {
+			c.outputTokens += result.Usage.OutputTokens
+		}
+	}
+	switch {
+	case err != nil && !c.closed:
+		c.problem = err.Error()
+	case wasStopping || strings.EqualFold(result.StopReason, "cancelled"):
+		c.problem = "Compact was cancelled."
+	}
+	c.finishMessagesLocked()
+	c.mu.Unlock()
+	if result.Usage != nil {
+		c.saveStats()
+	}
+	c.invalidate()
+}
+
+// continueLoadedTurn resumes an interrupted turn after session/load. The
+// prompt is empty: completed tool calls already arrived in the load replay,
+// and the desktop does not send them again. A cancelled turn and an upstream
+// "no turn" error are reported and not retried as a user message.
+func (c *chatSession) continueLoadedTurn(ctx context.Context, client *acp.Client, sessionID string) string {
+	var result struct {
+		StopReason string `json:"stopReason"`
+		Usage      *struct {
+			InputTokens  int `json:"inputTokens"`
+			OutputTokens int `json:"outputTokens"`
+		} `json:"usage"`
+	}
+	err := client.Call(ctx, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []any{},
+		"_meta":     map[string]any{"fx": map[string]any{"continueRecovery": true}},
+	}, &result)
+	if err != nil {
+		return "Could not continue the interrupted turn: " + err.Error()
+	}
+	if strings.EqualFold(result.StopReason, "cancelled") {
+		return "The interrupted turn was cancelled and was not run again."
+	}
+	if result.Usage != nil {
+		c.mu.Lock()
+		if result.Usage.InputTokens > 0 {
+			c.inputTokens += result.Usage.InputTokens
+		}
+		if result.Usage.OutputTokens > 0 {
+			c.outputTokens += result.Usage.OutputTokens
+		}
+		c.mu.Unlock()
+		c.saveStats()
+	}
+	return ""
 }
 
 // beginTurnLocked reserves the next prompt while c.mu is held, so a turn end

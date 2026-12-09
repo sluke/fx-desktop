@@ -17,7 +17,7 @@ import (
 // projectAgentCommands is where the palette's "Project & agent" group ends
 // and its "View" group begins. It is a constant rather than a magic index
 // because the command table is sliced by it.
-const projectAgentCommands = 19
+const projectAgentCommands = 21
 
 // Change is one modified path in the rail's changes section (and, later, the
 // review drawer).
@@ -286,9 +286,13 @@ type Actions struct {
 	AttachImage  func()
 	PasteImage   func()
 	CheckUpdates func()
-	NewSession   func()
-	Commit       func()
-	RunCommand   func(id string)
+	// CompactSession sends /compact when the session has advertised it and is idle.
+	CompactSession func()
+	// ContinueSession reopens an interrupted ACP turn through conversation replacement.
+	ContinueSession func()
+	NewSession      func()
+	Commit          func()
+	RunCommand      func(id string)
 	// ResumeSession opens a saved fx conversation by id, in the workspace
 	// fx filed it under ("" means this window's project).
 	ResumeSession func(id, workspace string)
@@ -444,6 +448,8 @@ var Commands = []Command{
 	{ID: "open-config", Label: "fx: Open fx state", Icon: IconFile},
 	{ID: "refresh-status", Label: "fx: Refresh model and usage", Icon: IconClock},
 	{ID: "refresh-git", Label: "Changes: Refresh", Icon: IconChanges},
+	{ID: "session-compact", Label: "Compact context", Hint: "/compact", Icon: IconClock},
+	{ID: "session-continue", Label: "Continue interrupted turn", Icon: IconClock},
 	// View group. The table is sliced at projectAgentCommands, so everything
 	// below here is what the palette groups as "View".
 	{ID: "toggle-sidebar", Label: "Toggle Sidebar", Hint: "⌘B", Icon: IconPanel},
@@ -1660,6 +1666,10 @@ func paletteAction(a Actions, id string) func() {
 		return a.ToggleConsole
 	case "session-interrupt":
 		return a.InterruptSession
+	case "session-compact":
+		return a.CompactSession
+	case "session-continue":
+		return a.ContinueSession
 	}
 	return nil
 }

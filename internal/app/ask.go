@@ -18,6 +18,14 @@ import (
 // one argv entry; a prompt beginning with a dash is protected with `--` so it
 // cannot become an fx option.
 func askArgs(req chrome.AskRequest) ([]string, error) {
+	return askArgsFor(req, false)
+}
+
+// askArgsFor builds Quick Ask argv. streamEvents selects --stream-events on
+// the non-interactive path for an exact fx 0.0.19 or later. Interactive
+// approval stays on the terminal and keeps --json until a structured
+// approval channel exists. Older and unknown builds stay on --json.
+func askArgsFor(req chrome.AskRequest, streamEvents bool) ([]string, error) {
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" {
 		return nil, fmt.Errorf("Enter a prompt")
@@ -138,7 +146,11 @@ func askArgs(req chrome.AskRequest) ([]string, error) {
 		}
 		args = append(args, "--system", system)
 	}
-	args = append(args, "--json")
+	if streamEvents && strings.TrimSpace(req.Access) != "ask" {
+		args = append(args, "--stream-events")
+	} else {
+		args = append(args, "--json")
+	}
 	if strings.HasPrefix(prompt, "-") {
 		args = append(args, "--")
 	}
@@ -364,14 +376,17 @@ const maxAskDiagnosticBytes = 512
 // status, cancellation and process outcome cannot be lost on the way there
 // (A5). Quick Ask no longer decodes stdout on its own.
 type askOutcome struct {
-	result    fxAskResult
-	parsed    bool
-	text      string
-	stderr    string
-	runErr    error
-	decode    error
-	notes     []string
-	truncated bool
+	result        fxAskResult
+	parsed        bool
+	text          string
+	stderr        string
+	runErr        error
+	decode        error
+	notes         []string
+	truncated     bool
+	stream        bool
+	toolProgress  string
+	missingResult bool
 }
 
 // resolveAskOutcome turns a complete fxStreams into an Ask result. A leading
@@ -425,6 +440,12 @@ func (o askOutcome) presentation() (output, meta, problem string) {
 			output = strings.TrimSpace(o.result.Output)
 		}
 		meta = askResultMeta(o.result)
+		if o.toolProgress != "" {
+			if meta != "" {
+				meta += " · "
+			}
+			meta += o.toolProgress
+		}
 		auth, authErr := o.result.authFailure()
 		switch {
 		case authErr != nil:
@@ -443,6 +464,17 @@ func (o askOutcome) presentation() (output, meta, problem string) {
 			problem = "fx ask: " + recoveryLabel(o.result.Recovery.State, o.result.Recovery.Attempt, detail)
 		case strings.TrimSpace(output) == "" && len(o.notes) == 0:
 			problem = "fx returned no assistant output"
+		}
+	case o.stream:
+		meta = askResultMeta(o.result)
+		if o.toolProgress != "" {
+			if meta != "" {
+				meta += " · "
+			}
+			meta += o.toolProgress
+		}
+		if o.missingResult {
+			problem = "fx ask: stream ended without a result."
 		}
 	case strings.TrimSpace(o.text) != "":
 		// The command asked for --json. An arbitrary prefix of a cut-off
@@ -499,6 +531,7 @@ func (c *Coordinator) cancelAsk(s *ProjectWindow) {
 }
 
 func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
+	streamEvents := c.askStreamEvents()
 	if c.quitting() {
 		s.shell.AskBusy = false
 		s.shell.AskAgents = nil
@@ -508,7 +541,7 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 		s.invalidate()
 		return
 	}
-	args, err := askArgs(req)
+	args, err := askArgsFor(req, streamEvents)
 	if err != nil {
 		s.shell.AskBusy = false
 		s.shell.AskProblem = err.Error()
@@ -550,7 +583,7 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 		defer stop()
 		ctx, cancel := context.WithTimeout(scope, wait)
 		defer cancel()
-		streams := managementStreamsProgress(ctx, executable, dir, 2*1024*1024, func(line string) {
+		streams := managementStreamsOutput(ctx, executable, dir, 2*1024*1024, func(line string) {
 			s.dispatch(func() {
 				// A progress line belongs to the request that produced it; a
 				// cancelled run must not paint over the next one.
@@ -560,8 +593,25 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 				s.shell.AskMeta = "fx: " + line
 				s.invalidate()
 			})
+		}, func(line string) {
+			note := askStreamLineProgress(line)
+			if note == "" {
+				return
+			}
+			s.dispatch(func() {
+				if s.shell.AskGeneration != generation {
+					return
+				}
+				s.shell.AskMeta = note
+				s.invalidate()
+			})
 		}, args...)
-		outcome := resolveAskOutcome(streams)
+		var outcome askOutcome
+		if streamEvents && strings.TrimSpace(req.Access) != "ask" {
+			outcome = resolveAskStream(streams, req.NoSave)
+		} else {
+			outcome = resolveAskOutcome(streams)
+		}
 		s.dispatch(func() {
 			if s.shell.AskGeneration != generation {
 				return

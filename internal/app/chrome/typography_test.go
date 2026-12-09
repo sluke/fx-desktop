@@ -111,7 +111,7 @@ func TestProviderChoicesShareOneSize(t *testing.T) {
 	ts.SetDark(false)
 	ts.Frame()
 	var size float32
-	for i, label := range []string{"Default", "vercel", "codex", "grok"} {
+	for i, label := range []string{"Choose in terminal", "vercel", "codex", "grok"} {
 		choice, ok := ts.Find(label)
 		if !ok {
 			t.Fatalf("provider choice %q is missing", label)
