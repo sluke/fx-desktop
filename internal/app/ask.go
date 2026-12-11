@@ -574,6 +574,12 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 		s.invalidate()
 		return
 	}
+	if executable == "" {
+		s.shell.AskBusy = false
+		s.shell.AskProblem = errFxUnavailable.Error()
+		s.invalidate()
+		return
+	}
 	if strings.TrimSpace(req.Access) == "ask" {
 		run := &consoleRun{title: "Quick Ask", command: "fx ask", interactiveFx: true, focusPending: true}
 		_, err := c.startConsoleTerminal(s, run, append([]string{executable}, args...))

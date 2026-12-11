@@ -1054,7 +1054,7 @@ func managementStreamsProgress(ctx context.Context, executable, dir string, limi
 }
 
 // runAskStream executes `fx ask --stream-events`, decoding JSONL frames in a
-// single pass with separate budgets for raw capture, protocol frame size,
+// single pass with separate budgets for stdout bytes, protocol frame size,
 // bounded tool progress, and stderr diagnostics.
 func runAskStream(ctx context.Context, executable, dir string, limit int, stderrProgress, toolProgress func(string), args ...string) fxStreams {
 	return runManagementStreams(ctx, executable, dir, limit, true, stderrProgress, toolProgress, args...)
@@ -1104,7 +1104,7 @@ func runManagementStreams(ctx context.Context, executable, dir string, limit int
 	var askSnap *askStreamSnapshot
 	if askSink != nil {
 		askSnap = askSink.finish()
-		stdoutText, stdoutTruncated = askSink.captured()
+		stdoutTruncated = askSnap.stdoutTruncated
 	} else {
 		stdoutText = strings.TrimSpace(rawStdout.buffer.String())
 		stdoutTruncated = rawStdout.truncated

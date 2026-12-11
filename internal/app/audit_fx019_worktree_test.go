@@ -120,6 +120,9 @@ echo '{"type":"result","final_output":"` + answer + `","exit_code":0}'
 		t.Fatal(err)
 	}
 	streams := runAskStream(t.Context(), path, filepath.Dir(path), 1024, nil, nil)
+	if streams.stdout != "" || !streams.stdoutTruncated {
+		t.Fatalf("streamed stdout was retained or its budget was lost: bytes=%d, truncated=%v", len(streams.stdout), streams.stdoutTruncated)
+	}
 	if streams.err != nil {
 		t.Fatal(streams.err)
 	}

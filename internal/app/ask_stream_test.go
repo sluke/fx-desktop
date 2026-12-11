@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -112,8 +113,9 @@ func TestAskStreamResultAcrossCaptureAndFrameBoundaries(t *testing.T) {
 			for _, part := range []string{frame[:len(prefix)+1], frame[len(prefix)+1 : size-2], frame[size-2:] + "\r", "\n"} {
 				_, _ = sink.Write([]byte(part))
 			}
-			_, truncated := sink.captured()
-			output, _, problem := resolveAskStream(fxStreams{stdoutTruncated: truncated, askStream: sink.finish()}, false).presentation()
+			snapshot := sink.finish()
+			truncated := snapshot.stdoutTruncated
+			output, _, problem := resolveAskStream(fxStreams{stdoutTruncated: truncated, askStream: snapshot}, false).presentation()
 			if !truncated || output != answer || problem != "" {
 				t.Fatalf("capture truncated=%v, answer length=%d (want %d), problem=%q", truncated, len(output), len(answer), problem)
 			}
@@ -192,7 +194,7 @@ exec sleep 30
 			c.runAsk(s, chrome.AskRequest{Prompt: "first"})
 			waitForFx(t, func() bool {
 				loop.drain()
-				return strings.Contains(s.shell.AskMeta, "read running") && strings.Contains(s.shell.AskMeta, "fixture diagnostic")
+				return strings.Contains(s.shell.AskMeta, "read ") && strings.Contains(s.shell.AskMeta, "fixture diagnostic")
 			})
 			c.cancelAsk(s)
 			if restart {
@@ -233,5 +235,148 @@ func BenchmarkAskStreamProgress(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestAskStreamPublishesPendingProgressWhileQuiet(t *testing.T) {
+	notes := make(chan string, 8)
+	sink := newAskStreamSink(1024, maxAskResultFrame, func(note string) { notes <- note })
+	defer sink.finish()
+	_, _ = sink.Write([]byte("{\"type\":\"tool_start\",\"call_id\":\"1\",\"name\":\"first\"}\n"))
+	select {
+	case got := <-notes:
+		if !strings.Contains(got, "first running") {
+			t.Fatalf("unexpected initial progress: %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first tool was never published")
+	}
+	sink.mu.Lock()
+	sink.lastEmit = time.Now()
+	sink.mu.Unlock()
+	_, _ = sink.Write([]byte("{\"type\":\"tool_end\",\"call_id\":\"1\",\"status\":\"completed\"}\n{\"type\":\"tool_start\",\"call_id\":\"2\",\"name\":\"slow\"}\n"))
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case got := <-notes:
+			if strings.Contains(got, "first completed") && strings.Contains(got, "slow running") {
+				return
+			}
+		case <-timer.C:
+			t.Fatal("first completed / slow running was not published while stdout was quiet")
+		}
+	}
+}
+
+func BenchmarkAskStreamLargeAnswer(b *testing.B) {
+	for _, fixture := range []struct {
+		name string
+		n    int
+	}{{"64KiB", 64 << 10}, {"2MiB", 2 << 20}} {
+		frame := []byte("{\"type\":\"unknown\",\"value\":\"" + strings.Repeat("p", (16<<10)-32) + "\"}\n")
+		payload := bytes.Repeat(frame, fixture.n/len(frame)+1)
+		payload = append(payload, []byte("{\"type\":\"result\",\"final_output\":\""+strings.Repeat("a", 192<<10)+"\"}\n")...)
+		b.Run(fixture.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				sink := newAskStreamSink(2<<20, maxAskResultFrame, nil)
+				for start := 0; start < len(payload); start += 32 << 10 {
+					_, _ = sink.Write(payload[start:min(start+(32<<10), len(payload))])
+				}
+				snapshot := sink.finish()
+				if !snapshot.sawResult || len(snapshot.result.FinalOutput) != 192<<10 {
+					b.Fatal("result changed")
+				}
+				if snapshot.stdoutTruncated != (len(payload) > 2<<20) {
+					b.Fatal("stdout truncation state changed")
+				}
+			}
+		})
+	}
+}
+
+func TestAskStreamUnknownEndsKeepEvictedActivityUncertain(t *testing.T) {
+	dec := newAskStreamDecoder()
+	for i := range maxAskTrackedTools {
+		dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_start","call_id":"started-%d","name":"read"}`, i))
+	}
+	want := fmt.Sprintf("%d tools (%d running)", maxAskTrackedTools, maxAskTrackedTools)
+	if got := dec.progressSummary(); !strings.Contains(got, want) {
+		t.Fatalf("expected exact counts at capacity, got %q", got)
+	}
+
+	dec.feedBytes([]byte(`{"type":"tool_start","call_id":"overflow","name":"search"}`))
+	for _, frame := range []string{
+		`{"type":"tool_end","call_id":"end-only","name":"write","status":"completed"}`,
+		`{"type":"tool_end","call_id":"end-only","name":"write","status":"completed"}`,
+		`{"type":"tool_end","call_id":"started-0","name":"read","status":"failed"}`,
+	} {
+		dec.feedBytes([]byte(frame))
+	}
+	got := dec.progressSummary()
+	if dec.activeOrder.Len() != maxAskTrackedTools || len(dec.active) != maxAskTrackedTools ||
+		!strings.HasPrefix(got, "Some tool activity is untracked") || strings.Contains(got, " tools (") ||
+		!strings.Contains(got, "search running") || !strings.Contains(got, "read failed") ||
+		strings.Count(got, "write completed") != 1 {
+		t.Fatalf("unmatched ends changed tracked activity: active=%d, progress=%q", len(dec.active), got)
+	}
+	dec.feedBytes([]byte(`{"type":"tool_end","call_id":"overflow","status":"completed"}`))
+	if len(dec.active) != maxAskTrackedTools-1 || !strings.Contains(dec.progressSummary(), "search completed") {
+		t.Fatalf("a tracked completion was not applied: %q", dec.progressSummary())
+	}
+}
+
+func TestAskStreamFinalProgressDrainsAnInFlightTimer(t *testing.T) {
+	callbacks := make(chan string, 4)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	sink := newAskStreamSink(1024, maxAskResultFrame, func(note string) {
+		if strings.Contains(note, "second running") {
+			close(entered)
+			<-release
+		}
+		callbacks <- note
+	})
+	_, _ = sink.Write([]byte(`{"type":"tool_start","call_id":"1","name":"first"}` + "\n"))
+	sink.mu.Lock()
+	sink.lastEmit = time.Now()
+	sink.mu.Unlock()
+	_, _ = sink.Write([]byte(`{"type":"tool_start","call_id":"2","name":"second"}` + "\n"))
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timer never delivered the second event")
+	}
+	finished := make(chan *askStreamSnapshot, 1)
+	go func() {
+		_, _ = sink.Write([]byte(`{"type":"tool_end","call_id":"2","status":"completed"}` + "\n" +
+			`{"type":"result","final_output":"finished"}` + "\n"))
+		finished <- sink.finish()
+	}()
+	close(release)
+	select {
+	case snapshot := <-finished:
+		if !snapshot.sawResult || !strings.Contains(snapshot.toolProgress, "second completed") {
+			t.Fatalf("missing final state: %+v", snapshot)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("finish did not drain progress")
+	}
+	if len(callbacks) != 3 {
+		t.Fatalf("expected first, timer and final publications, got %d", len(callbacks))
+	}
+	first, timed, final := <-callbacks, <-callbacks, <-callbacks
+	if !strings.Contains(first, "first running") || !strings.Contains(timed, "second running") ||
+		!strings.Contains(final, "second completed") {
+		t.Fatalf("unexpected publication order: %q, %q, %q", first, timed, final)
 	}
 }

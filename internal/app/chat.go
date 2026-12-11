@@ -782,6 +782,7 @@ func (c *chatSession) markMessageDirtyLocked(index int) {
 func (c *chatSession) finishMessagesLocked() {
 	for i := range c.streams {
 		c.messages[i].Text = strings.Clone(c.messages[i].Text)
+		c.messages[i].Done = true
 		c.markMessageDirtyLocked(i)
 	}
 	clear(c.streams)
@@ -888,6 +889,10 @@ func (c *chatSession) start() (*acp.Client, error) {
 		// Close arrived before the process was created: create nothing.
 		c.signalProcessReady()
 		return nil, errChatClosed
+	}
+	if c.executable == "" {
+		c.publishProcess(nil, errFxUnavailable)
+		return nil, errFxUnavailable
 	}
 	client, err := acp.StartWithGlobals(c.ctx, c.executable, c.project, c.globalArgs, c.args, c.event)
 	if hook := c.startedHook; hook != nil {
@@ -1371,6 +1376,11 @@ func (c *chatSession) appendStreamText(index int, text string) {
 	if b == nil {
 		b = &strings.Builder{}
 		b.WriteString(c.messages[index].Text)
+		if c.messages[index].Role == "assistant" {
+			// Recovery can append to the last assistant row from session/load.
+			// Its builder now owns the row until the next turn finishes.
+			c.messages[index].Done = false
+		}
 		if c.streams == nil {
 			c.streams = make(map[int]*strings.Builder)
 		}

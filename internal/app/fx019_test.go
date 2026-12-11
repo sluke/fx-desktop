@@ -364,3 +364,29 @@ func hasTitle(s chatSnapshot, title string) bool {
 	}
 	return false
 }
+
+func TestContinuationReopensReplayedAssistantRow(t *testing.T) {
+	h := newPipeHarness(t, false)
+	update := func(text string) {
+		h.update(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "same-reply",
+			"content": map[string]string{"type": "text", "text": text}})
+	}
+	update("before")
+	awaitChat(t, h.chat, func(s chatSnapshot) bool { return len(s.Messages) == 1 })
+	h.chat.mu.Lock()
+	h.chat.finishMessagesLocked()
+	h.chat.mu.Unlock()
+	go h.chat.continueLoadedTurn(h.chat.client, "s")
+	prompt := h.read("session/prompt")
+	update(" after")
+	during := awaitChat(t, h.chat, func(s chatSnapshot) bool {
+		return len(s.Messages) == 1 && s.Messages[0].Text == "before after"
+	})
+	h.finish(prompt, "end_turn")
+	if during.Messages[0].Done {
+		t.Fatalf("updating replayed row %d was still done during continuation", during.Messages[0].ID)
+	}
+	if final := h.chat.snapshot(); len(final.Messages) != 1 || !final.Messages[0].Done {
+		t.Fatalf("continued row was not finalized: %+v", final.Messages)
+	}
+}

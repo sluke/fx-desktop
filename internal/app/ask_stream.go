@@ -55,11 +55,10 @@ type askStreamDecoder struct {
 	result    fxAskResult
 	sawResult bool
 
-	totalTools     int
-	activeCount    int
-	completedCount int
-	failedCount    int
-	evictedActive  int
+	totalTools           int
+	completedCount       int
+	failedCount          int
+	toolCountsIncomplete bool
 
 	active      map[string]*list.Element
 	activeOrder list.List
@@ -184,12 +183,11 @@ func (d *askStreamDecoder) noteToolStart(ev askStreamEvent) {
 	}
 	entry := askToolEntry{id: id, name: name, state: "running"}
 	d.totalTools++
-	d.activeCount++
 	d.active[id] = d.activeOrder.PushBack(entry)
 	if len(d.active) > maxAskTrackedTools {
 		oldest := d.activeOrder.Remove(d.activeOrder.Front()).(askToolEntry)
 		delete(d.active, oldest.id)
-		d.evictedActive++
+		d.toolCountsIncomplete = true
 	}
 	d.upsertRecent(entry)
 	d.progressDirty = true
@@ -207,7 +205,6 @@ func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
 	if active := d.active[id]; active != nil {
 		entry := d.activeOrder.Remove(active).(askToolEntry)
 		delete(d.active, id)
-		d.activeCount--
 		if name == "" {
 			name = entry.name
 		}
@@ -230,13 +227,7 @@ func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
 			name = prev.name
 		}
 		if prev.state == "running" {
-			// Running entry was evicted from d.active under high cardinality.
-			if d.evictedActive > 0 {
-				d.evictedActive--
-			}
-			if d.activeCount > 0 {
-				d.activeCount--
-			}
+			// The recent row still identifies this call after active eviction.
 			if failed {
 				d.failedCount++
 			} else {
@@ -263,14 +254,9 @@ func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
 	if name == "" {
 		name = askToolName(id)
 	}
-	if d.evictedActive > 0 {
-		d.evictedActive--
-		if d.activeCount > 0 {
-			d.activeCount--
-		}
-	} else {
-		d.totalTools++
-	}
+	// An unmatched end may be a late or duplicate event after eviction.
+	// Keep its individual status without attributing it to an active call.
+	d.totalTools++
 	if failed {
 		d.failedCount++
 	} else {
@@ -330,22 +316,26 @@ func (d *askStreamDecoder) progressSummary() string {
 		return d.cachedProgress
 	}
 
-	fmt.Fprintf(&b, "%d tools (", d.totalTools)
-	wroteCount := false
-	writeCount := func(n int, label string) {
-		if n <= 0 {
-			return
+	if d.toolCountsIncomplete {
+		b.WriteString("Some tool activity is untracked")
+	} else {
+		fmt.Fprintf(&b, "%d tools (", d.totalTools)
+		wroteCount := false
+		writeCount := func(n int, label string) {
+			if n <= 0 {
+				return
+			}
+			if wroteCount {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "%d %s", n, label)
+			wroteCount = true
 		}
-		if wroteCount {
-			b.WriteString(", ")
-		}
-		fmt.Fprintf(&b, "%d %s", n, label)
-		wroteCount = true
+		writeCount(len(d.active), "running")
+		writeCount(d.completedCount, "done")
+		writeCount(d.failedCount, "failed")
+		b.WriteByte(')')
 	}
-	writeCount(d.activeCount, "running")
-	writeCount(d.completedCount, "done")
-	writeCount(d.failedCount, "failed")
-	b.WriteByte(')')
 
 	// Build a bounded list of up to maxAskVisibleTools entries: always include
 	// the newest active tool (if any) so a long-running call is never hidden by
@@ -415,18 +405,18 @@ type askStreamSnapshot struct {
 	partialTail     bool
 	oversizedFrames int
 	oversizedResult bool
+	stdoutTruncated bool
 }
 
 // askStreamSink reads `fx ask --stream-events` stdout as complete JSONL frames.
-// Raw capture, protocol frame size, and throttled UI progress each have their
-// own budget: filling the raw capture never hides a later result frame, and a
+// The stdout byte count, protocol frame size, and throttled UI progress each
+// have their own budget: exceeding the byte budget never hides a result, and a
 // frame larger than frameLimit is drained cleanly instead of growing memory.
 type askStreamSink struct {
 	mu sync.Mutex
 
-	capture      bytes.Buffer
-	captureLimit int
-	truncated    bool
+	stdoutRemaining int
+	stdoutTruncated bool
 
 	frameLimit     int
 	frameBuf       []byte
@@ -439,38 +429,44 @@ type askStreamSink struct {
 	oversizedFrames int
 	oversizedResult bool
 
-	onProgress  func(string)
-	lastEmit    time.Time
-	published   string
-	pendingEmit bool
+	onProgress    func(string)
+	lastEmit      time.Time
+	progressNote  string
+	progressTimer *time.Timer
+	// Serializes delivery from stdout, the timer, and finish. Callbacks run
+	// outside mu and always pick up the latest staged note.
+	progressDeliveryMu sync.Mutex
+	deliveredProgress  string
 }
 
-func newAskStreamSink(captureLimit, frameLimit int, onProgress func(string)) *askStreamSink {
+func newAskStreamSink(stdoutLimit, frameLimit int, onProgress func(string)) *askStreamSink {
 	if frameLimit <= 0 {
 		frameLimit = maxAskResultFrame
 	}
+	if stdoutLimit <= 0 {
+		stdoutLimit = -1
+	}
 	return &askStreamSink{
-		captureLimit: captureLimit,
-		frameLimit:   frameLimit,
-		dec:          newAskStreamDecoder(),
-		onProgress:   onProgress,
+		stdoutRemaining: stdoutLimit,
+		frameLimit:      frameLimit,
+		dec:             newAskStreamDecoder(),
+		onProgress:      onProgress,
 	}
 }
 
 func (s *askStreamSink) Write(p []byte) (int, error) {
 	n := len(p)
 	s.mu.Lock()
-	if s.captureLimit > 0 {
-		room := s.captureLimit - s.capture.Len()
-		captured := p
-		if room < len(p) {
-			s.truncated = true
-			captured = p[:max(0, room)]
+	if s.stdoutRemaining >= 0 {
+		if n > s.stdoutRemaining {
+			s.stdoutRemaining = 0
+			s.stdoutTruncated = true
+		} else {
+			s.stdoutRemaining -= n
 		}
-		_, _ = s.capture.Write(captured)
 	}
 
-	var fireProgress string
+	previousNote := s.progressNote
 	data := p
 	for len(data) > 0 {
 		idx := bytes.IndexByte(data, '\n')
@@ -479,16 +475,14 @@ func (s *askStreamSink) Write(p []byte) (int, error) {
 			break
 		}
 		s.appendFrameBytes(data[:idx])
-		if note := s.completeFrameLocked(true); note != "" {
-			fireProgress = note
-		}
+		s.completeFrameLocked(true)
 		data = data[idx+1:]
 	}
-	onProgress := s.onProgress
+	progressChanged := previousNote != s.progressNote
 	s.mu.Unlock()
 
-	if fireProgress != "" && onProgress != nil {
-		onProgress(fireProgress)
+	if progressChanged {
+		s.deliverProgress()
 	}
 	return n, nil
 }
@@ -527,7 +521,7 @@ func looksLikeResultFrame(prefix []byte) bool {
 
 // completeFrameLocked processes the accumulated frame. endedWithNewline is true
 // for newline-delimited frames and false at EOF.
-func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) string {
+func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) {
 	if s.frameOversized {
 		s.oversizedFrames++
 		if s.frameWasResult {
@@ -536,7 +530,7 @@ func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) string {
 		s.frameOversized = false
 		s.frameWasResult = false
 		s.frameBuf = s.frameBuf[:0]
-		return ""
+		return
 	}
 	frame := bytes.TrimSuffix(s.frameBuf, []byte{'\r'})
 	if len(frame) > s.frameLimit {
@@ -547,7 +541,7 @@ func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) string {
 		}
 		s.frameOversized = false
 		s.frameWasResult = false
-		return ""
+		return
 	}
 	trimmed := bytes.TrimSpace(frame)
 	defer func() {
@@ -559,9 +553,8 @@ func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) string {
 		}
 	}()
 	if len(trimmed) == 0 {
-		return ""
+		return
 	}
-	prevDirty := s.dec.progressDirty
 	sawBefore := s.dec.sawResult
 	if !s.dec.feedBytes(trimmed) {
 		if endedWithNewline {
@@ -569,52 +562,76 @@ func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) string {
 		} else {
 			s.partialTail = true
 		}
-		return ""
+		return
 	}
 	if s.onProgress == nil {
-		return ""
+		return
 	}
-	// Publish immediately on a result frame (so the final tool status reaches
-	// the UI without waiting for process teardown), or on tool state changes
-	// once the throttle interval has elapsed. Never format progress before the
-	// throttle check passes.
 	resultArrived := s.dec.sawResult && !sawBefore
-	toolChanged := s.dec.progressDirty && !prevDirty
-	if toolChanged {
-		s.pendingEmit = true
+	if !resultArrived && !s.dec.progressDirty {
+		return
 	}
-	if !s.pendingEmit && !resultArrived {
-		return ""
+	remaining := time.Until(s.lastEmit.Add(progressInterval))
+	if resultArrived || remaining <= 0 {
+		s.stopProgressTimerLocked()
+		s.stageProgressLocked(s.dec.progressSummary())
+	} else if s.progressTimer == nil {
+		s.scheduleProgressLocked(remaining)
 	}
-	if !resultArrived && !s.lastEmit.IsZero() && time.Since(s.lastEmit) < progressInterval {
-		return ""
+}
+
+func (s *askStreamSink) scheduleProgressLocked(delay time.Duration) {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		if s.progressTimer != timer {
+			s.mu.Unlock()
+			return
+		}
+		s.progressTimer = nil
+		s.stageProgressLocked(s.dec.progressSummary())
+		s.mu.Unlock()
+		s.deliverProgress()
+	})
+	s.progressTimer = timer
+}
+
+func (s *askStreamSink) stopProgressTimerLocked() {
+	if s.progressTimer != nil {
+		s.progressTimer.Stop()
+		s.progressTimer = nil
 	}
-	note := s.dec.progressSummary()
-	s.pendingEmit = false
-	if note == "" || note == s.published {
-		return ""
+}
+
+func (s *askStreamSink) stageProgressLocked(note string) {
+	if note != "" && note != s.progressNote {
+		s.progressNote = note
+		s.lastEmit = time.Now()
 	}
-	s.published = note
-	s.lastEmit = time.Now()
-	return note
+}
+
+func (s *askStreamSink) deliverProgress() {
+	s.progressDeliveryMu.Lock()
+	defer s.progressDeliveryMu.Unlock()
+	s.mu.Lock()
+	note := s.progressNote
+	s.mu.Unlock()
+	if note != "" && note != s.deliveredProgress {
+		s.deliveredProgress = note
+		s.onProgress(note)
+	}
 }
 
 // finish flushes any trailing bytes at EOF, publishes the final tool summary
 // once if anything was held back by throttling, and returns the decoded state.
 func (s *askStreamSink) finish() *askStreamSnapshot {
 	s.mu.Lock()
-	var fireProgress string
 	if s.frameOversized || len(s.frameBuf) > 0 {
-		fireProgress = s.completeFrameLocked(false)
+		s.completeFrameLocked(false)
 	}
+	s.stopProgressTimerLocked()
 	result, saw, progress := s.dec.finish()
-	if s.onProgress != nil && progress != "" && progress != s.published {
-		s.published = progress
-		s.pendingEmit = false
-		s.lastEmit = time.Now()
-		fireProgress = progress
-	}
-	onProgress := s.onProgress
+	s.stageProgressLocked(progress)
 	snap := &askStreamSnapshot{
 		result:          result,
 		sawResult:       saw,
@@ -623,19 +640,14 @@ func (s *askStreamSink) finish() *askStreamSnapshot {
 		partialTail:     s.partialTail,
 		oversizedFrames: s.oversizedFrames,
 		oversizedResult: s.oversizedResult,
+		stdoutTruncated: s.stdoutTruncated,
 	}
 	s.mu.Unlock()
 
-	if fireProgress != "" && onProgress != nil {
-		onProgress(fireProgress)
+	if s.onProgress != nil {
+		s.deliverProgress()
 	}
 	return snap
-}
-
-func (s *askStreamSink) captured() (string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return strings.TrimSpace(s.capture.String()), s.truncated
 }
 
 // resolveAskStream decodes a finished --stream-events capture. When streams
@@ -645,7 +657,7 @@ func (s *askStreamSink) captured() (string, bool) {
 // result. SIGTERM recovery belongs to a run fx actually checkpointed; this
 // decoder does not invent one.
 func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
-	o := askOutcome{text: streams.stdout, stderr: streams.stderr, runErr: streams.err, stream: true}
+	o := askOutcome{stderr: streams.stderr, runErr: streams.err, stream: true}
 	snap := streams.askStream
 	if snap == nil {
 		sink := newAskStreamSink(0, maxAskResultFrame, nil)

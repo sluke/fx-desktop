@@ -473,3 +473,96 @@ func TestRegressionR9_TwoDamagedFxBinariesEndBroken(t *testing.T) {
 		t.Error("the repaired install answered, but fx is still reported broken")
 	}
 }
+
+func TestMissingFxResolvesManagedFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	for _, scenario := range []string{"snapshot", "during probe", "no fallback", "explicit override"} {
+		t.Run(scenario, func(t *testing.T) {
+			home := testutil.IsolateHome(t)
+			pathDir := t.TempDir()
+			t.Setenv("PATH", pathDir)
+			t.Setenv("FX_DESKTOP_FX_PATH", "")
+			onPath := filepath.Join(pathDir, "fx")
+			managed := filepath.Join(home, ".local", "bin", "fx")
+			if scenario == "explicit override" {
+				t.Setenv("FX_DESKTOP_FX_PATH", onPath)
+			}
+			release := onPath + ".release"
+			old := "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 0.0.19; else echo '{}'; fi\n"
+			if scenario == "during probe" {
+				old = `#!/bin/sh
+if [ "$1" = --version ]; then
+  : > "$0.entered"
+  while [ ! -f "$0.release" ]; do /bin/sleep .01; done
+  echo 0.0.19
+else
+  echo '{}'
+fi
+`
+				t.Cleanup(func() { _ = os.WriteFile(release, nil, 0600) })
+			}
+			if err := os.WriteFile(onPath, []byte(old), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if scenario != "no fallback" {
+				if err := os.MkdirAll(filepath.Dir(managed), 0755); err != nil {
+					t.Fatal(err)
+				}
+				script := `#!/bin/sh
+case "$1" in
+  --version) echo 0.0.18 ;;
+  ask) printf '%s\n' "$@" > "$0.args"; echo '{"output":"answered"}' ;;
+  *) echo '{}' ;;
+esac
+`
+				if err := os.WriteFile(managed, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := NewCoordinator()
+			c.refreshFx()
+			waitForFx(t, func() bool {
+				if scenario == "during probe" {
+					_, err := os.Stat(onPath + ".entered")
+					return err == nil
+				}
+				return c.fxVersionSnapshot() == "fx v0.0.19"
+			})
+			if err := os.Remove(onPath); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "during probe" {
+				if err := os.WriteFile(release, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else if got := c.fxTargetSnapshot(); got.path != "" || got.askStreamEvents() {
+				t.Fatalf("removed executable was offered: %+v", got)
+			}
+
+			loop := &manualLoop{}
+			s := &ProjectWindow{coord: c, project: home, shell: chrome.DefaultShell(), loop: loop.dispatch}
+			if scenario == "no fallback" || scenario == "explicit override" {
+				waitForFx(t, func() bool { return c.fxPathSnapshot() == "" })
+				c.runAsk(s, chrome.AskRequest{Prompt: "fixture"})
+				if got := s.shell.AskProblem; got != errFxUnavailable.Error() || c.fxBrokenSnapshot() {
+					t.Fatalf("missing executable state: problem=%q, broken=%v", got, c.fxBrokenSnapshot())
+				}
+				return
+			}
+			waitForFx(t, func() bool {
+				target := c.fxTargetSnapshot()
+				return target.path == managed && target.version == "fx v0.0.18"
+			})
+			c.runAsk(s, chrome.AskRequest{Prompt: "fixture"})
+			waitForFx(t, func() bool { loop.drain(); return !s.shell.AskBusy })
+			argv, err := os.ReadFile(managed + ".args")
+			if err != nil || !containsArg(strings.Fields(string(argv)), "--json") ||
+				containsArg(strings.Fields(string(argv)), "--stream-events") ||
+				s.shell.AskOutput != "answered" || s.shell.AskProblem != "" {
+				t.Fatalf("fallback Ask: argv=%q, err=%v, output=%q, problem=%q", argv, err, s.shell.AskOutput, s.shell.AskProblem)
+			}
+		})
+	}
+}

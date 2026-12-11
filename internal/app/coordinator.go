@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -419,22 +420,26 @@ func (c *Coordinator) refreshFx() {
 	generation := c.fxGeneration
 	if err != nil {
 		c.fxPath = ""
-		c.fxVersion = ""
-		c.fxIdentity = fxbin.Identity{}
-		c.fxFileInfo = nil
+		c.clearFxIdentityLocked()
 		c.mu.Unlock()
 		return
 	}
 	sameFile := c.fxPath == path && statErr == nil && c.fxFileInfo != nil && sameExecutable(c.fxFileInfo, currentInfo)
 	if !sameFile {
-		c.fxVersion = ""
-		c.fxIdentity = fxbin.Identity{}
-		c.fxFileInfo = nil
+		c.clearFxIdentityLocked()
 	}
 	c.fxPath = path
 	c.mu.Unlock()
 	c.startFxVersionProbe(path, generation)
 }
+
+func (c *Coordinator) clearFxIdentityLocked() {
+	c.fxVersion = ""
+	c.fxIdentity = fxbin.Identity{}
+	c.fxFileInfo = nil
+}
+
+var errFxUnavailable = errors.New("fx is unavailable. Try again after the executable is found or installed.")
 
 func (c *Coordinator) startFxVersionProbe(path string, generation uint64) {
 	go func() {
@@ -442,6 +447,59 @@ func (c *Coordinator) startFxVersionProbe(path string, generation uint64) {
 			mygo.App.WhenReady(c.invalidateFxWindows)
 		}
 	}()
+}
+
+// A vanished file invalidates the path itself. Withdraw it before resolving a
+// new one so commands cannot keep selecting the missing executable. A refresh
+// or install that wins the next generation owns the new target.
+func (c *Coordinator) recoverMissingFx(path string, generation uint64) {
+	c.mu.Lock()
+	if c.fxGeneration != generation || c.fxPath != path {
+		c.mu.Unlock()
+		return
+	}
+	c.fxGeneration++
+	generation = c.fxGeneration
+	c.fxPath = ""
+	c.clearFxIdentityLocked()
+	c.fxBroken = false
+	c.fxAuth = FxAuth{}
+	c.mu.Unlock()
+
+	go func() {
+		c.pruneReplacedUnrunnable()
+		avoid := c.fxUnrunnableList()
+		next, err := fxbin.ResolvePathAvoiding(avoid...)
+		if err != nil || containsString(avoid, next) {
+			// A failed candidate is not a fallback. Setup remains available.
+			c.showFxSetupIfMissing(generation)
+			return
+		}
+		info, err := os.Stat(next)
+		if err != nil || info.IsDir() {
+			c.showFxSetupIfMissing(generation)
+			return
+		}
+		c.mu.Lock()
+		if c.fxGeneration != generation || c.fxPath != "" {
+			c.mu.Unlock()
+			return
+		}
+		c.fxPath = next
+		c.mu.Unlock()
+		c.startFxVersionProbe(next, generation)
+	}()
+}
+
+func (c *Coordinator) showFxSetupIfMissing(generation uint64) {
+	mygo.App.WhenReady(func() {
+		if c.quitting() || !c.fxProbeCurrent("", generation) {
+			return
+		}
+		c.invalidateFxWindows()
+		c.closeStartupWindows()
+		c.showWelcome()
+	})
 }
 
 // pruneReplacedUnrunnable drops any previously unrunnable path whose on-disk
@@ -487,10 +545,18 @@ func (c *Coordinator) refreshFxVersion(path string, generation uint64) bool {
 
 func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, attempt int) bool {
 	before, beforeErr := os.Stat(path)
+	if missingFxFile(before, beforeErr) {
+		c.recoverMissingFx(path, generation)
+		return false
+	}
 	raw, err := fxbin.Version(path)
 	if err != nil {
 		log.Printf("fx version: %v", err)
 		after, statErr := os.Stat(path)
+		if missingFxFile(after, statErr) {
+			c.recoverMissingFx(path, generation)
+			return false
+		}
 		if beforeErr != nil || statErr != nil || !sameExecutable(before, after) {
 			// The binary at path changed while this probe was running. Do not
 			// let the old file's failure poison the replacement; retry a bounded
@@ -531,15 +597,17 @@ func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, at
 				retry = true
 			} else {
 				c.fxPath = ""
-				c.fxVersion = ""
-				c.fxIdentity = fxbin.Identity{}
-				c.fxFileInfo = nil
+				c.clearFxIdentityLocked()
 				c.fxBroken = true
 			}
 		}
 		c.mu.Unlock()
 		if retry {
-			mygo.App.WhenReady(c.refreshFx)
+			mygo.App.WhenReady(func() {
+				if c.fxProbeCurrent(path, generation) {
+					c.refreshFx()
+				}
+			})
 			return false
 		}
 		if !stale {
@@ -547,11 +615,7 @@ func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, at
 			// CLI, so a broken one has to bring it up. The picker is
 			// dismissed: it lists projects that cannot be opened while
 			// fx is unusable.
-			mygo.App.WhenReady(func() {
-				c.invalidateFxWindows()
-				c.closeStartupWindows()
-				c.showWelcome()
-			})
+			c.showFxSetupIfMissing(generation)
 		}
 		return false
 	}
@@ -560,6 +624,10 @@ func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, at
 	// fx said without every session re-asking.
 	auth := readFxAuth(path, "")
 	after, statErr := os.Stat(path)
+	if missingFxFile(after, statErr) {
+		c.recoverMissingFx(path, generation)
+		return false
+	}
 	if beforeErr != nil || statErr != nil || !sameExecutable(before, after) {
 		// The version text and the file stamp are not one generation.
 		// Leave the last consistent identity in place and retry a bounded
@@ -587,6 +655,10 @@ func (c *Coordinator) refreshFxVersionAttempt(path string, generation uint64, at
 	return true
 }
 
+func missingFxFile(info os.FileInfo, err error) bool {
+	return errors.Is(err, os.ErrNotExist) || (err == nil && info.IsDir())
+}
+
 func (c *Coordinator) fxProbeCurrent(path string, generation uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -608,12 +680,9 @@ func (c *Coordinator) invalidateFxWindows() {
 	}
 }
 
-// fxPathSnapshot is the goroutine-safe read that session refreshes use;
-// refreshFx is the app-loop writer.
+// Path-only callers share the same file validation as capability-aware ones.
 func (c *Coordinator) fxPathSnapshot() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.fxPath
+	return c.fxTargetSnapshot().path
 }
 
 // fxBrokenSnapshot reports that the resolved fx exists but cannot run.
@@ -768,21 +837,25 @@ func (c *Coordinator) fxTargetSnapshot() fxTarget {
 		identity: c.fxIdentity,
 		fileInfo: c.fxFileInfo,
 	}
+	generation := c.fxGeneration
 	c.mu.Unlock()
 	if target.path != "" && target.fileInfo != nil {
-		if info, err := os.Stat(target.path); err != nil || !sameExecutable(target.fileInfo, info) {
-			var generation uint64
+		info, err := os.Stat(target.path)
+		if missingFxFile(info, err) {
+			c.recoverMissingFx(target.path, generation)
+			return fxTarget{}
+		}
+		if err != nil || !sameExecutable(target.fileInfo, info) {
+			var nextGeneration uint64
 			c.mu.Lock()
-			if c.fxPath == target.path && sameExecutable(c.fxFileInfo, target.fileInfo) {
-				c.fxVersion = ""
-				c.fxIdentity = fxbin.Identity{}
-				c.fxFileInfo = nil
+			if c.fxGeneration == generation && c.fxPath == target.path && sameExecutable(c.fxFileInfo, target.fileInfo) {
+				c.clearFxIdentityLocked()
 				c.fxGeneration++
-				generation = c.fxGeneration
+				nextGeneration = c.fxGeneration
 			}
 			c.mu.Unlock()
-			if generation != 0 {
-				c.startFxVersionProbe(target.path, generation)
+			if nextGeneration != 0 {
+				c.startFxVersionProbe(target.path, nextGeneration)
 			}
 			target.version = ""
 			target.identity = fxbin.Identity{}
