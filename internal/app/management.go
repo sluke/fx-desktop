@@ -1027,6 +1027,7 @@ const maxToolsTextBytes = 64 << 10
 // each with its own truncation flag, and the exit/cancel/timeout outcome is
 // explicit rather than inferred from an empty string (A4).
 type fxStreams struct {
+	op              string
 	stdout, stderr  string
 	stdoutTruncated bool
 	stderrTruncated bool
@@ -1034,12 +1035,99 @@ type fxStreams struct {
 	// something else still held the pipe. The captured bytes are a prefix.
 	incomplete bool
 	exitCode   int
+	exited     bool
+	exitStatus string
+	startErr   error
 	canceled   bool
 	timedOut   bool
 	err        error
 	// askStream holds the single-pass decoded state for `fx ask --stream-events`
 	// when stdout was consumed by askStreamSink. Nil for generic commands.
 	askStream *askStreamSnapshot
+}
+
+// fxCommandOp extracts a safe operation label ("fx <subcommand>") from argv
+// without echoing user prompts, system prompts, config values, or file paths.
+// Global options that fx accepts before its subcommand are skipped.
+func fxCommandOp(args []string) string {
+	sub := ""
+	subIdx := -1
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch arg {
+		case "--context-limit", "--add-dir", "--profile", "--project", "--cwd", "--config", "-C":
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		sub = arg
+		subIdx = i
+		break
+	}
+	if sub == "" {
+		return "fx"
+	}
+	if subIdx+1 < len(args) && isKnownFxSubAction(sub, args[subIdx+1]) {
+		return "fx " + sub + " " + args[subIdx+1]
+	}
+	return "fx " + sub
+}
+
+func isKnownFxSubAction(sub, next string) bool {
+	switch sub {
+	case "mcp":
+		switch next {
+		case "list", "show", "add", "remove", "approve", "reject", "login", "logout":
+			return true
+		}
+	case "config":
+		switch next {
+		case "list", "get", "set", "unset", "schema":
+			return true
+		}
+	case "slack":
+		switch next {
+		case "status", "install", "refresh":
+			return true
+		}
+	case "workspace":
+		switch next {
+		case "add", "remove", "list":
+			return true
+		}
+	case "sessions":
+		return next == "convert"
+	case "session":
+		return next == "recover" || next == "delete"
+	case "profile":
+		switch next {
+		case "list", "show", "use", "create", "delete":
+			return true
+		}
+	case "skills":
+		switch next {
+		case "list", "show", "install", "remove":
+			return true
+		}
+	}
+	return false
+}
+
+func boundedProblemText(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	text = strings.ToValidUTF8(text, "")
+	if len(text) <= maxProblemTextBytes {
+		return text
+	}
+	return strings.TrimSpace(boundUTF8(text, maxProblemTextBytes)) + "…"
 }
 
 func managementStreams(ctx context.Context, executable, dir string, limit int, args ...string) fxStreams {
@@ -1109,7 +1197,9 @@ func runManagementStreams(ctx context.Context, executable, dir string, limit int
 		stdoutText = strings.TrimSpace(rawStdout.buffer.String())
 		stdoutTruncated = rawStdout.truncated
 	}
+	op := fxCommandOp(args)
 	streams := fxStreams{
+		op:              op,
 		stdout:          stdoutText,
 		stderr:          strings.TrimSpace(stderr.buffer.String()),
 		stdoutTruncated: stdoutTruncated,
@@ -1121,12 +1211,20 @@ func runManagementStreams(ctx context.Context, executable, dir string, limit int
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			streams.exitCode = exitErr.ExitCode()
+			streams.exited = true
+			streams.exitStatus = exitErr.Error()
 		}
 		streams.canceled = errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled
 		streams.timedOut = errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded
-		streams.err = fmt.Errorf("fx %s: %w", strings.Join(args, " "), err)
-		if streams.stderr != "" {
-			streams.err = fmt.Errorf("%w: %s", streams.err, streams.stderr)
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = errors.Join(err, ctxErr)
+		}
+		if cmd.Process == nil && !streams.exited && !streams.canceled && !streams.timedOut {
+			streams.startErr = err
+		}
+		streams.err = fmt.Errorf("%s: %w", op, err)
+		if diag := boundedProblemText(streams.stderr); diag != "" {
+			streams.err = fmt.Errorf("%w: %s", streams.err, diag)
 		}
 		if streams.stderrTruncated {
 			streams.err = fmt.Errorf("%w [stderr truncated]", streams.err)
@@ -1146,7 +1244,11 @@ func managementReadLimit(ctx context.Context, executable, dir string, limit int,
 		// A cut-off JSON document is not a smaller result. Report the cap
 		// here, where the caller cannot mistake the prefix for the whole
 		// answer (A4).
-		return streams.stdout, fmt.Errorf("fx %s: %w %d KiB", strings.Join(args, " "), errOutputTooLarge, limit/1024)
+		op := streams.op
+		if op == "" {
+			op = fxCommandOp(args)
+		}
+		return streams.stdout, fmt.Errorf("%s: %w %d KiB", op, errOutputTooLarge, limit/1024)
 	}
 	var formatted bytes.Buffer
 	if json.Indent(&formatted, []byte(streams.stdout), "", "  ") == nil {

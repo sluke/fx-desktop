@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"fx-desktop/internal/acp"
 	"fx-desktop/internal/brand"
@@ -50,8 +51,16 @@ type promptDelivery struct {
 	requestID    string
 	text         string
 	remoteID     string
+	matchedReqID string
 	matchedBytes int
-	echoComplete bool
+	// matchedNoID records an exact full-text echo that arrived without a
+	// messageId or steering requestId; without a correlation ID, further chunks
+	// cannot be attributed to this delivery.
+	matchedNoID bool
+	// divergedReqID records that chunks carrying this delivery's exact steering
+	// requestId already diverged from text, so later chunks with the same
+	// requestId cannot re-bind this delivery.
+	divergedReqID bool
 }
 
 // queuedPrompt is one message waiting for the running turn to end. The text
@@ -1563,6 +1572,24 @@ func (c *chatSession) event(p acp.Packet) {
 		return
 	}
 	u := params.Update
+	var preParsedTool bool
+	var preToolText string
+	var preToolDiff *conversation.DiffInfo
+	if (u.Kind == "tool_call" || u.Kind == "tool_call_update") && !u.Meta.Fx.Tool.Internal && len(u.Content) > 0 && (u.Kind == "tool_call" || u.ToolID != "") {
+		// Decode tool content and compute diffs outside c.mu so large tool
+		// payloads cannot stall frame snapshots or Close.
+		c.mu.Lock()
+		closedOrWrong := c.closed || (c.sessionID != "" && params.SessionID != c.sessionID)
+		_, hiddenTool := c.byID["hidden-tool:"+u.ToolID]
+		c.mu.Unlock()
+		if closedOrWrong {
+			return
+		}
+		if u.Kind == "tool_call" || !hiddenTool {
+			preToolText, preToolDiff = toolContent(u.Content)
+			preParsedTool = true
+		}
+	}
 	c.mu.Lock()
 	if c.closed || (c.sessionID != "" && params.SessionID != c.sessionID) {
 		c.mu.Unlock()
@@ -1605,6 +1632,13 @@ func (c *chatSession) event(p acp.Packet) {
 			return
 		}
 		if u.Kind == "user_message_chunk" {
+			if content.Text == "" {
+				if !recoveryChanged {
+					c.mu.Unlock()
+					return
+				}
+				break
+			}
 			isSteer, steerReqID := parseSteeringMeta(u.Meta.Fx.Steering)
 			handled, priorPrefix := c.matchUserEchoLocked(u.MessageID, isSteer, steerReqID, content.Text)
 			if handled {
@@ -1617,6 +1651,8 @@ func (c *chatSession) event(p acp.Packet) {
 			key := ""
 			if u.MessageID != "" {
 				key = "user:" + u.MessageID
+			} else if isSteer && steerReqID != "" {
+				key = "user-steer:" + steerReqID
 			}
 			var index int
 			var ok bool
@@ -1691,7 +1727,13 @@ func (c *chatSession) event(p acp.Packet) {
 			}
 		}
 		if len(u.Content) > 0 {
-			text, diff := toolContent(u.Content)
+			var text string
+			var diff *conversation.DiffInfo
+			if preParsedTool {
+				text, diff = preToolText, preToolDiff
+			} else {
+				text, diff = toolContent(u.Content)
+			}
 			if m.Shell != nil {
 				if facts, shown, ok := shellResult(text); ok {
 					// The envelope is fx's bookkeeping, not the payload:
@@ -1783,6 +1825,123 @@ func (c *chatSession) event(p acp.Packet) {
 	}
 	c.invalidate()
 }
+const (
+	maxToolContentTextBytes = 128 * 1024
+	toolContentTruncSuffix  = "\n… Output truncated"
+)
+
+// toolTextAccumulator computes truncateText(strings.TrimSpace(joined), limit)
+// across tool content blocks without copying megabytes of text past the
+// truncation window into an unbounded builder.
+type toolTextAccumulator struct {
+	limit         int
+	started       bool
+	truncated     bool
+	buf           []byte
+	logicalLen    int
+	lastNonSpace  int
+	single        string
+	singleBacking int
+}
+
+func (a *toolTextAccumulator) addBlock(text string) {
+	if a.truncated {
+		return
+	}
+	if !a.started {
+		trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
+		if trimmed == "" {
+			// Leading whitespace and the inter-block '\n' are all trimmed away.
+			return
+		}
+		a.started = true
+		if len(trimmed) <= a.limit {
+			a.single = trimmed
+			a.singleBacking = len(text)
+			a.logicalLen = len(trimmed) + 1
+			a.lastNonSpace = len(strings.TrimRightFunc(trimmed, unicode.IsSpace))
+			return
+		}
+		a.appendChunk(trimmed)
+		a.appendChunk("\n")
+		return
+	}
+	if a.single != "" {
+		a.materializeSingle(len(text))
+	}
+	a.appendChunk(text)
+	a.appendChunk("\n")
+}
+
+func (a *toolTextAccumulator) materializeSingle(nextLen int) {
+	wantCap := min(a.limit+1, len(a.single)+1+nextLen+1)
+	a.buf = make([]byte, 0, wantCap)
+	a.buf = append(a.buf, a.single...)
+	a.buf = append(a.buf, '\n')
+	a.single = ""
+	a.singleBacking = 0
+}
+
+func (a *toolTextAccumulator) appendChunk(s string) {
+	if a.truncated || len(s) == 0 {
+		return
+	}
+	maxBuf := a.limit + 1
+	if len(a.buf) < maxBuf {
+		take := min(maxBuf-len(a.buf), len(s))
+		if cap(a.buf)-len(a.buf) < take {
+			nextCap := max(cap(a.buf)*2, len(a.buf)+take)
+			if nextCap > maxBuf {
+				nextCap = maxBuf
+			}
+			grown := make([]byte, len(a.buf), nextCap)
+			copy(grown, a.buf)
+			a.buf = grown
+		}
+		a.buf = append(a.buf, s[:take]...)
+	}
+	trimmed := strings.TrimRightFunc(s, unicode.IsSpace)
+	if len(trimmed) > 0 {
+		if a.logicalLen > a.limit || len(trimmed) > a.limit-a.logicalLen {
+			a.truncated = true
+		} else {
+			a.lastNonSpace = a.logicalLen + len(trimmed)
+		}
+	}
+	if a.logicalLen <= a.limit {
+		if len(s) > a.limit-a.logicalLen {
+			a.logicalLen = a.limit + 1
+		} else {
+			a.logicalLen += len(s)
+		}
+	}
+}
+
+func (a *toolTextAccumulator) finish() string {
+	if !a.started {
+		return ""
+	}
+	if a.single != "" {
+		res := a.single[:a.lastNonSpace]
+		if a.singleBacking-len(res) > 4096 {
+			return strings.Clone(res)
+		}
+		return res
+	}
+	if !a.truncated {
+		return string(a.buf[:a.lastNonSpace])
+	}
+	cut := a.limit
+	for cut > 0 && (a.buf[cut]&0xc0) == 0x80 {
+		cut--
+	}
+	var out strings.Builder
+	out.Grow(cut + len(toolContentTruncSuffix))
+	out.Write(a.buf[:cut])
+	out.WriteString(toolContentTruncSuffix)
+	return out.String()
+}
+
 func toolContent(raw json.RawMessage) (string, *conversation.DiffInfo) {
 	var blocks []struct {
 		Type                   string                      `json:"type"`
@@ -1792,14 +1951,15 @@ func toolContent(raw json.RawMessage) (string, *conversation.DiffInfo) {
 	if json.Unmarshal(raw, &blocks) != nil {
 		return "", nil
 	}
-	var out strings.Builder
+	acc := toolTextAccumulator{limit: maxToolContentTextBytes}
 	var diff *conversation.DiffInfo
 	diffBlocks := 0
+	sectionPath := ""
+	budgetFull := false
 	for _, b := range blocks {
 		switch {
 		case b.Type == "content" && b.Content.Type == "text":
-			out.WriteString(b.Content.Text)
-			out.WriteByte('\n')
+			acc.addBlock(b.Content.Text)
 		case b.Type == "diff":
 			// A single edit before this flattened to "path\nnewText",
 			// which threw away the old text and left the user comparing
@@ -1809,10 +1969,7 @@ func toolContent(raw json.RawMessage) (string, *conversation.DiffInfo) {
 				diff = &conversation.DiffInfo{}
 			}
 			diffBlocks++
-			if diff.Path == "" {
-				diff.Path = b.Path
-			}
-			if diffBlocks > 8 || len(diff.Lines) >= workspace.MaxDiffLines {
+			if diffBlocks > 8 || budgetFull || len(diff.Lines) >= workspace.MaxDiffLines {
 				diff.Truncated = true
 				continue
 			}
@@ -1823,19 +1980,38 @@ func toolContent(raw json.RawMessage) (string, *conversation.DiffInfo) {
 			if part.ComparisonSkipped {
 				diff.ComparisonSkipped = true
 			}
-			room := workspace.MaxDiffLines - len(diff.Lines)
-			lines := part.Lines
-			if b.Path != "" && b.Path != diff.Path && room > 0 {
-				lines = append([]workspace.DiffLine{{Kind: workspace.DiffContext, Text: b.Path}}, lines...)
+			if len(part.Lines) == 0 {
+				if diff.Path == "" && b.Path != "" {
+					diff.Path = b.Path
+				}
+				continue
 			}
+			room := workspace.MaxDiffLines - len(diff.Lines)
+			needMarker := len(diff.Lines) > 0 && b.Path != "" && b.Path != sectionPath
+			if needMarker && room < 2 {
+				// One remaining slot cannot hold both a path marker and a diff line.
+				diff.Truncated = true
+				budgetFull = true
+				continue
+			}
+			if diff.Path == "" && b.Path != "" {
+				diff.Path = b.Path
+			}
+			if needMarker {
+				diff.Lines = append(diff.Lines, workspace.DiffLine{Kind: workspace.DiffContext, Text: b.Path})
+				room--
+			}
+			lines := part.Lines
 			if len(lines) > room {
 				lines = lines[:room]
 				diff.Truncated = true
+				budgetFull = true
 			}
 			diff.Lines = append(diff.Lines, lines...)
+			sectionPath = b.Path
 		}
 	}
-	return truncateText(strings.TrimSpace(out.String()), 128*1024), diff
+	return acc.finish(), diff
 }
 func truncateText(s string, limit int) string {
 	if len(s) <= limit {
@@ -2488,16 +2664,32 @@ func parseSteeringRequestID(raw json.RawMessage) string {
 // later chunk diverges, the binding is released and the already-matched prefix
 // is returned so the caller appends the full remote row without losing bytes.
 func (c *chatSession) matchUserEchoLocked(messageID string, isSteer bool, steerReqID, text string) (handled bool, priorPrefix string) {
+	if messageID != "" {
+		if _, exists := c.byID["user:"+messageID]; exists {
+			return false, ""
+		}
+	} else if isSteer && steerReqID != "" {
+		if _, exists := c.byID["user-steer:"+steerReqID]; exists {
+			return false, ""
+		}
+	}
 	if isSteer {
 		if steerReqID != "" {
 			for _, d := range c.activeSteers {
 				if d.turnGen == c.turnGen && d.requestID == steerReqID {
-					return c.consumeDeliveryEchoLocked(d, messageID, true, text)
+					return c.consumeDeliveryEchoLocked(d, messageID, steerReqID, text)
 				}
 			}
 			for _, d := range c.activeSteers {
-				if d.turnGen == c.turnGen && d.requestID == "" {
-					if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, true, text); matched || prior != "" {
+				if d.turnGen == c.turnGen && d.requestID == "" && !d.matchedNoID && !d.divergedReqID {
+					if d.matchedReqID == steerReqID {
+						return c.consumeDeliveryEchoLocked(d, messageID, steerReqID, text)
+					}
+				}
+			}
+			for _, d := range c.activeSteers {
+				if d.turnGen == c.turnGen && d.requestID == "" && !d.matchedNoID && !d.divergedReqID && d.remoteID == "" && d.matchedReqID == "" && d.matchedBytes == 0 {
+					if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, steerReqID, text); matched || prior != "" {
 						return matched, prior
 					}
 				}
@@ -2507,13 +2699,13 @@ func (c *chatSession) matchUserEchoLocked(messageID string, isSteer bool, steerR
 		if messageID != "" {
 			for _, d := range c.activeSteers {
 				if d.turnGen == c.turnGen && d.remoteID == messageID {
-					return c.consumeDeliveryEchoLocked(d, messageID, false, text)
+					return c.consumeDeliveryEchoLocked(d, messageID, "", text)
 				}
 			}
 		}
 		for _, d := range c.activeSteers {
-			if d.turnGen == c.turnGen && d.remoteID == "" && !d.echoComplete {
-				if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, false, text); matched || prior != "" {
+			if d.turnGen == c.turnGen && d.remoteID == "" && !d.matchedNoID && d.matchedBytes == 0 {
+				if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, "", text); matched || prior != "" {
 					return matched, prior
 				}
 			}
@@ -2523,27 +2715,24 @@ func (c *chatSession) matchUserEchoLocked(messageID string, isSteer bool, steerR
 
 	if messageID != "" {
 		if d := c.activeDelivery; d != nil && d.turnGen == c.turnGen && d.remoteID == messageID {
-			return c.consumeDeliveryEchoLocked(d, messageID, false, text)
+			return c.consumeDeliveryEchoLocked(d, messageID, "", text)
 		}
 		for _, d := range c.activeSteers {
 			if d.turnGen == c.turnGen && d.remoteID == messageID {
-				return c.consumeDeliveryEchoLocked(d, messageID, false, text)
+				return c.consumeDeliveryEchoLocked(d, messageID, "", text)
 			}
-		}
-		if _, exists := c.byID["user:"+messageID]; exists {
-			return false, ""
 		}
 	}
 
-	if d := c.activeDelivery; d != nil && d.turnGen == c.turnGen && d.remoteID == "" && !d.echoComplete {
-		if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, false, text); matched || prior != "" {
+	if d := c.activeDelivery; d != nil && d.turnGen == c.turnGen && d.remoteID == "" && !d.matchedNoID && d.matchedBytes == 0 {
+		if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, "", text); matched || prior != "" {
 			return matched, prior
 		}
 	}
 
 	for _, d := range c.activeSteers {
-		if d.turnGen == c.turnGen && d.remoteID == "" && !d.echoComplete {
-			if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, false, text); matched || prior != "" {
+		if d.turnGen == c.turnGen && d.remoteID == "" && !d.matchedNoID && d.matchedBytes == 0 {
+			if matched, prior := c.consumeDeliveryEchoLocked(d, messageID, "", text); matched || prior != "" {
 				return matched, prior
 			}
 		}
@@ -2551,39 +2740,46 @@ func (c *chatSession) matchUserEchoLocked(messageID string, isSteer bool, steerR
 	return false, ""
 }
 
-func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID string, strongReqID bool, text string) (handled bool, priorPrefix string) {
-	if d == nil {
+func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID, steerReqID, text string) (handled bool, priorPrefix string) {
+	if d == nil || text == "" {
 		return false, ""
 	}
 	idx := c.resolveMessageLocked(d.ref)
 	if idx < 0 || c.messages[idx].Role != "user" {
 		return false, ""
 	}
-	if (d.remoteID != "" && messageID != "" && d.remoteID == messageID) || (strongReqID && d.matchedBytes > 0) {
-		if d.echoComplete {
-			return true, ""
-		}
-		if text == "" {
-			return true, ""
-		}
+	strongReqID := steerReqID != ""
+	if strongReqID && d.divergedReqID {
+		return false, ""
+	}
+	bound := (d.remoteID != "" && messageID != "" && d.remoteID == messageID) ||
+		(strongReqID && d.matchedBytes > 0 && (d.requestID == steerReqID || d.matchedReqID == steerReqID))
+	if bound {
+		// Reaching len(d.text) does not prove the remote message has ended:
+		// ACP user_message_chunk frames have no end-of-message delimiter, so
+		// any further non-empty chunk for the same remote message proves the
+		// remote text extends past d.text and must restore the prefix once.
 		remaining := d.text[d.matchedBytes:]
 		if strings.HasPrefix(remaining, text) {
 			if d.remoteID == "" && messageID != "" {
 				d.remoteID = messageID
 			}
-			d.matchedBytes += len(text)
-			if d.matchedBytes == len(d.text) {
-				d.echoComplete = true
+			if d.matchedReqID == "" && steerReqID != "" {
+				d.matchedReqID = steerReqID
 			}
+			d.matchedBytes += len(text)
 			return true, ""
 		}
 		prior := d.text[:d.matchedBytes]
 		d.remoteID = ""
+		d.matchedReqID = ""
 		d.matchedBytes = 0
-		d.echoComplete = false
+		if strongReqID && d.requestID == steerReqID {
+			d.divergedReqID = true
+		}
 		return false, prior
 	}
-	if d.echoComplete || d.remoteID != "" || text == "" {
+	if d.matchedNoID || d.remoteID != "" || d.matchedBytes > 0 {
 		return false, ""
 	}
 	// A remote messageId or matching steering requestId provides enough identity
@@ -2592,17 +2788,15 @@ func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID str
 	if messageID != "" || strongReqID {
 		if strings.HasPrefix(d.text, text) {
 			d.remoteID = messageID
+			d.matchedReqID = steerReqID
 			d.matchedBytes = len(text)
-			if d.matchedBytes == len(d.text) {
-				d.echoComplete = true
-			}
 			return true, ""
 		}
 		return false, ""
 	}
-	if d.matchedBytes == 0 && text == d.text {
+	if text == d.text {
 		d.matchedBytes = len(text)
-		d.echoComplete = true
+		d.matchedNoID = true
 		return true, ""
 	}
 	return false, ""

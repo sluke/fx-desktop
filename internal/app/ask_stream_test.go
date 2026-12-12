@@ -380,3 +380,131 @@ func TestAskStreamFinalProgressDrainsAnInFlightTimer(t *testing.T) {
 		t.Fatalf("unexpected publication order: %q, %q, %q", first, timed, final)
 	}
 }
+
+func TestAskStreamRepeatedTerminalFramesRemainIdempotentPastDisplayWindow(t *testing.T) {
+	// 4 calls (exact display window) and 5 calls (pushes call 0 out of recent):
+	// repeated terminal frames must never inflate tool counts.
+	for _, total := range []int{maxAskVisibleTools, maxAskVisibleTools + 1} {
+		t.Run(fmt.Sprintf("%d_calls", total), func(t *testing.T) {
+			dec := newAskStreamDecoder()
+			for i := range total {
+				dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_start","call_id":"call-%d","name":"read"}`, i))
+				dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_end","call_id":"call-%d","name":"read","status":"done"}`, i))
+			}
+			// Repeat terminal frame for the oldest call (outside recent when total > 4).
+			dec.feedBytes([]byte(`{"type":"tool_end","call_id":"call-0","name":"read","status":"done"}`))
+			got := dec.progressSummary()
+			if total <= maxAskVisibleTools {
+				if strings.Count(got, "read done") != total {
+					t.Fatalf("expected %d read done entries, got %q", total, got)
+				}
+			} else {
+				want := fmt.Sprintf("%d tools (%d done)", total, total)
+				if !strings.Contains(got, want) {
+					t.Fatalf("expected exact count %q after repeated end, got %q", want, got)
+				}
+			}
+			if dec.totalTools != total || dec.completedCount != total || dec.failedCount != 0 {
+				t.Fatalf("counts inflated: total=%d done=%d failed=%d", dec.totalTools, dec.completedCount, dec.failedCount)
+			}
+
+			// Late tool_start for already-finished call-0 must not revert it or inflate totals.
+			dec.feedBytes([]byte(`{"type":"tool_start","call_id":"call-0","name":"read"}`))
+			if dec.totalTools != total || len(dec.active) != 0 {
+				t.Fatalf("late start mutated state: total=%d active=%d", dec.totalTools, len(dec.active))
+			}
+
+			// Status correction (done -> failed -> done) shifts counts without changing totalTools.
+			dec.feedBytes([]byte(`{"type":"tool_end","call_id":"call-0","name":"read","status":"failed","error":"boom"}`))
+			if dec.totalTools != total || dec.completedCount != total-1 || dec.failedCount != 1 {
+				t.Fatalf("done->failed correction wrong: total=%d done=%d failed=%d", dec.totalTools, dec.completedCount, dec.failedCount)
+			}
+			if !strings.Contains(dec.progressSummary(), "read failed") {
+				t.Fatalf("expected corrected failure in summary, got %q", dec.progressSummary())
+			}
+			dec.feedBytes([]byte(`{"type":"tool_end","call_id":"call-0","name":"read","status":"done"}`))
+			if dec.totalTools != total || dec.completedCount != total || dec.failedCount != 0 {
+				t.Fatalf("failed->done correction wrong: total=%d done=%d failed=%d", dec.totalTools, dec.completedCount, dec.failedCount)
+			}
+		})
+	}
+}
+
+func TestAskStreamTerminalIndexCapacityAndEvictionUncertainty(t *testing.T) {
+	dec := newAskStreamDecoder()
+	// Fill terminal index to exact capacity (maxAskTerminalTools).
+	for i := range maxAskTerminalTools {
+		dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_start","call_id":"id-%d","name":"read"}`, i))
+		dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_end","call_id":"id-%d","name":"read","status":"done"}`, i))
+	}
+	if len(dec.terminal) != maxAskTerminalTools || dec.terminalEvicted || dec.toolCountsIncomplete {
+		t.Fatalf("unexpected state at capacity: len=%d evicted=%v incomplete=%v", len(dec.terminal), dec.terminalEvicted, dec.toolCountsIncomplete)
+	}
+	// Duplicate end and late start for oldest entry (id-0) at exact capacity stay exact.
+	dec.feedBytes([]byte(`{"type":"tool_end","call_id":"id-0","name":"read","status":"done"}`))
+	dec.feedBytes([]byte(`{"type":"tool_start","call_id":"id-0","name":"read"}`))
+	wantAtCap := fmt.Sprintf("%d tools (%d done)", maxAskTerminalTools, maxAskTerminalTools)
+	if got := dec.progressSummary(); !strings.Contains(got, wantAtCap) {
+		t.Fatalf("expected exact summary at capacity %q, got %q", wantAtCap, got)
+	}
+
+	// Capacity + 1 evicts id-0 from the terminal index while keeping id-1 indexed.
+	dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_start","call_id":"id-%d","name":"read"}`, maxAskTerminalTools))
+	dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_end","call_id":"id-%d","name":"read","status":"done"}`, maxAskTerminalTools))
+	if len(dec.terminal) != maxAskTerminalTools || !dec.terminalEvicted || dec.toolCountsIncomplete {
+		t.Fatalf("normal paired call past capacity should stay exact with bounded index: len=%d evicted=%v incomplete=%v", len(dec.terminal), dec.terminalEvicted, dec.toolCountsIncomplete)
+	}
+	// id-1 is still in the terminal index: duplicate end remains idempotent and exact.
+	dec.feedBytes([]byte(`{"type":"tool_end","call_id":"id-1","name":"read","status":"done"}`))
+	wantAfterOne := fmt.Sprintf("%d tools (%d done)", maxAskTerminalTools+1, maxAskTerminalTools+1)
+	if got := dec.progressSummary(); !strings.Contains(got, wantAfterOne) || dec.toolCountsIncomplete {
+		t.Fatalf("expected id-1 duplicate to stay exact %q, got %q", wantAfterOne, got)
+	}
+
+	// Orphan/duplicate end for evicted id-0 cannot be distinguished from a new end-only call:
+	// surface the existing uncertainty notice rather than inflating exact counts.
+	dec.feedBytes([]byte(`{"type":"tool_end","call_id":"id-0","name":"read","status":"done"}`))
+	got := dec.progressSummary()
+	if !dec.toolCountsIncomplete || !strings.HasPrefix(got, "Some tool activity is untracked") || strings.Contains(got, " tools (") {
+		t.Fatalf("expected uncertainty notice for orphan end after eviction, got %q", got)
+	}
+}
+
+func TestAskStreamToolIdentitySameNameEndOnlyAndPaired1000Bounded(t *testing.T) {
+	t.Run("same name distinct IDs and end-only dedupe", func(t *testing.T) {
+		dec := newAskStreamDecoder()
+		// Two distinct IDs sharing the same tool name.
+		dec.feedBytes([]byte(`{"type":"tool_start","call_id":"a","name":"read"}`))
+		dec.feedBytes([]byte(`{"type":"tool_end","call_id":"a","name":"read","status":"done"}`))
+		dec.feedBytes([]byte(`{"type":"tool_start","call_id":"b","name":"read"}`))
+		dec.feedBytes([]byte(`{"type":"tool_end","call_id":"b","name":"read","status":"done"}`))
+		// End-only call (no prior start).
+		dec.feedBytes([]byte(`{"type":"tool_end","call_id":"end-only","name":"write","status":"completed"}`))
+		// Push end-only out of the 4-entry display window.
+		for i := range maxAskVisibleTools {
+			dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_start","call_id":"pad-%d","name":"search"}`, i))
+			dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_end","call_id":"pad-%d","name":"search","status":"done"}`, i))
+		}
+		// Duplicate end for the end-only call must remain idempotent.
+		dec.feedBytes([]byte(`{"type":"tool_end","call_id":"end-only","name":"write","status":"completed"}`))
+		wantTotal := 3 + maxAskVisibleTools
+		if dec.totalTools != wantTotal || dec.completedCount != wantTotal || dec.toolCountsIncomplete {
+			t.Fatalf("unexpected counts for same-name + end-only: total=%d done=%d incomplete=%v", dec.totalTools, dec.completedCount, dec.toolCountsIncomplete)
+		}
+	})
+
+	t.Run("1000 normal paired calls keep exact counts and bounded memory", func(t *testing.T) {
+		dec := newAskStreamDecoder()
+		for i := range 1000 {
+			dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_start","call_id":"pair-%d","name":"read"}`, i))
+			dec.feedBytes(fmt.Appendf(nil, `{"type":"tool_end","call_id":"pair-%d","name":"read","status":"done"}`, i))
+		}
+		got := dec.progressSummary()
+		if !strings.Contains(got, "1000 tools (1000 done)") || dec.toolCountsIncomplete {
+			t.Fatalf("expected exact 1000 paired count, got %q (incomplete=%v)", got, dec.toolCountsIncomplete)
+		}
+		if len(dec.active) != 0 || len(dec.terminal) > maxAskTerminalTools || len(dec.terminalRing) > maxAskTerminalTools || len(dec.recent) > maxAskVisibleTools {
+			t.Fatalf("state exceeded bounds: active=%d terminal=%d ring=%d recent=%d", len(dec.active), len(dec.terminal), len(dec.terminalRing), len(dec.recent))
+		}
+	})
+}

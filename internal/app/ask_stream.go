@@ -26,6 +26,11 @@ const (
 	// thousands of unclosed tool_start events stay O(1) in live memory.
 	maxAskTrackedTools = 256
 
+	// maxAskTerminalTools bounds the FIFO index of completed tool call IDs so
+	// repeated or late frames stay idempotent even after a call leaves the
+	// 4-entry display window, while keeping memory O(1).
+	maxAskTerminalTools = 256
+
 	maxAskToolNameBytes   = 64
 	maxAskToolStatusBytes = 32
 	maxAskToolIDBytes     = 256
@@ -49,6 +54,12 @@ type askToolEntry struct {
 	failed bool
 }
 
+type askTerminalTool struct {
+	name   string
+	state  string
+	failed bool
+}
+
 type askStreamDecoder struct {
 	session   string
 	model     string
@@ -60,9 +71,13 @@ type askStreamDecoder struct {
 	failedCount          int
 	toolCountsIncomplete bool
 
-	active      map[string]*list.Element
-	activeOrder list.List
-	recent      []askToolEntry
+	active          map[string]*list.Element
+	activeOrder     list.List
+	terminal        map[string]askTerminalTool
+	terminalRing    []string
+	terminalHead    int
+	terminalEvicted bool
+	recent          []askToolEntry
 
 	progressDirty  bool
 	cachedProgress string
@@ -169,12 +184,16 @@ func (d *askStreamDecoder) noteToolStart(ev askStreamEvent) {
 		}
 		return
 	}
-	// If this call already reached a terminal state in our recent window, do
-	// not revert it back to running on a duplicate or out-of-order tool_start.
-	if idx := d.findRecent(id); idx >= 0 && d.recent[idx].state != "running" {
-		if name != "" && name != d.recent[idx].name {
-			d.recent[idx].name = name
-			d.progressDirty = true
+	// If this call already reached a terminal state in our bounded terminal
+	// index, do not revert it back to running on a duplicate or late tool_start.
+	if prev, ok := d.terminal[id]; ok {
+		if name != "" && name != prev.name {
+			prev.name = name
+			d.terminal[id] = prev
+			if idx := d.findRecent(id); idx >= 0 {
+				d.recent[idx].name = name
+				d.progressDirty = true
+			}
 		}
 		return
 	}
@@ -191,6 +210,26 @@ func (d *askStreamDecoder) noteToolStart(ev askStreamEvent) {
 	}
 	d.upsertRecent(entry)
 	d.progressDirty = true
+}
+
+func (d *askStreamDecoder) recordTerminal(id string, entry askTerminalTool) {
+	if d.terminal == nil {
+		d.terminal = make(map[string]askTerminalTool, 16)
+	}
+	if _, exists := d.terminal[id]; exists {
+		d.terminal[id] = entry
+		return
+	}
+	if len(d.terminalRing) < maxAskTerminalTools {
+		d.terminalRing = append(d.terminalRing, id)
+	} else {
+		evicted := d.terminalRing[d.terminalHead]
+		delete(d.terminal, evicted)
+		d.terminalRing[d.terminalHead] = id
+		d.terminalHead = (d.terminalHead + 1) % maxAskTerminalTools
+		d.terminalEvicted = true
+	}
+	d.terminal[id] = entry
 }
 
 func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
@@ -216,24 +255,17 @@ func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
 		} else {
 			d.completedCount++
 		}
+		d.recordTerminal(id, askTerminalTool{name: name, state: state, failed: failed})
 		d.upsertRecent(askToolEntry{id: id, name: name, state: state, failed: failed})
 		d.progressDirty = true
 		return
 	}
 
-	if idx := d.findRecent(id); idx >= 0 {
-		prev := d.recent[idx]
+	if prev, ok := d.terminal[id]; ok {
 		if name == "" {
 			name = prev.name
 		}
-		if prev.state == "running" {
-			// The recent row still identifies this call after active eviction.
-			if failed {
-				d.failedCount++
-			} else {
-				d.completedCount++
-			}
-		} else if prev.failed != failed {
+		if prev.failed != failed {
 			if failed {
 				if d.completedCount > 0 {
 					d.completedCount--
@@ -246,6 +278,27 @@ func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
 				d.completedCount++
 			}
 		}
+		changed := prev.name != name || prev.state != state || prev.failed != failed
+		if changed {
+			d.terminal[id] = askTerminalTool{name: name, state: state, failed: failed}
+			d.upsertRecent(askToolEntry{id: id, name: name, state: state, failed: failed})
+			d.progressDirty = true
+		}
+		return
+	}
+
+	if idx := d.findRecent(id); idx >= 0 && d.recent[idx].state == "running" {
+		// The recent display row still identifies this call after active eviction.
+		prev := d.recent[idx]
+		if name == "" {
+			name = prev.name
+		}
+		if failed {
+			d.failedCount++
+		} else {
+			d.completedCount++
+		}
+		d.recordTerminal(id, askTerminalTool{name: name, state: state, failed: failed})
 		d.upsertRecent(askToolEntry{id: id, name: name, state: state, failed: failed})
 		d.progressDirty = true
 		return
@@ -254,14 +307,20 @@ func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
 	if name == "" {
 		name = askToolName(id)
 	}
-	// An unmatched end may be a late or duplicate event after eviction.
-	// Keep its individual status without attributing it to an active call.
-	d.totalTools++
-	if failed {
-		d.failedCount++
+	// An unmatched end after terminal eviction could be either a genuine
+	// end-only call or a duplicate for an evicted ID; surface uncertainty
+	// instead of reporting an inflated exact count.
+	if d.terminalEvicted {
+		d.toolCountsIncomplete = true
 	} else {
-		d.completedCount++
+		d.totalTools++
+		if failed {
+			d.failedCount++
+		} else {
+			d.completedCount++
+		}
 	}
+	d.recordTerminal(id, askTerminalTool{name: name, state: state, failed: failed})
 	d.upsertRecent(askToolEntry{id: id, name: name, state: state, failed: failed})
 	d.progressDirty = true
 }
@@ -657,7 +716,7 @@ func (s *askStreamSink) finish() *askStreamSnapshot {
 // result. SIGTERM recovery belongs to a run fx actually checkpointed; this
 // decoder does not invent one.
 func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
-	o := askOutcome{stderr: streams.stderr, runErr: streams.err, stream: true}
+	o := askOutcomeFromStreams(streams, true)
 	snap := streams.askStream
 	if snap == nil {
 		sink := newAskStreamSink(0, maxAskResultFrame, nil)
@@ -694,6 +753,9 @@ func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
 	}
 	if streams.stderrTruncated {
 		o.notes = append(o.notes, "fx ask diagnostics were truncated.")
+	}
+	if streams.incomplete {
+		o.notes = append(o.notes, incompleteOutput{}.Error())
 	}
 	if streams.canceled {
 		o.notes = append(o.notes, "fx ask was cancelled before it finished.")

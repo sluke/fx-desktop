@@ -566,3 +566,321 @@ esac
 		})
 	}
 }
+
+func TestFxExecBitLossWithdrawsAndRecoversToManagedFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode")
+	}
+	home := testutil.IsolateHome(t)
+	pathDir := t.TempDir()
+	t.Setenv("PATH", pathDir)
+	t.Setenv("FX_DESKTOP_FX_PATH", "")
+	old := filepath.Join(pathDir, "fx")
+	managed := filepath.Join(home, ".local", "bin", "fx")
+	if err := os.MkdirAll(filepath.Dir(managed), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeScript := func(path, version string) {
+		t.Helper()
+		script := `#!/bin/sh
+case "$1" in
+  --version) echo ` + version + ` ;;
+  ask) printf '%s\n' "$@" > "$0.args"; echo '{"output":"answered"}' ;;
+  *) echo '{}' ;;
+esac
+`
+		if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeScript(old, "0.0.19")
+	writeScript(managed, "0.0.18")
+
+	c := NewCoordinator()
+	c.refreshFx()
+	waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v0.0.19" })
+
+	// Already-started session retains the identity it launched with.
+	running := newChatSession(c.fxPathSnapshot(), home, nil, nil)
+	running.bindIdentity(c.fxIdentitySnapshot())
+	defer running.Close()
+	startedID := running.bound
+
+	if err := os.Chmod(old, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ask submitted immediately after chmod gets a clear unavailability message,
+	// never invokes the stale binary, and does not auto-resend to the fallback.
+	loop := &manualLoop{}
+	s := &ProjectWindow{coord: c, project: home, shell: chrome.DefaultShell(), loop: loop.dispatch}
+	c.runAsk(s, chrome.AskRequest{Prompt: "first"})
+	waitForFx(t, func() bool { loop.drain(); return !s.shell.AskBusy })
+	if s.shell.AskProblem != errFxUnavailable.Error() {
+		t.Fatalf("during recovery AskProblem = %q, want %q", s.shell.AskProblem, errFxUnavailable.Error())
+	}
+	if _, err := os.Stat(old + ".args"); err == nil {
+		t.Fatal("non-executable old fx was invoked")
+	}
+
+	// Wait for background recovery to pick up the managed 0.0.18 binary.
+	waitForFx(t, func() bool {
+		target := c.fxTargetSnapshot()
+		return target.path == managed && target.version == "fx v0.0.18" && !target.askStreamEvents()
+	})
+	if _, err := os.Stat(managed + ".args"); err == nil {
+		t.Fatal("first Ask was auto-resent after recovery")
+	}
+
+	// Submitting Ask again after recovery runs managed 0.0.18 with --json.
+	c.runAsk(s, chrome.AskRequest{Prompt: "second"})
+	waitForFx(t, func() bool { loop.drain(); return !s.shell.AskBusy })
+	argv, err := os.ReadFile(managed + ".args")
+	if err != nil || !containsArg(strings.Fields(string(argv)), "--json") ||
+		containsArg(strings.Fields(string(argv)), "--stream-events") ||
+		s.shell.AskOutput != "answered" || s.shell.AskProblem != "" {
+		t.Fatalf("recovered Ask: argv=%q err=%v output=%q problem=%q", argv, err, s.shell.AskOutput, s.shell.AskProblem)
+	}
+
+	// Running session identity was not changed by fallback recovery.
+	if !running.bound.Same(startedID) || running.boundVersionLabel() != "fx v0.0.19" {
+		t.Fatalf("running session identity mutated: %+v (%s)", running.bound, running.boundVersionLabel())
+	}
+
+	// Restoring execute permission on PATH fx allows refreshFx to pick it up again.
+	if err := os.Chmod(old, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c.refreshFx()
+	waitForFx(t, func() bool {
+		target := c.fxTargetSnapshot()
+		return target.path == old && target.version == "fx v0.0.19" && target.askStreamEvents()
+	})
+}
+
+func TestFxExecBitLossEdgeCases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode")
+	}
+
+	t.Run("no_fallback_and_permission_restore", func(t *testing.T) {
+		home := testutil.IsolateHome(t)
+		pathDir := t.TempDir()
+		t.Setenv("PATH", pathDir)
+		onPath := filepath.Join(pathDir, "fx")
+		countFile := onPath + ".count"
+		script := "#!/bin/sh\necho x >> " + countFile + "\ncase \"$1\" in --version) echo 0.0.19 ;; *) echo '{}' ;; esac\n"
+		if err := os.WriteFile(onPath, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		c := NewCoordinator()
+		c.refreshFx()
+		waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v0.0.19" })
+
+		if err := os.Chmod(onPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.fxTargetSnapshot(); got.path != "" || got.askStreamEvents() {
+			t.Fatalf("non-executable binary was still offered: %+v", got)
+		}
+		waitForFx(t, func() bool { return c.fxPathSnapshot() == "" })
+
+		loop := &manualLoop{}
+		s := &ProjectWindow{coord: c, project: home, shell: chrome.DefaultShell(), loop: loop.dispatch}
+		c.runAsk(s, chrome.AskRequest{Prompt: "fixture"})
+		if s.shell.AskProblem != errFxUnavailable.Error() {
+			t.Fatalf("AskProblem = %q, want %q", s.shell.AskProblem, errFxUnavailable.Error())
+		}
+
+		// Restoring execute bit makes it discoverable again on refreshFx.
+		if err := os.Chmod(onPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		c.refreshFx()
+		waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v0.0.19" })
+	})
+
+	t.Run("explicit_override_does_not_switch", func(t *testing.T) {
+		home := testutil.IsolateHome(t)
+		override := filepath.Join(t.TempDir(), "custom-fx")
+		managed := filepath.Join(home, ".local", "bin", "fx")
+		if err := os.MkdirAll(filepath.Dir(managed), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(override, []byte("#!/bin/sh\ncase \"$1\" in --version) echo 0.0.19 ;; *) echo '{}' ;; esac\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(managed, []byte("#!/bin/sh\ncase \"$1\" in --version) echo 0.0.18 ;; *) echo '{}' ;; esac\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FX_DESKTOP_FX_PATH", override)
+
+		c := NewCoordinator()
+		c.refreshFx()
+		waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v0.0.19" })
+
+		if err := os.Chmod(override, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.fxTargetSnapshot(); got.path != "" || got.askStreamEvents() {
+			t.Fatalf("non-executable override was offered: %+v", got)
+		}
+		// Give background recovery time to settle and verify it never switched to managed.
+		time.Sleep(40 * time.Millisecond)
+		if got := c.fxPathSnapshot(); got != "" {
+			t.Fatalf("override switched to %q instead of staying unavailable", got)
+		}
+	})
+
+	t.Run("late_stale_probe_after_chmod", func(t *testing.T) {
+		home := testutil.IsolateHome(t)
+		pathDir := t.TempDir()
+		t.Setenv("PATH", pathDir)
+		onPath := filepath.Join(pathDir, "fx")
+		managed := filepath.Join(home, ".local", "bin", "fx")
+		if err := os.MkdirAll(filepath.Dir(managed), 0755); err != nil {
+			t.Fatal(err)
+		}
+		release := onPath + ".release"
+		t.Cleanup(func() { _ = os.WriteFile(release, nil, 0600) })
+		slow := `#!/bin/sh
+if [ "$1" = --version ]; then
+  : > "$0.entered"
+  while [ ! -f "$0.release" ]; do /bin/sleep .01; done
+  echo 0.0.19
+else
+  echo '{}'
+fi
+`
+		if err := os.WriteFile(onPath, []byte(slow), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(managed, []byte("#!/bin/sh\ncase \"$1\" in --version) echo 0.0.18 ;; *) echo '{}' ;; esac\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		c := NewCoordinator()
+		c.refreshFx()
+		waitForFx(t, func() bool { _, err := os.Stat(onPath + ".entered"); return err == nil })
+		if err := os.Chmod(onPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(release, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		waitForFx(t, func() bool {
+			target := c.fxTargetSnapshot()
+			return target.path == managed && target.version == "fx v0.0.18"
+		})
+	})
+
+	t.Run("probe_timeout_then_chmod_recovers", func(t *testing.T) {
+		home := testutil.IsolateHome(t)
+		pathDir := t.TempDir()
+		t.Setenv("PATH", pathDir)
+		onPath := filepath.Join(pathDir, "fx")
+		managed := filepath.Join(home, ".local", "bin", "fx")
+		if err := os.MkdirAll(filepath.Dir(managed), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(onPath, []byte("#!/bin/sh\necho 0.0.19\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(managed, []byte("#!/bin/sh\ncase \"$1\" in --version) echo 0.0.18 ;; *) echo '{}' ;; esac\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(onPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate state after an initial probe timed out: fxPath & fxPathInfo
+		// are set, while fxFileInfo/fxIdentity are still empty.
+		c := &Coordinator{fxPath: onPath, fxPathInfo: info, fxGeneration: 1}
+		if err := os.Chmod(onPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.fxTargetSnapshot(); got.path != "" {
+			t.Fatalf("after timeout + chmod, target was not withdrawn: %+v", got)
+		}
+		waitForFx(t, func() bool {
+			target := c.fxTargetSnapshot()
+			return target.path == managed && target.version == "fx v0.0.18"
+		})
+	})
+
+	t.Run("two_damaged_candidates_do_not_loop", func(t *testing.T) {
+		home := testutil.IsolateHome(t)
+		pathDir := t.TempDir()
+		t.Setenv("PATH", pathDir)
+		onPath := filepath.Join(pathDir, "fx")
+		managed := filepath.Join(home, ".local", "bin", "fx")
+		if err := os.MkdirAll(filepath.Dir(managed), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(onPath, []byte("#!/bin/sh\ncase \"$1\" in --version) echo 0.0.19 ;; *) echo '{}' ;; esac\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		managedCalls := managed + ".calls"
+		if err := os.WriteFile(managed, []byte("#!/bin/sh\necho x >> "+managedCalls+"\nexit 3\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		c := NewCoordinator()
+		c.refreshFx()
+		waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v0.0.19" })
+
+		if err := os.Chmod(onPath, 0600); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.fxTargetSnapshot()
+		waitForFx(t, func() bool { return c.fxBrokenSnapshot() })
+		if got := c.fxPathSnapshot(); got != "" {
+			t.Fatalf("fxPath = %q after both candidates failed", got)
+		}
+		time.Sleep(40 * time.Millisecond)
+		data, err := os.ReadFile(managedCalls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// fxbin.Version runs --version then help fallback on positive exit code (2 invocations max for 1 probe).
+		if lines := len(strings.Split(strings.TrimSpace(string(data)), "\n")); lines > 2 {
+			t.Fatalf("managed damaged candidate was probed in a loop: %d calls", lines)
+		}
+	})
+
+	t.Run("mode_change_while_executable_reprobes_once", func(t *testing.T) {
+		testutil.IsolateHome(t)
+		pathDir := t.TempDir()
+		t.Setenv("PATH", pathDir)
+		onPath := filepath.Join(pathDir, "fx")
+		probeLog := onPath + ".probes"
+		script := "#!/bin/sh\ncase \"$1\" in --version) echo x >> " + probeLog + "; echo 0.0.19 ;; *) echo '{}' ;; esac\n"
+		if err := os.WriteFile(onPath, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		c := NewCoordinator()
+		c.refreshFx()
+		waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v0.0.19" })
+
+		if err := os.Chmod(onPath, 0750); err != nil {
+			t.Fatal(err)
+		}
+		// First snapshot after mode change drops stale capabilities and starts one re-probe.
+		if got := c.fxTargetSnapshot(); got.askStreamEvents() {
+			t.Fatalf("stale capabilities survived POSIX mode change: %+v", got)
+		}
+		waitForFx(t, func() bool { return c.fxVersionSnapshot() == "fx v0.0.19" })
+		// Subsequent snapshots do not re-trigger probing.
+		for range 5 {
+			if got := c.fxTargetSnapshot(); !got.askStreamEvents() {
+				t.Fatalf("re-probed target lost capabilities: %+v", got)
+			}
+		}
+		data, err := os.ReadFile(probeLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lines := len(strings.Split(strings.TrimSpace(string(data)), "\n")); lines != 2 {
+			t.Fatalf("expected exactly 2 version probes (initial + mode change), got %d", lines)
+		}
+	})
+}

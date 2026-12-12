@@ -377,17 +377,48 @@ const maxAskDiagnosticBytes = 512
 // status, cancellation and process outcome cannot be lost on the way there
 // (A5). Quick Ask no longer decodes stdout on its own.
 type askOutcome struct {
-	result        fxAskResult
-	parsed        bool
-	text          string
-	stderr        string
-	runErr        error
-	decode        error
-	notes         []string
-	truncated     bool
-	stream        bool
-	toolProgress  string
-	missingResult bool
+	op              string
+	result          fxAskResult
+	parsed          bool
+	text            string
+	stderr          string
+	stderrTruncated bool
+	runErr          error
+	startErr        error
+	exitCode        int
+	exited          bool
+	exitStatus      string
+	canceled        bool
+	timedOut        bool
+	incomplete      bool
+	decode          error
+	notes           []string
+	truncated       bool
+	stream          bool
+	toolProgress    string
+	missingResult   bool
+}
+
+func askOutcomeFromStreams(streams fxStreams, stream bool) askOutcome {
+	op := streams.op
+	if op == "" {
+		op = "fx ask"
+	}
+	return askOutcome{
+		op:              op,
+		text:            streams.stdout,
+		stderr:          streams.stderr,
+		stderrTruncated: streams.stderrTruncated,
+		runErr:          streams.err,
+		startErr:        streams.startErr,
+		exitCode:        streams.exitCode,
+		exited:          streams.exited,
+		exitStatus:      streams.exitStatus,
+		canceled:        streams.canceled,
+		timedOut:        streams.timedOut,
+		incomplete:      streams.incomplete,
+		stream:          stream,
+	}
 }
 
 // resolveAskOutcome turns a complete fxStreams into an Ask result. A leading
@@ -395,7 +426,7 @@ type askOutcome struct {
 // followed by junk is reported as extra output rather than silently guessed
 // at. Every kind of incompleteness becomes an explicit note.
 func resolveAskOutcome(streams fxStreams) askOutcome {
-	o := askOutcome{text: streams.stdout, stderr: streams.stderr, runErr: streams.err}
+	o := askOutcomeFromStreams(streams, false)
 	decoder := json.NewDecoder(strings.NewReader(streams.stdout))
 	var result fxAskResult
 	if err := decoder.Decode(&result); err == nil {
@@ -415,6 +446,9 @@ func resolveAskOutcome(streams fxStreams) askOutcome {
 	if streams.stderrTruncated {
 		o.notes = append(o.notes, "fx ask diagnostics were truncated.")
 	}
+	if streams.incomplete {
+		o.notes = append(o.notes, incompleteOutput{}.Error())
+	}
 	if streams.canceled {
 		o.notes = append(o.notes, "fx ask was cancelled before it finished.")
 	}
@@ -427,14 +461,54 @@ func resolveAskOutcome(streams fxStreams) askOutcome {
 // boundedDiagnostic keeps a short, valid-UTF-8 prefix of raw output for the
 // problem text. It is deliberately never used as the assistant answer.
 func boundedDiagnostic(text string) string {
-	if len(text) > maxAskDiagnosticBytes {
-		text = text[:maxAskDiagnosticBytes]
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
 	}
-	return strings.TrimSpace(strings.ToValidUTF8(text, ""))
+	text = strings.ToValidUTF8(text, "")
+	if len(text) <= maxAskDiagnosticBytes {
+		return text
+	}
+	return strings.TrimSpace(boundUTF8(text, maxAskDiagnosticBytes)) + "…"
+}
+
+func (o askOutcome) exitDesc() string {
+	if o.exitStatus != "" {
+		return o.exitStatus
+	}
+	if o.exited || o.exitCode != 0 {
+		return fmt.Sprintf("exit status %d", o.exitCode)
+	}
+	return ""
+}
+
+func (o askOutcome) processProblem(op string) string {
+	if o.startErr != nil {
+		return op + ": " + o.startErr.Error()
+	}
+	if o.canceled || o.timedOut {
+		return ""
+	}
+	if ed := o.exitDesc(); ed != "" {
+		return op + ": " + ed
+	}
+	if o.incomplete {
+		return ""
+	}
+	if o.runErr != nil {
+		return o.runErr.Error()
+	}
+	return ""
 }
 
 func (o askOutcome) presentation() (output, meta, problem string) {
+	op := o.op
+	if op == "" {
+		op = "fx ask"
+	}
 	switch {
+	case o.startErr != nil:
+		problem = op + ": " + o.startErr.Error()
 	case o.parsed:
 		output = strings.TrimSpace(o.result.FinalOutput)
 		if output == "" {
@@ -454,17 +528,20 @@ func (o askOutcome) presentation() (output, meta, problem string) {
 			// is reported as a protocol problem, never as the answer (A4).
 			problem = authErr.Error()
 		case auth != nil:
-			problem = "fx ask: " + auth.Label()
+			problem = op + ": " + auth.Label()
 		case o.result.Error != "":
-			problem = "fx ask: " + o.result.Error
+			problem = op + ": " + o.result.Error
 		case o.result.Recovery != nil && (o.result.Recovery.State == "need" || o.result.Recovery.State == "need_user"):
 			detail := o.result.Recovery.Message
 			if strings.TrimSpace(detail) == "" {
 				detail = o.result.Recovery.Need
 			}
-			problem = "fx ask: " + recoveryLabel(o.result.Recovery.State, o.result.Recovery.Attempt, detail)
-		case strings.TrimSpace(output) == "" && len(o.notes) == 0:
+			problem = op + ": " + recoveryLabel(o.result.Recovery.State, o.result.Recovery.Attempt, detail)
+		case strings.TrimSpace(output) == "" && len(o.notes) == 0 && o.processProblem(op) == "":
 			problem = "fx returned no assistant output"
+		}
+		if problem == "" {
+			problem = o.processProblem(op)
 		}
 	case o.stream:
 		meta = askResultMeta(o.result)
@@ -475,36 +552,48 @@ func (o askOutcome) presentation() (output, meta, problem string) {
 			meta += o.toolProgress
 		}
 		if o.missingResult {
-			problem = "fx ask: stream ended without a result."
+			if ed := o.exitDesc(); ed != "" && !o.canceled && !o.timedOut {
+				problem = fmt.Sprintf("%s: stream ended without a result (%s).", op, ed)
+			} else {
+				problem = op + ": stream ended without a result."
+			}
+		}
+		if problem == "" {
+			problem = o.processProblem(op)
 		}
 	case strings.TrimSpace(o.text) != "":
 		// The command asked for --json. An arbitrary prefix of a cut-off
 		// document is neither an answer nor a trustworthy partial one.
 		if o.truncated {
-			problem = "fx ask: --json output was cut off before it could be decoded."
+			problem = op + ": --json output was cut off before it could be decoded."
+		} else if ed := o.exitDesc(); ed != "" && !o.canceled && !o.timedOut {
+			problem = fmt.Sprintf("%s: fx did not return a readable --json result (%s).", op, ed)
 		} else {
-			problem = "fx ask: fx did not return a readable --json result."
+			problem = op + ": fx did not return a readable --json result."
 		}
 		if diagnostic := boundedDiagnostic(o.text); diagnostic != "" {
 			problem += "\n\nRaw output (bounded): " + diagnostic
 		}
 	default:
-		problem = "fx returned no output"
+		if pp := o.processProblem(op); pp != "" {
+			problem = pp
+		} else if !o.canceled && !o.timedOut {
+			problem = "fx returned no output"
+		}
 	}
-	if note := strings.TrimSpace(o.stderr); note != "" {
+	if note := boundedDiagnostic(o.stderr); note != "" {
 		if o.parsed {
 			if meta != "" {
 				meta += " · "
 			}
 			meta += note
 		} else if problem != "" {
-			problem += "\n\n" + note
+			if !strings.Contains(problem, note) {
+				problem += "\n\n" + note
+			}
 		} else {
 			problem = note
 		}
-	}
-	if o.runErr != nil && problem == "" {
-		problem = o.runErr.Error()
 	}
 	// Incompleteness is never downgraded to a normal success: it is shown
 	// even when a partial answer was decoded.

@@ -412,6 +412,46 @@ func TestInstallDirAndTarget(t *testing.T) {
 	}
 }
 
+func TestResolvePathSkipsNonExecutableCandidatesOnPOSIX(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX execute bits")
+	}
+	home := testutil.IsolateHome(t)
+	localBin := filepath.Join(home, ".local", "bin", "fx")
+	homeBin := filepath.Join(home, "bin", "fx")
+	for _, p := range []string{localBin, homeBin} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(localBin, []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(homeBin, []byte("#!/bin/sh\necho ok\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ManagedPath(); ok {
+		t.Fatal("ManagedPath accepted non-executable binary")
+	}
+	got, err := ResolvePath()
+	if err != nil || got != homeBin {
+		t.Fatalf("ResolvePath() = %q, %v; want %q", got, err, homeBin)
+	}
+
+	// Explicit override that is not executable fails instead of falling back.
+	override := filepath.Join(t.TempDir(), "custom-fx")
+	if err := os.WriteFile(override, []byte("#!/bin/sh\necho ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FX_DESKTOP_FX_PATH", override)
+	if got, err := ResolvePath(); err == nil || got != "" {
+		t.Fatalf("non-executable override resolved to %q, %v", got, err)
+	}
+	if got, err := ResolvePathAvoiding(); err == nil || got != "" {
+		t.Fatalf("ResolvePathAvoiding fell back past non-executable override: %q, %v", got, err)
+	}
+}
+
 // installAgainst points Install at a mock server until the test ends.
 func installAgainst(t *testing.T, url string, client *http.Client) {
 	t.Helper()

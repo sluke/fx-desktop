@@ -47,13 +47,19 @@ var installHTTPClient *http.Client
 // ResolvePath finds the fx executable.
 func ResolvePath() (string, error) {
 	if override := strings.TrimSpace(os.Getenv("FX_DESKTOP_FX_PATH")); override != "" {
-		if st, err := os.Stat(override); err == nil && !st.IsDir() {
-			return override, nil
+		st, err := os.Stat(override)
+		if err != nil || st.IsDir() {
+			return "", fmt.Errorf("FX_DESKTOP_FX_PATH is not a file: %s", override)
 		}
-		return "", fmt.Errorf("FX_DESKTOP_FX_PATH is not a file: %s", override)
+		if !IsExecutable(override, st) {
+			return "", fmt.Errorf("FX_DESKTOP_FX_PATH is not executable: %s", override)
+		}
+		return override, nil
 	}
 	if p, err := exec.LookPath("fx"); err == nil {
-		return p, nil
+		if st, statErr := os.Stat(p); statErr == nil && IsExecutable(p, st) {
+			return p, nil
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -61,7 +67,7 @@ func ResolvePath() (string, error) {
 	}
 	for _, rel := range []string{filepath.Join(installDirName, "fx"), filepath.Join("bin", "fx")} {
 		candidate := filepath.Join(home, rel)
-		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+		if st, err := os.Stat(candidate); err == nil && IsExecutable(candidate, st) {
 			return candidate, nil
 		}
 	}
@@ -81,7 +87,7 @@ func ManagedPath() (string, bool) {
 		return "", false
 	}
 	path := filepath.Join(home, installDirName, "fx")
-	if st, err := os.Stat(path); err == nil && !st.IsDir() {
+	if st, err := os.Stat(path); err == nil && IsExecutable(path, st) {
 		return path, true
 	}
 	return "", false

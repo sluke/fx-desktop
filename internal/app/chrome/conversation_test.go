@@ -239,6 +239,64 @@ func TestDiffTruncatedMarksCountsPartial(t *testing.T) {
 	mustHave(t, ts, "big.go", "+1", "−1", "partial", "old", "new")
 }
 
+// Multi-file tool diffs keep path markers in order, exclude markers from
+// added/removed counts, and fold/unfold cleanly as one block.
+func TestMultiFileDiffRendersPathOrderCountsAndFoldToggle(t *testing.T) {
+	state := ConversationState{}
+	h := ConversationHost{Ready: true, Messages: []ChatMessage{{
+		ID: 9, Role: "tool", Title: "Edit files", Status: "completed", Done: true,
+		Diff: &DiffInfo{Path: "a.go", Lines: []DiffLine{
+			{Kind: DiffAdd, Text: "A1_line"},
+			{Kind: DiffContext, Text: "b.go"},
+			{Kind: DiffDel, Text: "B_old"},
+			{Kind: DiffAdd, Text: "B_new"},
+			{Kind: DiffContext, Text: "a.go"},
+			{Kind: DiffAdd, Text: "A2_line"},
+		}},
+	}}}
+	ts := ui.NewTester(func() { Conversation(&state, h) }, float32(900), float32(700))
+	mustHave(t, ts, "a.go", "+3", "−1", "A1_line", "b.go", "B_old", "B_new", "A2_line")
+
+	// Verify vertical ordering: A1_line < b.go < B_old < B_new < A2_line,
+	// and a second "a.go" marker sits between B_new and A2_line.
+	a1, ok1 := ts.Find("A1_line")
+	bPath, ok2 := ts.Find("b.go")
+	bOld, ok3 := ts.Find("B_old")
+	bNew, ok4 := ts.Find("B_new")
+	a2, ok5 := ts.Find("A2_line")
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
+		t.Fatalf("missing expected diff lines: %v", ts.Texts())
+	}
+	if !(a1.Y < bPath.Y && bPath.Y < bOld.Y && bOld.Y < bNew.Y && bNew.Y < a2.Y) {
+		t.Fatalf("lines out of order: A1=%.1f b.go=%.1f B_old=%.1f B_new=%.1f A2=%.1f", a1.Y, bPath.Y, bOld.Y, bNew.Y, a2.Y)
+	}
+	// Check that "a.go" appears twice (header + return marker before A2_line).
+	aCount := 0
+	for _, txt := range ts.Texts() {
+		if txt == "a.go" {
+			aCount++
+		}
+	}
+	if aCount != 2 {
+		t.Fatalf("expected 2 occurrences of a.go (header + return marker), got %d in %v", aCount, ts.Texts())
+	}
+
+	// Fold hides all body lines and markers while keeping the header and counts.
+	if err := ts.Click("a.go +3 −1"); err != nil {
+		t.Fatalf("fold multi-file diff: %v", err)
+	}
+	ts.Frame()
+	mustNotHave(t, ts, "A1_line", "b.go", "B_old", "B_new", "A2_line")
+	mustHave(t, ts, "a.go", "+3", "−1")
+
+	// Unfold restores all body lines and return marker.
+	if err := ts.Click("a.go +3 −1"); err != nil {
+		t.Fatalf("unfold multi-file diff: %v", err)
+	}
+	ts.Frame()
+	mustHave(t, ts, "A1_line", "b.go", "B_old", "B_new", "A2_line")
+}
+
 // While a turn runs the composer stays open and says what Enter will do:
 // steer the turn when fx can take it, queue the text when it cannot.
 func TestConversationComposerKeepsWorkingWhileBusy(t *testing.T) {

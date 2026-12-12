@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -582,6 +583,151 @@ func TestChatQueueStatusTransitionsDuringStreamingKeepOriginalRows(t *testing.T)
 	if discardedView.Messages[q2Idx].ID != q2ID || discardedView.Messages[q2Idx].Status != "discarded" {
 		t.Fatalf("Q2 after discard = %+v, want ID=%d status=discarded", discardedView.Messages[q2Idx], q2ID)
 	}
+}
+
+func TestChatRemoteSuffixConsistentAcrossUTF8Boundaries(t *testing.T) {
+	const local = "你好, Hello"
+	const remote = "你好, Hello 世界!"
+	runes := []rune(remote)
+
+	splits := [][]string{{remote}}
+	for i := 1; i < len(runes); i++ {
+		splits = append(splits, []string{string(runes[:i]), string(runes[i:])})
+	}
+	// Multi-chunk suffix, empty chunks at every position, and suffix repeating local text.
+	splits = append(splits,
+		[]string{"", local, "", " 世", "界!", ""},
+		[]string{"你好", ", Hello", " 世", "界", "!"},
+		[]string{"你好, ", "Hello", "", " 世界!"},
+	)
+
+	for _, chunks := range splits {
+		t.Run(strings.Join(chunks, "|"), func(t *testing.T) {
+			h := newPipeHarness(t, false)
+			img := []promptImage{{Name: "pic.png", MimeType: "image/png", Data: []byte("png")}}
+			if !h.chat.submit(local, img, nil) {
+				t.Fatal("submit refused")
+			}
+			p := h.read("session/prompt")
+			before := h.chat.snapshot()
+			if len(before.Messages) != 1 {
+				t.Fatalf("initial messages = %d, want 1", len(before.Messages))
+			}
+			localID := before.Messages[0].ID
+			localStatus := before.Messages[0].Status
+
+			for _, chunk := range chunks {
+				h.update(map[string]any{
+					"sessionUpdate": "user_message_chunk",
+					"messageId":     "remote-suffix",
+					"content":       map[string]string{"type": "text", "text": chunk},
+				})
+			}
+			h.finish(p, "end_turn")
+
+			snap := h.chat.snapshot()
+			rows, ids, statuses := userRows(snap)
+			if !slices.Equal(rows, []string{local, remote}) {
+				t.Fatalf("chunks=%q rows=%q, want [%q %q]", chunks, rows, local, remote)
+			}
+			if ids[0] != localID || statuses[0] != localStatus {
+				t.Fatalf("local row mutated: id=%d (want %d) status=%q (want %q)", ids[0], localID, statuses[0], localStatus)
+			}
+			if !slices.Equal(snap.Messages[0].Images, []string{"pic.png"}) {
+				t.Fatalf("local attachment lost: %v", snap.Messages[0].Images)
+			}
+		})
+	}
+}
+
+func TestChatEchoSuffixAndSteeringEdgeCases(t *testing.T) {
+	t.Run("exact_echo_with_empty_chunks_keeps_local_row", func(t *testing.T) {
+		h := newPipeHarness(t, false)
+		img := []promptImage{{Name: "a.png", MimeType: "image/png", Data: []byte("x")}}
+		if !h.chat.submit("Hello", img, nil) {
+			t.Fatal("submit refused")
+		}
+		p := h.read("session/prompt")
+		localID := h.chat.snapshot().Messages[0].ID
+		for _, chunk := range []string{"", "Hel", "", "lo", ""} {
+			h.update(map[string]any{
+				"sessionUpdate": "user_message_chunk",
+				"messageId":     "echo-1",
+				"content":       map[string]string{"type": "text", "text": chunk},
+			})
+		}
+		h.finish(p, "end_turn")
+		snap := h.chat.snapshot()
+		rows, ids, _ := userRows(snap)
+		if !slices.Equal(rows, []string{"Hello"}) || ids[0] != localID || !slices.Equal(snap.Messages[0].Images, []string{"a.png"}) {
+			t.Fatalf("exact echo mutated transcript: rows=%q ids=%v images=%v", rows, ids, snap.Messages[0].Images)
+		}
+	})
+
+	t.Run("repeated_text_suffix_and_later_real_echo", func(t *testing.T) {
+		h := newPipeHarness(t, false)
+		if !h.chat.submit("Hello", nil, nil) {
+			t.Fatal("submit refused")
+		}
+		p := h.read("session/prompt")
+		// Remote message extends local text with repeated text, then the real echo arrives.
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "other", "content": map[string]string{"type": "text", "text": "Hello"}})
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "other", "content": map[string]string{"type": "text", "text": "Hello"}})
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "real-echo", "content": map[string]string{"type": "text", "text": "Hello"}})
+		h.finish(p, "end_turn")
+		rows, _, _ := userRows(h.chat.snapshot())
+		if !slices.Equal(rows, []string{"Hello", "HelloHello"}) {
+			t.Fatalf("rows = %q, want [Hello HelloHello]", rows)
+		}
+	})
+
+	t.Run("fifo_identical_deliveries_and_steer_request_id_suffix", func(t *testing.T) {
+		h := newPipeHarness(t, true)
+		if !h.chat.submit("Hello", nil, nil) {
+			t.Fatal("main submit refused")
+		}
+		mainPkt := h.read("session/prompt")
+		if !h.chat.submit("Hello", nil, nil) {
+			t.Fatal("steer 1 refused")
+		}
+		steer1 := h.read("session/prompt")
+		if !h.chat.submit("Hello", nil, nil) {
+			t.Fatal("steer 2 refused")
+		}
+		steer2 := h.read("session/prompt")
+
+		// Unrelated remote message starts with "Hello", then extends with suffix chunks.
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "ext", "content": map[string]string{"type": "text", "text": "Hello"}})
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "ext", "content": map[string]string{"type": "text", "text": " extra"}})
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "ext", "content": map[string]string{"type": "text", "text": " Hello"}})
+		// Main echo arrives afterwards and still matches the unbound active delivery.
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "m-main", "content": map[string]string{"type": "text", "text": "Hello"}})
+		// Steer 1 matches cleanly by requestId.
+		h.update(map[string]any{
+			"sessionUpdate": "user_message_chunk",
+			"messageId":     "m-s1",
+			"content":       map[string]string{"type": "text", "text": "Hello"},
+			"_meta":         map[string]any{"fx": map[string]any{"steering": map[string]any{"requestId": steer1.ID}}},
+		})
+		// Steer 2 diverges right at the local boundary with multi-chunk suffix including "Hello".
+		for _, chunk := range []string{"Hello", " more", " Hello"} {
+			h.update(map[string]any{
+				"sessionUpdate": "user_message_chunk",
+				"messageId":     "m-s2",
+				"content":       map[string]string{"type": "text", "text": chunk},
+				"_meta":         map[string]any{"fx": map[string]any{"steering": map[string]any{"requestId": steer2.ID}}},
+			})
+		}
+		h.reply(steer1, "end_turn")
+		h.reply(steer2, "end_turn")
+		h.finish(mainPkt, "end_turn")
+
+		rows, _, _ := userRows(h.chat.snapshot())
+		want := []string{"Hello", "Hello", "Hello", "Hello extra Hello", "Hello more Hello"}
+		if !slices.Equal(rows, want) {
+			t.Fatalf("rows = %q, want %q", rows, want)
+		}
+	})
 }
 
 func BenchmarkChatQueueStatusSingleOldest(b *testing.B) {
