@@ -277,6 +277,10 @@ type chatSession struct {
 	historyLoading   bool
 	historyProblem   string
 	historyGen       uint64
+	// detached marks the throwaway session buildHistoryPage replays an
+	// older page into. It is never rendered, so markMessageDirtyLocked
+	// skips the viewDirty map inserts a live session would need.
+	detached bool
 	// Config request cancellation state ($/cancel_request).
 	configGen    uint64
 	configCancel context.CancelFunc
@@ -810,6 +814,9 @@ func (c *chatSession) syncViewLocked() {
 func (c *chatSession) markMessageDirtyLocked(index int) {
 	if index >= 0 && index < len(c.messages) {
 		c.messages[index].Version++
+	}
+	if c.detached {
+		return
 	}
 	if c.viewDirty == nil {
 		c.viewDirty = make(map[int]struct{}, 4)
@@ -1452,6 +1459,22 @@ func (c *chatSession) appendStreamText(index int, text string) {
 		return
 	}
 	b := c.streams[index]
+	if b == nil && c.messages[index].Text == "" {
+		// First chunk: the decoded string is already exact and immutable,
+		// so publish it directly instead of copying it into a builder now
+		// and cloning it back down at finishMessagesLocked. History replay
+		// delivers most messages as a single chunk, so this removes one
+		// builder allocation and two whole-text copies per replayed row.
+		// A second chunk finds Text non-empty and seeds a builder below;
+		// strings already handed to a snapshot stay valid because they
+		// name immutable bytes, not the builder's buffer.
+		c.messages[index].Text = text
+		if c.messages[index].Role == "assistant" {
+			c.messages[index].Done = false
+		}
+		c.markMessageDirtyLocked(index)
+		return
+	}
 	if b == nil {
 		b = &strings.Builder{}
 		b.WriteString(c.messages[index].Text)
@@ -1681,6 +1704,20 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 			preParsedTool = true
 		}
 	}
+	// Decode text/thought content outside c.mu for the same reason tool
+	// content is pre-parsed above: a replayed 100k-char chunk must not hold
+	// the lock (and stall a frame snapshot) while its bytes are scanned.
+	var preContentType, preContentText string
+	var preContentOK bool
+	switch u.Kind {
+	case "agent_message_chunk", "user_message_chunk", "agent_thought_chunk":
+		if len(u.Content) > 0 {
+			var content struct{ Type, Text string }
+			if json.Unmarshal(u.Content, &content) == nil {
+				preContentType, preContentText, preContentOK = content.Type, content.Text, true
+			}
+		}
+	}
 	c.mu.Lock()
 	if c.closed || (c.sessionID != "" && params.SessionID != c.sessionID) {
 		c.mu.Unlock()
@@ -1708,22 +1745,20 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 		c.invalidate()
 		return
 	case "agent_thought_chunk":
-		var content struct{ Type, Text string }
-		if json.Unmarshal(u.Content, &content) == nil && content.Type == "text" && content.Text != "" {
-			c.thought = content.Text
+		if preContentOK && preContentType == "text" && preContentText != "" {
+			c.thought = preContentText
 			chatOnly = !recoveryChanged
 		} else if !recoveryChanged {
 			c.mu.Unlock()
 			return
 		}
 	case "agent_message_chunk", "user_message_chunk":
-		var content struct{ Type, Text string }
-		if json.Unmarshal(u.Content, &content) != nil || content.Type != "text" {
+		if !preContentOK || preContentType != "text" {
 			c.mu.Unlock()
 			return
 		}
 		if u.Kind == "user_message_chunk" {
-			if content.Text == "" {
+			if preContentText == "" {
 				if !recoveryChanged {
 					c.mu.Unlock()
 					return
@@ -1731,7 +1766,7 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 				break
 			}
 			isSteer, steerReqID := parseSteeringMeta(u.Meta.Fx.Steering)
-			handled, priorPrefix := c.matchUserEchoLocked(u.MessageID, isSteer, steerReqID, content.Text)
+			handled, priorPrefix := c.matchUserEchoLocked(u.MessageID, isSteer, steerReqID, preContentText)
 			if handled {
 				if !recoveryChanged {
 					c.mu.Unlock()
@@ -1753,7 +1788,7 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 			if !ok {
 				index = c.appendLocked("user", key, priorPrefix)
 			}
-			c.appendStreamText(index, content.Text)
+			c.appendStreamText(index, preContentText)
 			chatOnly = !recoveryChanged && prevCount > 0
 			break
 		}
@@ -1765,7 +1800,7 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 		if !ok {
 			index = c.appendLocked("assistant", key, "")
 		}
-		c.appendStreamText(index, content.Text)
+		c.appendStreamText(index, preContentText)
 		chatOnly = !recoveryChanged && prevCount > 0
 	case "tool_call", "tool_call_update":
 		if u.Meta.Fx.Tool.Internal {

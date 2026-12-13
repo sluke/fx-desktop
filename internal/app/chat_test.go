@@ -1117,6 +1117,32 @@ func TestFinishedTurnReleasesStreamBuilders(t *testing.T) {
 	}
 }
 
+// A message that arrives as one chunk (the common history-replay shape)
+// needs no builder: the decoded string is published directly, and finish
+// leaves it untouched instead of cloning it out of a builder buffer.
+func TestAppendStreamTextSingleChunkNeedsNoBuilder(t *testing.T) {
+	c := &chatSession{messages: []conversation.Message{{Role: "assistant"}}}
+	text := strings.Repeat("x", 64<<10)
+	c.appendStreamText(0, text)
+	if len(c.streams) != 0 {
+		t.Fatalf("a single chunk created %d builders, want none", len(c.streams))
+	}
+	if c.messages[0].Text != text || c.messages[0].Done {
+		t.Fatal("the single chunk was not published on the assistant row")
+	}
+	c.mu.Lock()
+	c.finishMessagesLocked()
+	c.mu.Unlock()
+	if c.messages[0].Text != text || !c.messages[0].Done || len(c.streams) != 0 {
+		t.Fatal("finish changed a builder-less message")
+	}
+	// A second chunk after the first still concatenates through a builder.
+	c.appendStreamText(0, "tail")
+	if c.messages[0].Text != text+"tail" || len(c.streams) != 1 {
+		t.Fatalf("late chunk broke: streams=%d", len(c.streams))
+	}
+}
+
 // The prompt's image data used to be base64-encoded into a string before the
 // JSON writer saw it: one whole extra copy of every image, per turn. Go's JSON
 // encoder writes []byte straight into its output buffer as base64, so handing

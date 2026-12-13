@@ -54,6 +54,7 @@ func buildHistoryPage(expectedSessionID string, updates []json.RawMessage) built
 		sessionID: expectedSessionID,
 		byID:      make(map[string]int),
 		messages:  make([]conversation.Message, 0, len(updates)),
+		detached:  true,
 	}
 	for _, raw := range updates {
 		replay.applySessionUpdate(raw, true)
