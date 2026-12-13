@@ -704,7 +704,7 @@ func managementDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
 		len(t.Skills), t.SkillProblem,
 		t.Directory,
 		t.GitHub.Generation, t.GitHub.Busy, t.GitHub.Problem, t.GitHub.Output,
-		h.Management.Run != nil, h.Management.Allowlist != nil, h.Management.PickDirectory != nil, h.Management.Resume != nil, h.Management.OpenPath != nil)
+		h.Management.Run != nil, h.Management.Allowlist != nil, h.Management.PickDirectory != nil, h.Management.Resume != nil, h.Management.OpenPath != nil) + fmt.Sprintf("\x1e%t:%d:%t", t.ThemeSupported, t.ThemeRevision, t.GeminiAPIKeySet)
 }
 
 func historyDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
@@ -1795,7 +1795,7 @@ func askDialog(h Host, sh *ShellState, p Palette, live func() Host) {
 						})
 						field("Provider override", func() {
 
-							ui.TextInput(bindFormValue(&sh.AskProvider)).Placeholder("gateway, codex, grok").Style(style.Width(style.Fill)).Disabled(askDisabled)
+							ui.TextInput(bindFormValue(&sh.AskProvider)).Placeholder("gateway, google, codex, grok").Style(style.Width(style.Fill)).Disabled(askDisabled)
 						})
 						field("Config overrides", func() {
 

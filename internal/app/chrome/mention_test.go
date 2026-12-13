@@ -421,12 +421,24 @@ func TestRankMentionFilesDoesNotAllocatePerFile(t *testing.T) {
 		name := fmt.Sprintf("file-%d.go", i)
 		files[i] = MentionFile{Path: path, Name: name, Dir: "internal", LowerName: name, LowerPath: path}
 	}
+	for _, i := range []int{0, n - 1} {
+		rows := rankMentionFiles(files, files[i].Name, 8)
+		if len(rows) == 0 || rows[0].Path != files[i].Path {
+			t.Fatalf("exact match at %d was lost: %+v", i, rows)
+		}
+	}
 	_ = rankMentionFiles(files, "file-99", 8)
 
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	for i := 0; i < 5; i++ {
+		for _, i := range []int{0, n - 1} {
+			rows := rankMentionFiles(files, files[i].Name, 8)
+			if len(rows) == 0 || rows[0].Path != files[i].Path {
+				t.Fatalf("exact match at %d was lost: %+v", i, rows)
+			}
+		}
 		_ = rankMentionFiles(files, "file-99", 8)
 	}
 	runtime.ReadMemStats(&after)
@@ -532,5 +544,47 @@ func TestMentionPickerCJKCaretMoveSwitchCandidateInsertAndResolve(t *testing.T) 
 	}
 	if paths := MentionPaths(sent[0]); !slices.Equal(paths, []string{"docs/my design.md"}) {
 		t.Fatalf("MentionPaths(sent) = %#v, want [docs/my design.md]", paths)
+	}
+}
+
+func TestMentionRecentPriorityAndMissingDirectoryFallback(t *testing.T) {
+	files := []MentionFile{{Path: "a.go", Name: "a.go"}, {Path: "src/CLAUDE.md", Name: "CLAUDE.md", Dir: "src"}, {Path: "AGENTS.md", Name: "AGENTS.md"}, {Path: "src/z.go", Name: "z.go", Dir: "src"}}
+	h := ConversationHost{MentionFiles: files, MentionRecent: []string{"ignored.go", "src/z.go", "AGENTS.md"}, MentionRecentEpoch: 1}
+	state := &ConversationState{}
+	got := rankedMentions(state, h)
+	if len(got) != 4 || got[0].Path != "src/z.go" || got[1].Path != "AGENTS.md" || got[2].Path != "src/CLAUDE.md" || got[3].Path != "a.go" {
+		t.Fatalf("bare @ = %+v", got)
+	}
+	h.MentionRecent = []string{"a.go"}
+	h.MentionRecentEpoch++
+	if rankedMentions(state, h)[0].Path != "a.go" {
+		t.Fatal("stale recent list")
+	}
+	state.MentionQuery = "moved/z.go"
+	if rows := rankedMentions(state, h); len(rows) != 1 || rows[0].Path != "src/z.go" {
+		t.Fatalf("filename fallback: %+v", rows)
+	}
+}
+
+func TestMentionRankingKeepsStableTiesAndLateExactMatches(t *testing.T) {
+	files := []MentionFile{
+		{Name: "ca-fé-9x9", Path: "src/ca-fé-9x9"},
+		{Name: "café-99-a", Path: "café-99-a"},
+		{Name: "café-99-b", Path: "café-99-b"},
+		{Name: "café-99", Path: "tail/café-99"},
+		{Name: "cafè-99", Path: "other/cafè-99"},
+		{Name: "café-99", Path: "alias"},
+	}
+	want := []int{3, 5, 1, 2, 0}
+	for limit := 1; limit <= len(files); limit++ {
+		rows := rankMentionFiles(files, "Café-99", limit)
+		if len(rows) != min(limit, len(want)) {
+			t.Fatalf("limit %d: %+v", limit, rows)
+		}
+		for i, row := range rows {
+			if row.Path != files[want[i]].Path {
+				t.Fatalf("limit %d, rank %d: %s", limit, i, row.Path)
+			}
+		}
 	}
 }

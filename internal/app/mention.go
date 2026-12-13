@@ -2,12 +2,128 @@ package app
 
 import (
 	"context"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"fx-desktop/internal/app/chrome"
 	"fx-desktop/internal/workspace"
 	workspaceread "fx-desktop/internal/workspace/read"
 )
+
+const (
+	// maxRecentMentionFiles bounds per-project recent files kept for bare @.
+	maxRecentMentionFiles = 32
+	// maxRecentMentionProjects bounds how many projects keep recent lists in memory.
+	maxRecentMentionProjects = 64
+)
+
+type projectRecentMentions struct {
+	paths []string
+	epoch uint64
+}
+
+// recentMentionStore keeps a bounded MRU list of project-relative file paths
+// per project. Paths are validated against workspace.ResolvePath before storage
+// and filtered against the live git-respecting snapshot when ranked, so Git
+// ignore rules and workspace path containment remain intact.
+type recentMentionStore struct {
+	mu       sync.Mutex
+	projects map[string]*projectRecentMentions
+	order    []string
+}
+
+func (r *recentMentionStore) record(project, relPath string) bool {
+	if project == "" {
+		return false
+	}
+	project = filepath.Clean(project)
+	relPath = filepath.ToSlash(relPath)
+	if relPath == "" {
+		return false
+	}
+	if _, ok := workspace.ResolvePath(project, relPath); !ok {
+		return false
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(relPath)))
+	if cleanRel == "" || cleanRel == "." {
+		return false
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.projects == nil {
+		r.projects = make(map[string]*projectRecentMentions)
+	}
+	entry := r.projects[project]
+	if entry == nil {
+		entry = &projectRecentMentions{}
+		r.projects[project] = entry
+		r.order = append(r.order, project)
+		for len(r.order) > maxRecentMentionProjects {
+			evict := r.order[0]
+			r.order = r.order[1:]
+			delete(r.projects, evict)
+		}
+	} else {
+		// Move project to most-recently-used end.
+		for i, p := range r.order {
+			if p == project {
+				copy(r.order[i:], r.order[i+1:])
+				r.order[len(r.order)-1] = project
+				break
+			}
+		}
+	}
+	if len(entry.paths) > 0 && entry.paths[0] == cleanRel {
+		return false
+	}
+	next := make([]string, 0, min(len(entry.paths)+1, maxRecentMentionFiles))
+	next = append(next, cleanRel)
+	for _, existing := range entry.paths {
+		if existing == cleanRel {
+			continue
+		}
+		if len(next) >= maxRecentMentionFiles {
+			break
+		}
+		next = append(next, existing)
+	}
+	entry.paths = next
+	entry.epoch++
+	return true
+}
+
+func (r *recentMentionStore) snapshot(project string) ([]string, uint64) {
+	if project == "" {
+		return nil, 0
+	}
+	project = filepath.Clean(project)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.projects[project]
+	if entry == nil || len(entry.paths) == 0 {
+		return nil, 0
+	}
+	return entry.paths, entry.epoch
+}
+
+// recordRecentMention remembers one project file for bare @ prioritization.
+func (c *Coordinator) recordRecentMention(project, relPath string) {
+	if c == nil {
+		return
+	}
+	c.recentMentions.record(project, relPath)
+}
+
+// sessionRecentMentionFiles returns the bounded recent-file list and its epoch
+// for the window's project.
+func (c *Coordinator) sessionRecentMentionFiles(s *ProjectWindow) ([]string, uint64) {
+	if c == nil || s == nil || s.project == "" {
+		return nil, 0
+	}
+	return c.recentMentions.snapshot(s.project)
+}
 
 // The mention limits are the workspace's: they are fx's own sizes, not a
 // presentation choice.

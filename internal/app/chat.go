@@ -250,6 +250,7 @@ type chatSession struct {
 	args       []string
 	globalArgs []string
 	resume     string
+	loadCwd    string
 	sessionID  string
 	messages   []conversation.Message
 	byID       map[string]int
@@ -264,6 +265,21 @@ type chatSession struct {
 	// snapshot() still returns an independent copy for callers that keep it.
 	viewMessages []conversation.Message
 	viewDirty    map[int]struct{}
+	viewFullSync bool
+	// Paged history state (fx 0.0.20+). historyPages mirrors
+	// agentCapabilities._meta.fx.historyPages; historyCursor is the opaque JSON
+	// cursor fx returned for _fx/session/history.
+	historyPages     bool
+	historyNewestEnd bool
+	historyCursor    json.RawMessage
+	historyVisited   map[string]struct{}
+	historyDamaged   bool
+	historyLoading   bool
+	historyProblem   string
+	historyGen       uint64
+	// Config request cancellation state ($/cancel_request).
+	configGen    uint64
+	configCancel context.CancelFunc
 	// streams holds the builder a message is still arriving into. Appending
 	// a chunk to a string copies everything already received, so a long
 	// reply cost time quadratic in its length (§4.10.2). The builder grows
@@ -420,6 +436,13 @@ type chatSnapshot struct {
 	// Recovery and Thought are status, never transcript text.
 	Recovery, Thought string
 	Permission        *conversation.Permission
+	// Paged history state for older-history loading in the transcript view.
+	HistoryPages     bool
+	HasOlderHistory  bool
+	HistoryLoading   bool
+	HistoryDamaged   bool
+	HistoryProblem   string
+	HistoryCursorKey string
 }
 
 func newChatSession(executable, project string, args []string, changed func()) *chatSession {
@@ -741,10 +764,16 @@ func (c *chatSession) snapshotLocked(messages []conversation.Message) chatSnapsh
 		Recovery:     st.Recovery,
 		Thought:      st.Thought,
 		Effort:       c.effort, Fast: c.fast, Ultra: c.ultra,
-		AdvancedProblem: c.advancedProblem,
-		Messages:        messages,
-		TranscriptSeq:   c.transcriptSeq,
-		Notices:         c.notices,
+		AdvancedProblem:  c.advancedProblem,
+		Messages:         messages,
+		TranscriptSeq:    c.transcriptSeq,
+		Notices:          c.notices,
+		HistoryPages:     c.historyPages,
+		HasOlderHistory:  len(c.historyCursor) > 0 && !c.historyDamaged,
+		HistoryLoading:   c.historyLoading,
+		HistoryDamaged:   c.historyDamaged,
+		HistoryProblem:   c.historyProblem,
+		HistoryCursorKey: string(c.historyCursor),
 	}
 	if c.permission != nil {
 		p := *c.permission
@@ -755,8 +784,15 @@ func (c *chatSession) snapshotLocked(messages []conversation.Message) chatSnapsh
 
 // syncViewLocked brings the rendered transcript up to date. Appending to the
 // view is cheap, and only the dirty message values are copied; a changed
-// message is one whose fields were written since the last frame.
+// message is one whose fields were written since the last frame. Prepending
+// an older history page sets viewFullSync to rebuild viewMessages in order.
 func (c *chatSession) syncViewLocked() {
+	if c.viewFullSync {
+		c.viewMessages = append(c.viewMessages[:0], c.messages...)
+		c.viewFullSync = false
+		clear(c.viewDirty)
+		return
+	}
 	if len(c.viewMessages) != len(c.messages) {
 		if len(c.viewMessages) > len(c.messages) {
 			c.viewMessages = c.viewMessages[:len(c.messages)]
@@ -931,9 +967,7 @@ func (c *chatSession) start() (*acp.Client, error) {
 	defer cancel()
 	var init struct {
 		ProtocolVersion int `json:"protocolVersion"`
-		// fx advertises extras under agentCapabilities._meta.fx. Steering
-		// is the only one the shell acts on: everything else it advertises
-		// goes unclaimed rather than half-implemented.
+		// Negotiate steering and history paging independently of the fx version.
 		AgentCapabilities struct {
 			PromptCapabilities struct {
 				// Image gates the composer's attach affordances: a session
@@ -948,7 +982,8 @@ func (c *chatSession) start() (*acp.Client, error) {
 			} `json:"sessionCapabilities"`
 			Meta struct {
 				FX struct {
-					Steering bool `json:"steering"`
+					Steering     bool `json:"steering"`
+					HistoryPages bool `json:"historyPages"`
 				} `json:"fx"`
 			} `json:"_meta"`
 		} `json:"agentCapabilities"`
@@ -981,10 +1016,18 @@ func (c *chatSession) start() (*acp.Client, error) {
 	// for fx silently vanish here. Client entries still combine with the
 	// project's approved .mcp.json servers; a client entry wins a same-name
 	// project entry, and mcpServers:[] claims none, so nothing is shadowed.
+	fxMeta := map[string]bool{"profileMcpServers": true}
+	if resume != "" && init.AgentCapabilities.Meta.FX.HistoryPages {
+		fxMeta["historyPages"] = true
+	}
+	loadCwd := c.project
+	if resume != "" && c.loadCwd != "" {
+		loadCwd = c.loadCwd
+	}
 	params := map[string]any{
-		"cwd":        c.project,
+		"cwd":        loadCwd,
 		"mcpServers": []any{},
-		"_meta":      map[string]any{"fx": map[string]bool{"profileMcpServers": true}},
+		"_meta":      map[string]any{"fx": fxMeta},
 	}
 	method := "session/new"
 	if resume == "" && c.systemInstructions != "" {
@@ -1026,6 +1069,12 @@ func (c *chatSession) start() (*acp.Client, error) {
 				Description string `json:"description"`
 			} `json:"availableModes"`
 		} `json:"modes"`
+		Meta struct {
+			FX struct {
+				HistoryCursor  json.RawMessage `json:"historyCursor"`
+				HistoryDamaged bool            `json:"historyDamaged"`
+			} `json:"fx"`
+		} `json:"_meta"`
 	}
 	if err = client.Call(ctx, method, params, &result); err != nil {
 		return client, c.abandonStart(client, err)
@@ -1049,6 +1098,13 @@ func (c *chatSession) start() (*acp.Client, error) {
 	c.ready = !continueTurn
 	c.mode = result.Modes.Current
 	c.steering = init.AgentCapabilities.Meta.FX.Steering
+	c.historyPages = init.AgentCapabilities.Meta.FX.HistoryPages
+	if fxMeta["historyPages"] {
+		c.historyDamaged = result.Meta.FX.HistoryDamaged
+		if !c.historyDamaged {
+			c.historyCursor = normalizeHistoryCursor(result.Meta.FX.HistoryCursor)
+		}
+	}
 	c.images = init.AgentCapabilities.PromptCapabilities.Image
 	c.files = init.AgentCapabilities.PromptCapabilities.EmbeddedContext
 	c.configs = toConfigOptions(result.ConfigOptions)
@@ -1272,9 +1328,16 @@ func (c *chatSession) Close() {
 	c.permissionQueue = nil
 	c.activeDelivery = nil
 	c.activeSteers = nil
+	c.configGen++
+	configCancel := c.configCancel
+	c.configCancel = nil
+	c.configuring = false
 	c.clearAllQueuedLocked()
 	started := c.started
 	c.mu.Unlock()
+	if configCancel != nil {
+		configCancel()
+	}
 	if c.handshakeCancel != nil {
 		c.handshakeCancel()
 	}
@@ -1346,9 +1409,16 @@ func (c *chatSession) abandon(err error) {
 	c.permissionQueue = nil
 	c.activeDelivery = nil
 	c.activeSteers = nil
+	c.configGen++
+	configCancel := c.configCancel
+	c.configCancel = nil
+	c.configuring = false
 	c.pauseQueuedLocked()
 	c.bindUnboundPausedLocked()
 	c.mu.Unlock()
+	if configCancel != nil {
+		configCancel()
+	}
 	if c.handshakeCancel != nil {
 		c.handshakeCancel()
 	}
@@ -1535,9 +1605,20 @@ func (c *chatSession) event(p acp.Packet) {
 		}
 		return
 	}
+	c.applySessionUpdate(p.Params, false)
+}
+
+// Historical updates are reduced on a detached session. Share text and tool
+// decoding with the newest page but never replay session state or usage.
+func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 	var params struct {
 		SessionID string `json:"sessionId"`
-		Update    struct {
+		Meta      struct {
+			Fx struct {
+				HistoryNewestEnd bool `json:"historyNewestEnd"`
+			} `json:"fx"`
+		} `json:"_meta"`
+		Update struct {
 			Kind          string          `json:"sessionUpdate"`
 			MessageID     string          `json:"messageId"`
 			ToolID        string          `json:"toolCallId"`
@@ -1568,10 +1649,20 @@ func (c *chatSession) event(p acp.Packet) {
 			} `json:"_meta"`
 		} `json:"update"`
 	}
-	if json.Unmarshal(p.Params, &params) != nil {
+	if json.Unmarshal(raw, &params) != nil {
 		return
 	}
 	u := params.Update
+	if historical {
+		switch u.Kind {
+		case "agent_message_chunk", "user_message_chunk", "tool_call", "tool_call_update":
+		default:
+			return
+		}
+		if params.SessionID == "" {
+			params.SessionID = c.sessionID
+		}
+	}
 	var preParsedTool bool
 	var preToolText string
 	var preToolDiff *conversation.DiffInfo
@@ -1783,7 +1874,12 @@ func (c *chatSession) event(p acp.Packet) {
 	case "session_info_update":
 		// fx names the conversation. It arrives after the first turn, which
 		// is what tells the rail to show this name instead of guessing from
-		// the directory.
+		// the directory. In paged history loads, fx also emits an empty
+		// session_info_update marked _meta.fx.historyNewestEnd to delimit the
+		// newest page from late tool-title renames.
+		if params.Meta.Fx.HistoryNewestEnd {
+			c.historyNewestEnd = true
+		}
 		if title := strings.TrimSpace(u.Title); title != "" {
 			c.title = title
 		}
@@ -1825,6 +1921,7 @@ func (c *chatSession) event(p acp.Packet) {
 	}
 	c.invalidate()
 }
+
 const (
 	maxToolContentTextBytes = 128 * 1024
 	toolContentTruncSuffix  = "\n… Output truncated"
@@ -3022,6 +3119,39 @@ func (c *chatSession) choosePermission(requestID, option string) {
 	}()
 }
 
+// isCancelledRPCError reports whether err is ACP JSON-RPC -32800 (Request
+// cancelled) or a local context cancellation of a config option call.
+func isCancelledRPCError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	var rpcErr *acp.Error
+	return errors.As(err, &rpcErr) && rpcErr.Code == -32800
+}
+
+// Retire the entire batch before cancelling the in-flight request. Its reply
+// must never overwrite the next selection, even if it crossed the cancellation.
+func (c *chatSession) cancelConfig() bool {
+	c.mu.Lock()
+	if !c.configuring || c.closed || c.client == nil {
+		c.mu.Unlock()
+		return false
+	}
+	c.configGen++
+	cancel := c.configCancel
+	c.configuring = false
+	c.configCancel = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	c.invalidate()
+	return true
+}
+
 // setConfig changes one session option by its fx config id. The mode and the
 // model go through here too: fx answers with the refreshed option set, which
 // is the only way the model list follows a provider switch, since no
@@ -3032,34 +3162,55 @@ func (c *chatSession) setConfig(configID, value string) {
 		c.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithTimeout(c.ctx, 20*time.Second)
+	c.configGen++
+	gen := c.configGen
 	c.configuring = true
+	c.configCancel = cancel
 	client, sid := c.client, c.sessionID
 	c.mu.Unlock()
 	c.invalidate()
 	advanced := configID == "effort" || configID == "fast" || configID == "ultrafast"
 	go func() {
-		ctx, cancel := context.WithTimeout(c.ctx, 20*time.Second)
 		defer cancel()
 		var result struct {
 			ConfigOptions []configOptionWire `json:"configOptions"`
 		}
-		err := client.Call(ctx, "session/set_config_option", map[string]string{"sessionId": sid, "configId": configID, "value": value}, &result)
+		err := client.CallCancelable(ctx, "session/set_config_option", map[string]string{"sessionId": sid, "configId": configID, "value": value}, &result)
 		if err != nil {
-			if advanced {
-				// An unsupported reasoning level is a setting problem, not a
-				// dead connection. Keep the conversation usable and show the
-				// rejection on the advanced settings panel.
-				c.mu.Lock()
-				c.advancedProblem = err.Error()
+			c.mu.Lock()
+			if c.closed || c.configGen != gen {
+				c.mu.Unlock()
+				return
+			}
+			if isCancelledRPCError(err) {
 				c.configuring = false
+				c.configCancel = nil
 				c.mu.Unlock()
 				c.invalidate()
 				return
 			}
+			if advanced {
+				// An unsupported reasoning level is a setting problem, not a
+				// dead connection. Keep the conversation usable and show the
+				// rejection on the advanced settings panel.
+				c.advancedProblem = err.Error()
+				c.configuring = false
+				c.configCancel = nil
+				c.mu.Unlock()
+				c.invalidate()
+				return
+			}
+			c.configCancel = nil
+			c.mu.Unlock()
 			c.fail(err)
 			return
 		}
 		c.mu.Lock()
+		if c.closed || c.configGen != gen {
+			c.mu.Unlock()
+			return
+		}
 		if len(result.ConfigOptions) > 0 {
 			c.configs = toConfigOptions(result.ConfigOptions)
 		} else if !advanced {
@@ -3078,6 +3229,7 @@ func (c *chatSession) setConfig(configID, value string) {
 			c.model = option.CurrentValue
 		}
 		c.configuring = false
+		c.configCancel = nil
 		c.mu.Unlock()
 		c.invalidate()
 	}()
@@ -3093,11 +3245,16 @@ func (c *chatSession) setAdvanced(effort string, fast, ultra bool) {
 		c.mu.Unlock()
 		return
 	}
+	batchCtx, batchCancel := context.WithCancel(c.ctx)
+	c.configGen++
+	gen := c.configGen
 	c.configuring = true
+	c.configCancel = batchCancel
 	client, sid := c.client, c.sessionID
 	c.mu.Unlock()
 	c.invalidate()
 	go func() {
+		defer batchCancel()
 		type request struct{ id, value string }
 		requests := []request{
 			{"effort", effort},
@@ -3109,14 +3266,31 @@ func (c *chatSession) setAdvanced(effort string, fast, ultra bool) {
 			if request.id == "effort" && strings.TrimSpace(request.value) == "" {
 				continue
 			}
-			ctx, cancel := context.WithTimeout(c.ctx, 20*time.Second)
+			c.mu.Lock()
+			if c.closed || c.configGen != gen {
+				c.mu.Unlock()
+				return
+			}
+			c.mu.Unlock()
+			ctx, cancel := context.WithTimeout(batchCtx, 20*time.Second)
 			var result struct {
 				ConfigOptions []configOptionWire `json:"configOptions"`
 			}
-			err := client.Call(ctx, "session/set_config_option", map[string]string{"sessionId": sid, "configId": request.id, "value": request.value}, &result)
+			err := client.CallCancelable(ctx, "session/set_config_option", map[string]string{"sessionId": sid, "configId": request.id, "value": request.value}, &result)
 			cancel()
 			c.mu.Lock()
+			if c.closed || c.configGen != gen {
+				c.mu.Unlock()
+				return
+			}
 			if err != nil {
+				if isCancelledRPCError(err) {
+					c.configuring = false
+					c.configCancel = nil
+					c.mu.Unlock()
+					c.invalidate()
+					return
+				}
 				problem = err.Error()
 				c.mu.Unlock()
 				continue
@@ -3134,8 +3308,13 @@ func (c *chatSession) setAdvanced(effort string, fast, ultra bool) {
 			c.mu.Unlock()
 		}
 		c.mu.Lock()
+		if c.closed || c.configGen != gen {
+			c.mu.Unlock()
+			return
+		}
 		c.advancedProblem = problem
 		c.configuring = false
+		c.configCancel = nil
 		c.mu.Unlock()
 		c.invalidate()
 	}()

@@ -152,7 +152,7 @@ func (c *Coordinator) startConsoleRun(s *ProjectWindow, title string, args ...st
 		// sign-in notice go away by itself.
 		run.done = func(code int) {
 			if code == 0 {
-				go s.refreshFxInfo()
+				go c.refreshAccountState(s)
 			}
 		}
 	}

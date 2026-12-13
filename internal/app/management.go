@@ -53,6 +53,8 @@ func (c *Coordinator) openManagement(s *ProjectWindow) {
 	s.closeHistory()
 	s.shell.Tools.Open = true
 	s.shell.Tools.Project = s.project
+	s.shell.Tools.GeminiAPIKeySet = geminiAPIKeyAvailable()
+	s.shell.Tools.ThemeSupported = c.fxTargetSnapshot().supports020()
 	// A mutation that is still running keeps the sheet busy across a close
 	// and reopen. Clearing Busy here let a second job start, and starting it
 	// cancelled the first one's scope: a running `fx upgrade` was killed
@@ -99,6 +101,9 @@ func (c *Coordinator) openManagement(s *ProjectWindow) {
 	if s.shell.Tools.AllowTool == "" {
 		s.shell.Tools.AllowTool = "read"
 	}
+	if s.shell.Tools.Page == "Rules" && s.shell.Tools.ThemeSupported && !s.shell.Tools.Busy {
+		c.loadThemeStateBackground(s)
+	}
 	s.invalidate()
 }
 
@@ -114,6 +119,7 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 		Close: func() {
 			s.cancelFeature("skills")
 			s.cancelFeature("management-read")
+			s.cancelFeature("theme-read")
 		},
 		PickDirectory: func() {
 			c.pickDirectory(s.winSnapshot(), "Choose additional workspace directory", func(dir string) { s.shell.Tools.Directory = dir; s.invalidate() })
@@ -141,34 +147,88 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 				if workspace == "" {
 					workspace = s.project
 				}
-				if st, err := os.Stat(workspace); err != nil || !st.IsDir() {
-					s.shell.Tools.Output = "The saved workspace no longer exists: " + workspace
-					s.shell.History.ResumeProblem = s.shell.Tools.Output
-					s.invalidate()
-					return
-				}
-				if target := c.sessionFor(workspace); target != nil && target.chat != nil && target.chat.status().SessionID == id {
-					s.closeHistory()
-					s.shell.Tools.Open = false
-					if w := target.winSnapshot(); w != nil && !w.IsDestroyed() {
-						w.Show()
-						w.Focus()
-					}
-					s.invalidate()
-					return
-				}
-				if target := c.sessionFor(workspace); target != nil && target.chat != nil && (target.chat.status().Busy || strings.TrimSpace(target.chatUI.Draft) != "") {
-					result, err := mygo.Dialog.Message(mygo.MessageOptions{Parent: s.winSnapshot(), Type: mygo.MessageQuestion, Title: "Resume saved session", Message: "The target project has an active turn or an unsent draft. Close its current connection and resume this saved session?", Buttons: []string{"Cancel", "Resume"}, DefaultButton: 0, CancelButton: 0})
-					if err != nil || result.Button != 1 {
+				access, problem := classifyWorkspacePath(workspace)
+				switch access {
+				case workspaceAvailable:
+					if target := c.sessionFor(workspace); target != nil && target.chat != nil && target.chat.status().SessionID == id {
+						s.closeHistory()
+						s.shell.Tools.Open = false
+						if w := target.winSnapshot(); w != nil && !w.IsDestroyed() {
+							w.Show()
+							w.Focus()
+						}
+						s.invalidate()
 						return
 					}
+					if target := c.sessionFor(workspace); target != nil && target.chat != nil && (target.chat.status().Busy || strings.TrimSpace(target.chatUI.Draft) != "") {
+						result, err := mygo.Dialog.Message(mygo.MessageOptions{Parent: s.winSnapshot(), Type: mygo.MessageQuestion, Title: "Resume saved session", Message: "The target project has an active turn or an unsent draft. Close its current connection and resume this saved session?", Buttons: []string{"Cancel", "Resume"}, DefaultButton: 0, CancelButton: 0})
+						if err != nil || result.Button != 1 {
+							return
+						}
+					}
+					if w := s.winSnapshot(); w == nil || w.IsDestroyed() {
+						return
+					}
+					s.shell.Tools.Open = false
+					s.closeHistory()
+					c.openProjectWithFlags(workspace, "--resume", id)
+				case workspaceConfirmedMissing:
+					// Already open in some window (for example after an earlier move)?
+					if target := c.sessionWithID(id); target != nil {
+						s.closeHistory()
+						s.shell.Tools.Open = false
+						if w := target.winSnapshot(); w != nil && !w.IsDestroyed() {
+							w.Show()
+							w.Focus()
+						}
+						s.invalidate()
+						return
+					}
+					canRecover := s.project != "" &&
+						filepath.Clean(s.project) != filepath.Clean(workspace) &&
+						c.fxTargetSnapshot().supports020()
+					if canRecover {
+						if curSt, curErr := os.Stat(s.project); curErr != nil || !curSt.IsDir() {
+							canRecover = false
+						}
+					}
+					if !canRecover {
+						s.shell.Tools.Output = problem
+						s.shell.History.ResumeProblem = problem
+						s.invalidate()
+						return
+					}
+					busyOrDraft := (s.chat != nil && s.chat.status().Busy) || strings.TrimSpace(s.chatUI.Draft) != "" || len(s.chatUI.Attachments) > 0
+					if !s.askRecoverMissingWorkspace(workspace, s.project, busyOrDraft) {
+						return
+					}
+					if c.quitting() {
+						return
+					}
+					if w := s.winSnapshot(); w != nil && w.IsDestroyed() {
+						return
+					}
+					// A native dialog can run a nested event loop. The original
+					// folder or another writer may have appeared during confirmation.
+					oldAccess, _ := classifyWorkspacePath(workspace)
+					currentAccess, _ := classifyWorkspacePath(s.project)
+					if oldAccess != workspaceConfirmedMissing || currentAccess != workspaceAvailable || c.sessionUse.inUse(id) || !c.fxTargetSnapshot().supports020() {
+						s.shell.Tools.Output = "Workspace or session changed. Refresh history and try again."
+						s.shell.History.ResumeProblem = s.shell.Tools.Output
+						s.invalidate()
+						return
+					}
+					s.shell.Tools.Open = false
+					s.shell.History.ResumeProblem = ""
+					s.closeHistory()
+					s.replaceConversationKept([]string{"--resume", id}, "", keptComposer{loadCwd: workspace})
+				default:
+					// Permission denied, offline volume, non-directory, or I/O
+					// failure: never silently rebind to the current project.
+					s.shell.Tools.Output = problem
+					s.shell.History.ResumeProblem = problem
+					s.invalidate()
 				}
-				if w := s.winSnapshot(); w == nil || w.IsDestroyed() {
-					return
-				}
-				s.shell.Tools.Open = false
-				s.closeHistory()
-				c.openProjectWithFlags(workspace, "--resume", id)
 			})
 		},
 	}
@@ -180,6 +240,116 @@ func (c *Coordinator) fxSupports018() bool {
 	return c.fxTargetSnapshot().supports018()
 }
 
+type workspaceAccessState int
+
+const (
+	workspaceAvailable workspaceAccessState = iota
+	workspaceConfirmedMissing
+	workspaceNotDirectory
+	workspacePermissionDenied
+	workspaceOfflineVolume
+	workspaceUnavailable
+)
+
+func classifyWorkspacePath(workspace string) (workspaceAccessState, string) {
+	return classifyWorkspacePathWithStat(workspace, os.Stat, runtime.GOOS)
+}
+
+func classifyWorkspacePathWithStat(workspace string, stat func(string) (os.FileInfo, error), goos string) (workspaceAccessState, string) {
+	clean := filepath.Clean(workspace)
+	st, err := stat(clean)
+	if err == nil {
+		if st.IsDir() {
+			return workspaceAvailable, ""
+		}
+		return workspaceNotDirectory, "The saved workspace is not a directory: " + workspace
+	}
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+		return workspacePermissionDenied, "Cannot access the saved workspace (permission denied): " + workspace
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		if mountRoot, ok := offlineVolumeRoot(clean, goos); ok {
+			if mount, mountErr := stat(mountRoot); mountErr != nil || !mount.IsDir() {
+				return workspaceOfflineVolume, "The saved workspace is on a volume that is currently unavailable: " + workspace
+			}
+		}
+		return workspaceConfirmedMissing, "The saved workspace no longer exists: " + workspace
+	}
+	return workspaceUnavailable, "The saved workspace is currently unavailable: " + workspace
+}
+
+// offlineVolumeRoot returns the external volume mount root when path points
+// beneath a removable/network mount namespace (/Volumes/<vol> on macOS,
+// <drive>:\ on Windows, or /media/<vol> / /mnt/<vol> on Linux).
+func offlineVolumeRoot(clean, goos string) (string, bool) {
+	switch goos {
+	case "darwin":
+		if strings.HasPrefix(clean, "/Volumes/") {
+			rest := strings.TrimPrefix(clean, "/Volumes/")
+			if rest != "" {
+				if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+					return "/Volumes/" + rest[:idx], true
+				}
+				return "/Volumes/" + rest, true
+			}
+		}
+	case "windows":
+		if vol := filepath.VolumeName(clean); vol != "" {
+			return vol + string(os.PathSeparator), true
+		}
+	case "linux":
+		for _, prefix := range []string{"/media/", "/mnt/"} {
+			if strings.HasPrefix(clean, prefix) {
+				rest := strings.TrimPrefix(clean, prefix)
+				if idx := strings.IndexByte(rest, '/'); idx > 0 {
+					return prefix + rest[:idx], true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func (c *Coordinator) sessionWithID(id string) *ProjectWindow {
+	if c == nil || id == "" {
+		return nil
+	}
+	c.mu.Lock()
+	sessions := append([]*ProjectWindow(nil), c.sessions...)
+	c.mu.Unlock()
+	for _, s := range sessions {
+		if s != nil && s.chat != nil && s.chat.status().SessionID == id {
+			return s
+		}
+	}
+	return nil
+}
+
+func (s *ProjectWindow) askRecoverMissingWorkspace(original, current string, busyOrDraft bool) bool {
+	message := fmt.Sprintf(
+		"The original workspace no longer exists:\n%s\n\nResume this saved session in the current project instead?\n%s",
+		original, current,
+	)
+	detail := "The current connection will close, and fx will move this saved session to the current project."
+	if busyOrDraft {
+		detail = "This window has an active turn or an unsent draft. Continuing closes the current connection and moves the saved session to the current project."
+	}
+	if s.confirmRecoverMissingDir != nil {
+		return s.confirmRecoverMissingDir(original, current, message+"\n\n"+detail)
+	}
+	result, err := mygo.Dialog.Message(mygo.MessageOptions{
+		Parent:        s.winSnapshot(),
+		Type:          mygo.MessageQuestion,
+		Title:         "Resume in current project",
+		Message:       message,
+		Detail:        detail,
+		Buttons:       []string{"Cancel", "Resume in current project"},
+		DefaultButton: 0,
+		CancelButton:  0,
+	})
+	return err == nil && result.Button == 1
+}
+
 // versionAllows018 parses a display label when no file identity has been
 // published yet. An unparseable label is allowed through.
 func versionAllows018(label string) bool {
@@ -188,6 +358,14 @@ func versionAllows018(label string) bool {
 		return true
 	}
 	return id.AtLeast(0, 0, 18)
+}
+
+func versionAllows020(label string) bool {
+	id := fxbin.ParseIdentity(label)
+	if !id.Exact {
+		return true
+	}
+	return id.AtLeast(0, 0, 20)
 }
 
 func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
@@ -213,6 +391,29 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 			s.invalidate()
 			return
 		}
+	case "google-api-key", "google-disconnect":
+		if !target.supports020() {
+			state.Output = "Google account actions require fx 0.0.20 or later."
+			s.invalidate()
+			return
+		}
+	case "theme-refresh", "theme-check", "theme-set":
+		if !target.supports020() {
+			state.ThemeSupported = false
+			state.ThemeProblem = "fx theme selection requires fx 0.0.20 or later."
+			state.Output = state.ThemeProblem
+			s.invalidate()
+			return
+		}
+		state.ThemeSupported = true
+		c.runThemeAction(s, action)
+		return
+	case "login", "logout":
+		if strings.TrimSpace(state.Provider) == "google" && !target.supports020() {
+			state.Output = "Google account actions require fx 0.0.20 or later."
+			s.invalidate()
+			return
+		}
 	}
 	if action == "sessions" {
 		c.openHistory(s)
@@ -229,6 +430,9 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 	}
 	if action == "allowlist-load" {
 		c.runAllowlist(s, "load", "", "", "", "")
+		if target.supports020() && !state.ThemeLoaded {
+			c.loadThemeStateBackground(s)
+		}
 		return
 	}
 	if action == "skills-load" {
@@ -310,8 +514,17 @@ func (c *Coordinator) finishManagement(s *ProjectWindow, action string, args []s
 	state := &s.shell.Tools
 	if confirm {
 		message := "Run fx " + strings.Join(args, " ") + "?"
+		buttons := []string{"Cancel", "Continue"}
 		if action == "doctor-fix" {
 			message = "Remove old terminal and side folders whose saved session is gone?"
+		}
+		if action == "logout" && strings.TrimSpace(state.Provider) == "google" {
+			message = "Sign out of Google on this device only? Your Google Account stays connected to fx."
+			buttons = []string{"Cancel", "Sign out"}
+		}
+		if action == "google-disconnect" {
+			message = "Sign out of Google and disconnect your Google Account from fx? Local fx data on this device is kept."
+			buttons = []string{"Cancel", "Disconnect"}
 		}
 		if action == "launch" {
 			message = "Start a new conversation with these launch options? The current connection will close; fx keeps its saved history."
@@ -326,7 +539,7 @@ func (c *Coordinator) finishManagement(s *ProjectWindow, action string, args []s
 			message = "Configure Slack through fx? fx opens the Slack authorization flow in your browser."
 		}
 		state.Busy = true
-		result, err := mygo.Dialog.Message(mygo.MessageOptions{Parent: s.winSnapshot(), Type: mygo.MessageQuestion, Title: "Confirm workspace action", Message: message, Buttons: []string{"Cancel", "Continue"}, DefaultButton: 0, CancelButton: 0})
+		result, err := mygo.Dialog.Message(mygo.MessageOptions{Parent: s.winSnapshot(), Type: mygo.MessageQuestion, Title: "Confirm workspace action", Message: message, Buttons: buttons, DefaultButton: 0, CancelButton: 0})
 		state.Busy = false
 		if err != nil || result.Button != 1 || c.quitting() {
 			return
@@ -339,8 +552,7 @@ func (c *Coordinator) finishManagement(s *ProjectWindow, action string, args []s
 		return
 	}
 	if action == "launch" {
-		state.Open = false
-		s.replaceConversationWithInstructions(args, instructions)
+		c.startLaunch(s, args, instructions)
 		return
 	}
 	// Interactive account setup still belongs to the in-window console, but
@@ -352,7 +564,7 @@ func (c *Coordinator) finishManagement(s *ProjectWindow, action string, args []s
 			break
 		}
 		fallthrough
-	case "login", "setup", "gateway-key", "teams", "launch-terminal":
+	case "login", "setup", "gateway-key", "google-api-key", "teams", "launch-terminal":
 		title := "fx " + strings.Join(args, " ")
 		if action == "launch-terminal" {
 			title = "Interactive fx"
@@ -370,7 +582,11 @@ func (c *Coordinator) finishManagement(s *ProjectWindow, action string, args []s
 		}
 		run.done = func(code int) {
 			if code == 0 {
-				go s.refreshFxInfo()
+				if action == "launch-terminal" {
+					go s.refreshFxInfo()
+				} else {
+					go c.refreshAccountState(s)
+				}
 			}
 			if action == "launch-terminal" {
 				c.refreshSavedLists()
@@ -618,10 +834,91 @@ func (c *Coordinator) runManagementJob(s *ProjectWindow, action string, args []s
 			}
 			s.invalidate()
 			if runErr == nil {
-				go s.refreshFxInfo()
+				switch action {
+				case "logout", "google-disconnect", "provider-set":
+					go c.refreshAccountState(s)
+				default:
+					go s.refreshFxInfo()
+				}
 			}
 		})
 	}()
+}
+
+// geminiAPIKeyAvailable checks only whether GEMINI_API_KEY is non-empty in the
+// environment. Its value is never copied into arguments, forms, or logs.
+func geminiAPIKeyAvailable() bool {
+	return strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != ""
+}
+
+// refreshAccountState refreshes coordinator auth state, default provider,
+// available models, and every open window's fx status after login, logout,
+// Google disconnect, or default provider change — without closing or disrupting
+// any active conversation.
+func (c *Coordinator) refreshAccountState(s *ProjectWindow) {
+	if c == nil || c.quitting() {
+		return
+	}
+	fxPath := c.fxPathSnapshot()
+	dir := ""
+	if s != nil {
+		dir = s.project
+	}
+	if fxPath != "" {
+		auth := readFxAuth(fxPath, dir)
+		c.mu.Lock()
+		c.fxAuth = auth
+		sessions := append([]*ProjectWindow(nil), c.sessions...)
+		c.mu.Unlock()
+		for _, win := range sessions {
+			if win != nil && win != s {
+				win.startFxRefresh()
+			}
+		}
+	}
+	if s != nil {
+		s.refreshFxInfo()
+	}
+	if s != nil && fxPath != "" && dir != "" {
+		ctx, cancel := context.WithTimeout(s.lifetime(), fxTimeout)
+		providerText, provErr := managementRead(ctx, fxPath, dir, "config", "get", "provider")
+		modelsText, modelsErr := managementReadJSON(ctx, fxPath, dir, "models", "--json")
+		cancel()
+		var defaultProvider string
+		if provErr == nil {
+			defaultProvider = strings.TrimSpace(providerText)
+		}
+		var modelList []chrome.ModelInfo
+		var modelsOK bool
+		if modelsErr == nil {
+			var parsed FxModels
+			if json.Unmarshal([]byte(modelsText), &parsed) == nil {
+				for _, m := range parsed.Models {
+					modelList = append(modelList, chrome.ModelInfo{ID: m.ID, Source: m.Source})
+				}
+				if len(modelList) == 0 {
+					for _, id := range parsed.IDs {
+						modelList = append(modelList, chrome.ModelInfo{ID: id})
+					}
+				}
+				modelsOK = true
+			}
+		}
+		geminiSet := geminiAPIKeyAvailable()
+		s.dispatch(func() {
+			st := &s.shell.Tools
+			st.GeminiAPIKeySet = geminiSet
+			if defaultProvider != "" {
+				st.ProviderDefault = defaultProvider
+			}
+			if modelsOK {
+				st.Models = modelList
+				st.ModelsProblem = ""
+			}
+			s.invalidate()
+		})
+	}
+	mygo.App.WhenReady(c.invalidateFxWindows)
 }
 
 // managementOutput bounds one captured stream. Each stream keeps its own

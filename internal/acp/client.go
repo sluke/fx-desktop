@@ -446,6 +446,17 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 // reports the assigned request ID after registering the pending slot and
 // before writing the frame to the peer.
 func (c *Client) CallWithID(ctx context.Context, method string, params any, result any, onID func(string)) error {
+	return c.call(ctx, method, params, result, onID, false)
+}
+
+// CallCancelable finishes the frame before sending $/cancel_request. Interrupting
+// a partial write would tear down the entire ACP connection. Use this only for
+// methods supporting request cancellation, never for session/prompt.
+func (c *Client) CallCancelable(ctx context.Context, method string, params, result any) error {
+	return c.call(ctx, method, params, result, nil, true)
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, result any, onID func(string), cancelRPC bool) error {
 	c.mu.Lock()
 	c.next++
 	key := strconv.FormatUint(c.next, 10)
@@ -462,7 +473,14 @@ func (c *Client) CallWithID(ctx context.Context, method string, params any, resu
 		return err
 	}
 	payload = append(payload, '\n')
-	writeCtx, cancelWrite := context.WithTimeout(ctx, writeTimeout)
+	writeParent := ctx
+	if cancelRPC {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		writeParent = context.WithoutCancel(ctx)
+	}
+	writeCtx, cancelWrite := context.WithTimeout(writeParent, writeTimeout)
 	err = c.enqueueWrite(writeCtx, payload, nil)
 	cancelWrite()
 	if err == nil {
@@ -470,6 +488,9 @@ func (c *Client) CallWithID(ctx context.Context, method string, params any, resu
 		case p := <-ch:
 			return decodeReply(p, method, result)
 		case <-ctx.Done():
+			if cancelRPC {
+				_ = c.Notify("$/cancel_request", map[string]any{"requestId": json.RawMessage(key)})
+			}
 			return ctx.Err()
 		case <-c.done:
 			err = c.Err()

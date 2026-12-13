@@ -231,7 +231,7 @@ func reviewFiles(host func() Host, p Palette) {
 // reviewFileRow is one path in the index.
 func reviewFileRow(host func() Host, p Palette, ch Change) {
 	selected := func() bool { return host().Review.Selected == ch.Path }
-	row := ui.Row().Style(s.Width(s.Fill), s.Padding(Space2, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
+	row := ui.ButtonBase().Label("Review "+ch.Path).Style(s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(Space2, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
 	row.OnClick(func() {
 		if fn := host().Actions.SelectChange; fn != nil {
 			fn(ch.Path)

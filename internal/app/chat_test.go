@@ -52,6 +52,7 @@ func TestChatACPProcess(t *testing.T) {
 	// this fx takes a file's content in the prompt. Both are read from what
 	// the client sent, so a block the GUI shaped wrongly fails here.
 	workspace := ""
+	paged := os.Getenv("FX_DESKTOP_ACP_TEST_HISTORY_PAGES") == "1"
 	embedded := os.Getenv("FX_DESKTOP_ACP_TEST_NO_EMBEDDED_CONTEXT") != "1"
 	configOptions := func() []map[string]any {
 		return []map[string]any{
@@ -100,7 +101,7 @@ func TestChatACPProcess(t *testing.T) {
 			}
 			out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"protocolVersion": protocol, "agentCapabilities": map[string]any{
 				"promptCapabilities": map[string]bool{"image": true, "audio": false, "embeddedContext": embedded},
-				"_meta":              map[string]any{"fx": map[string]bool{"steering": steering}},
+				"_meta":              map[string]any{"fx": map[string]bool{"steering": steering, "historyPages": paged}},
 			}}})
 		case "session/new", "session/load":
 			// fx only inherits ~/.fx/mcp.json when the client asks. Make the
@@ -112,12 +113,21 @@ func TestChatACPProcess(t *testing.T) {
 				Meta struct {
 					FX struct {
 						ProfileMcpServers bool `json:"profileMcpServers"`
+						Pages             bool `json:"historyPages"`
 					} `json:"fx"`
 				} `json:"_meta"`
 			}
 			json.Unmarshal(p.Params, &opening)
 			if opening.Cwd == "" || !opening.Meta.FX.ProfileMcpServers {
 				out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "error": acp.Error{Code: -32602, Message: "client did not opt into profile MCP servers"}})
+				continue
+			}
+			if opening.Meta.FX.Pages != (paged && p.Method == "session/load") {
+				out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "error": acp.Error{Code: -32602, Message: "unexpected history negotiation"}})
+				continue
+			}
+			if want := os.Getenv("FX_DESKTOP_ACP_TEST_ORIGINAL_CWD"); want != "" && (want != opening.Cwd || os.Getenv("PWD") == want) {
+				out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "error": acp.Error{Code: -32602, Message: "wrong migration cwd"}})
 				continue
 			}
 			workspace = opening.Cwd
@@ -132,7 +142,13 @@ func TestChatACPProcess(t *testing.T) {
 			if os.Getenv("FX_DESKTOP_ACP_TEST_COMMANDS") == "1" {
 				update(map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []map[string]string{{"name": "compact"}}})
 			}
-			out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"sessionId": "fixture-session", "configOptions": configOptions(), "modes": modes()}})
+			result := map[string]any{"sessionId": "fixture-session", "configOptions": configOptions(), "modes": modes()}
+			if opening.Meta.FX.Pages {
+				out.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": "fixture-session", "update": map[string]any{"sessionUpdate": "session_info_update"}, "_meta": map[string]any{"fx": map[string]any{"historyNewestEnd": true}}}})
+				update(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "done-tool", "title": "Corrected"})
+				result["_meta"] = map[string]any{"fx": map[string]any{"historyCursor": map[string]int{"seq": 7}}}
+			}
+			out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": result})
 		case "session/prompt":
 			if path := os.Getenv("FX_DESKTOP_ACP_TEST_PROMPTS"); path != "" {
 				f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -1218,5 +1234,38 @@ func TestFinishedTurnSettlesReopenedToolAndLateStream(t *testing.T) {
 	got := c.snapshotForView().Messages
 	if !got[tool].Done || !got[text].Done || got[text].Text != "first late" || len(c.reopenedTools) != 0 || len(c.streams) != 0 {
 		t.Fatalf("finish left unsettled state: %+v", got)
+	}
+}
+
+func TestChatNegotiatesPagingOnlyForSupportedLoads(t *testing.T) {
+	for _, mode := range []string{"legacy", "new", "load"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("FX_DESKTOP_ACP_TEST_REPLAY_TOOL", "1")
+			if mode != "legacy" {
+				t.Setenv("FX_DESKTOP_ACP_TEST_HISTORY_PAGES", "1")
+			}
+			var args []string
+			if mode != "new" {
+				args = []string{"--resume", "fixture-session"}
+			}
+			gone := ""
+			if mode == "load" {
+				gone = filepath.Join(t.TempDir(), "gone")
+				t.Setenv("FX_DESKTOP_ACP_TEST_ORIGINAL_CWD", gone)
+			}
+			c := chatFixtureSetup(t, func(c *chatSession) { c.loadCwd = gone }, args...)
+			s := c.snapshot()
+			if s.HasOlderHistory != (mode == "load") || s.HistoryPages != (mode != "legacy") {
+				t.Fatalf("history flags %+v", s)
+			}
+			if mode == "load" {
+				c.mu.Lock()
+				marked := c.historyNewestEnd
+				c.mu.Unlock()
+				if !marked || len(s.Messages) != 3 || s.Messages[2].Title != "Corrected" || !s.Messages[2].Done {
+					t.Fatalf("load boundary or title update lost: %+v", s.Messages)
+				}
+			}
+		})
 	}
 }

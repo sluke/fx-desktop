@@ -63,6 +63,10 @@ type ProjectWindow struct {
 	// paused queue when an interrupted turn is continued. Nil uses the
 	// native dialog. A test supplies the answer.
 	confirmContinue func(message string) bool
+	// confirmRecoverMissingDir answers the dialog that offers to resume a
+	// saved session whose original workspace disappeared inside the current
+	// project. Nil uses the native dialog.
+	confirmRecoverMissingDir func(original, current, message string) bool
 	// draftVersion names submissions; draftRevision counts composer edits and
 	// draftSeen is the text the last count was taken at (§B5). App loop only,
 	// like chatUI.
@@ -166,10 +170,15 @@ func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 	c := s.coord
 	snapshot := s.chat.snapshotForView()
 	mentionFiles, mentionLoading, mentionProblem, mentionEpoch := c.sessionMentionFiles(s)
+	mentionRecent, mentionRecentEpoch := c.sessionRecentMentionFiles(s)
 	return chrome.ConversationHost{
 		Project: filepath.Base(s.project), Model: snapshot.Model, Problem: snapshot.Problem, Messages: snapshot.Messages, TranscriptSeq: snapshot.TranscriptSeq, Notices: snapshot.Notices,
 		Ready: snapshot.Ready, Busy: snapshot.Busy, Stopping: snapshot.Stopping, ConfigChanging: snapshot.ConfigChanging, Permission: snapshot.Permission,
-		CanSteer: snapshot.Steering, Queued: snapshot.Queued, PausedQueued: snapshot.PausedQueued,
+		HasOlderHistory: snapshot.HasOlderHistory, HistoryLoading: snapshot.HistoryLoading,
+		HistoryDamaged: snapshot.HistoryDamaged, HistoryProblem: snapshot.HistoryProblem,
+		HistoryCursorKey: snapshot.HistoryCursorKey, LoadOlderHistory: s.chat.loadOlderHistory,
+		CancelConfig: s.chat.cancelConfig,
+		CanSteer:     snapshot.Steering, Queued: snapshot.Queued, PausedQueued: snapshot.PausedQueued,
 		ResumeQueued: s.resumeQueued, DiscardQueued: s.discardQueued,
 		Recovery: snapshot.Recovery, Thought: snapshot.Thought,
 		Configs: snapshot.Configs, Modes: snapshot.Modes, Mode: snapshot.Mode,
@@ -183,12 +192,14 @@ func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 		RemoveAttachment: func(id uint64) { c.removeAttachment(s, id) },
 		MentionFiles:     mentionFiles, MentionLoading: mentionLoading, MentionProblem: mentionProblem,
 		MentionEpoch: mentionEpoch, MentionRoot: s.project,
-		CanMention:   snapshot.Files,
-		OpenMentions: func() { c.openMentions(s) },
-		Preparing:    s.preparingSubmit(),
-		Send:         s.sendDraft,
-		DraftEdited:  s.draftEdited,
-		Stop:         s.chat.stopTurn, ChoosePermission: s.chat.choosePermission, SetConfig: s.chat.setConfig,
+		MentionRecent: mentionRecent, MentionRecentEpoch: mentionRecentEpoch,
+		MentionAccepted: func(path string) { c.recordRecentMention(s.project, path) },
+		CanMention:      snapshot.Files,
+		OpenMentions:    func() { c.openMentions(s) },
+		Preparing:       s.preparingSubmit(),
+		Send:            s.sendDraft,
+		DraftEdited:     s.draftEdited,
+		Stop:            s.chat.stopTurn, ChoosePermission: s.chat.choosePermission, SetConfig: s.chat.setConfig,
 		Changed: s.invalidate,
 	}
 }
@@ -304,6 +315,7 @@ func (s *ProjectWindow) optionalHosts(c *Coordinator) (
 		// owns when it is not showing (P5).
 		s.cancelFeature("skills")
 		s.cancelFeature("management-read")
+		s.cancelFeature("theme-read")
 	}
 	if s.shell.History.Open {
 		history = c.sessionHistory(s)
@@ -703,11 +715,10 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 	}
 	project = filepath.Clean(project)
 	modelFlag := os.Getenv("FX_DESKTOP_MODEL")
-	if modelFlag != "" {
-		args = append([]string{"--model", modelFlag}, args...)
-	}
+	args = resolveConversationArgs(args, "", modelFlag)
+	effectiveModel := explicitModelFlag(args)
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &ProjectWindow{coord: c, project: project, ctx: ctx, cancel: cancel, shell: chrome.DefaultShell(), started: time.Now(), model: modelFlag, stop: make(chan struct{})}
+	s := &ProjectWindow{coord: c, project: project, ctx: ctx, cancel: cancel, shell: chrome.DefaultShell(), started: time.Now(), model: effectiveModel, stop: make(chan struct{})}
 	// The caller has just checked that the folder exists, so this reads a
 	// path that is known to answer.
 	if info, err := os.Stat(project); err == nil {
@@ -957,6 +968,101 @@ type keptComposer struct {
 	attachments      []chrome.Attachment
 	continueRecovery bool
 	paused           []queuedPrompt
+	// loadCwd overrides the cwd sent in session/load when resuming a session
+	// whose original workspace directory no longer exists while fx itself runs
+	// in the user's current project directory.
+	loadCwd string
+}
+
+// resolveConversationArgs computes the final launch flags for a new or resumed
+// conversation:
+//   - Resume flags (--resume, -c, --continue) preserve the saved session's
+//     model unless --model was explicitly passed; neither FX_DESKTOP_MODEL nor
+//     the previous conversation's model is injected.
+//   - Explicit --model always wins over FX_DESKTOP_MODEL and any previous model;
+//     duplicate --model flags are collapsed to the last value.
+//   - Explicit --provider forbids implicitly inheriting the previous session's
+//     model or FX_DESKTOP_MODEL so fx resolves the new provider's own
+//     configured, env, or default model.
+//   - Otherwise (e.g. a fresh conversation or a speed-only switch such as
+//     --ultrafast), FX_DESKTOP_MODEL takes precedence over inheriting the
+//     previous conversation's active model.
+func resolveConversationArgs(args []string, previousModel, desktopModel string) []string {
+	cleaned := make([]string, 0, len(args))
+	var explicitModel string
+	hasExplicitModel := false
+	hasExplicitProvider := false
+	hasResume := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--model":
+			if i+1 < len(args) {
+				i++
+				explicitModel = strings.TrimSpace(args[i])
+				hasExplicitModel = explicitModel != ""
+			}
+			continue
+		case strings.HasPrefix(arg, "--model="):
+			explicitModel = strings.TrimSpace(strings.TrimPrefix(arg, "--model="))
+			hasExplicitModel = explicitModel != ""
+			continue
+		case arg == "--provider":
+			if i+1 < len(args) {
+				if strings.TrimSpace(args[i+1]) != "" {
+					hasExplicitProvider = true
+				}
+				cleaned = append(cleaned, arg, args[i+1])
+				i++
+				continue
+			}
+		case strings.HasPrefix(arg, "--provider="):
+			provider := strings.TrimSpace(strings.TrimPrefix(arg, "--provider="))
+			if provider != "" {
+				hasExplicitProvider = true
+				cleaned = append(cleaned, "--provider", provider)
+			}
+			continue
+		case arg == "--resume":
+			hasResume = true
+			if i+1 < len(args) {
+				cleaned = append(cleaned, arg, args[i+1])
+				i++
+				continue
+			}
+		case strings.HasPrefix(arg, "--resume="), arg == "-c", arg == "--continue":
+			hasResume = true
+		}
+		cleaned = append(cleaned, arg)
+	}
+	if hasExplicitModel {
+		return append(cleaned, "--model", explicitModel)
+	}
+	if hasResume || hasExplicitProvider {
+		return cleaned
+	}
+	model := strings.TrimSpace(desktopModel)
+	if model == "" {
+		model = strings.TrimSpace(previousModel)
+	}
+	if model != "" {
+		return append([]string{"--model", model}, cleaned...)
+	}
+	return cleaned
+}
+
+func explicitModelFlag(args []string) string {
+	var model string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--model" && i+1 < len(args):
+			i++
+			model = strings.TrimSpace(args[i])
+		case strings.HasPrefix(args[i], "--model="):
+			model = strings.TrimSpace(strings.TrimPrefix(args[i], "--model="))
+		}
+	}
+	return model
 }
 
 func (s *ProjectWindow) replaceConversationKept(args []string, instructions string, kept keptComposer) {
@@ -964,25 +1070,18 @@ func (s *ProjectWindow) replaceConversationKept(args []string, instructions stri
 		return
 	}
 	previous := s.chat
-	model := os.Getenv("FX_DESKTOP_MODEL")
-	inheritModel := true
-	for _, arg := range args {
-		if arg == "--model" || arg == "--resume" || arg == "-c" || arg == "--continue" {
-			inheritModel = false
-		}
+	previousModel := ""
+	if previous != nil {
+		previousModel = previous.status().Model
 	}
-	if previous != nil && inheritModel && model == "" {
-		model = previous.status().Model
-	}
-	if model != "" {
-		args = append([]string{"--model", model}, args...)
-	}
+	args = resolveConversationArgs(args, previousModel, os.Getenv("FX_DESKTOP_MODEL"))
 	target := s.coord.fxTargetSnapshot()
 	next := newChatSession(target.path, s.project, args, s.invalidate)
 	next.bindIdentity(target.identity)
 	next.chatChanged = s.invalidateChat
 	next.stats = s.coord.stats
 	next.systemInstructions = instructions
+	next.loadCwd = kept.loadCwd
 	next.continueRecovery = kept.continueRecovery
 	if kept.continueRecovery {
 		next.adoptPaused(kept.paused)

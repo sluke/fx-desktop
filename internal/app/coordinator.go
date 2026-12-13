@@ -76,6 +76,9 @@ type Coordinator struct {
 	// independent of which windows are visible (T9). History deletion and
 	// conversation restore meet here.
 	sessionUse sessionRegistry
+	// recentMentions tracks bounded per-project recently used files so bare
+	// @ prioritizes recent files before instruction files and normal files.
+	recentMentions recentMentionStore
 	// windowSeq names windows for the app's lifetime. It is monotonic and
 	// never reused, so a queued closure cannot address a later window.
 	windowSeq  uint64
@@ -828,6 +831,20 @@ func (t fxTarget) supports018() bool {
 		return true
 	}
 	return t.identity.AtLeast(0, 0, 18)
+}
+
+// supports020 reports whether the resolved fx executable may receive 0.0.20
+// commands (such as Google account actions or `fx theme`). Unknown and dev
+// builds stay enabled so fx can answer for itself; exact releases before
+// 0.0.20 return false. This is independent of configRelease().
+func (t fxTarget) supports020() bool {
+	if t.identity.Raw == "" && t.identity.Label == "" {
+		return versionAllows020(t.version)
+	}
+	if !t.identity.Exact {
+		return true
+	}
+	return t.identity.AtLeast(0, 0, 20)
 }
 
 func (t fxTarget) configRelease() string {

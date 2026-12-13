@@ -1,6 +1,7 @@
 package chrome
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -869,4 +870,133 @@ func TestConversationPausedQueueVisibleWhenIdleAndActionable(t *testing.T) {
 	publish()
 	mustHave(t, ts, "Not sent · discarded", "upstream error")
 	mustNotHave(t, ts, "Send queued", "2 queued messages paused (not sent)")
+}
+
+func TestHistoryHeaderSurvivesEmptyPageAndRetry(t *testing.T) {
+	state := ConversationState{}
+	loads := 0
+	h := ConversationHost{Ready: true, HasOlderHistory: true, HistoryCursorKey: "first", LoadOlderHistory: func() bool { loads++; return true }}
+	ts, publish := testPublishedConversation(&state, &h, 840, 680)
+	if err := ts.Click("Load earlier messages"); err != nil || loads != 1 {
+		t.Fatalf("load: %v count=%d", err, loads)
+	}
+	h.HistoryProblem = "temporary"
+	publish()
+	if err := ts.Click("Retry loading earlier messages"); err != nil || loads != 2 {
+		t.Fatalf("retry: %v count=%d", err, loads)
+	}
+	h.HistoryProblem = ""
+	h.HasOlderHistory = false
+	h.HistoryDamaged = true
+	h.Messages = []ChatMessage{{ID: 1, Role: "assistant", Text: "kept", Done: true}}
+	publish()
+	mustHave(t, ts, "Earlier history unavailable", "kept")
+	h.HistoryDamaged = false
+	h.Messages = append([]ChatMessage{{ID: 2, Role: "user", Text: "older", Done: true}}, h.Messages...)
+	publish()
+	mustHave(t, ts, "older", "kept")
+	mustNotHave(t, ts, "Earlier history unavailable")
+	if err := ts.Click("Copy response"); err != nil {
+		t.Fatal(err)
+	}
+	mustHave(t, ts, "Copied")
+}
+
+func TestCancelConfigButtonPreservesComposer(t *testing.T) {
+	state := ConversationState{Draft: "unsent"}
+	calls := 0
+	h := ConversationHost{Ready: true, ConfigChanging: true, CancelConfig: func() bool { calls++; return true }}
+	ts, publish := testPublishedConversation(&state, &h, 720, 480)
+	if err := ts.Click("Cancel setting change"); err != nil || calls != 1 {
+		t.Fatalf("cancel dispatch %d: %v", calls, err)
+	}
+	h.ConfigChanging = false
+	publish()
+	if state.Draft != "unsent" {
+		t.Fatal("cancel lost draft")
+	}
+	mustNotHave(t, ts, "Cancel setting change")
+}
+
+func TestHistoryScrollLoadsOnceAndPreservesAnchor(t *testing.T) {
+	state := ConversationState{}
+	calls := 0
+	h := ConversationHost{Ready: true, HasOlderHistory: true, HistoryCursorKey: "page-1", LoadOlderHistory: func() bool { calls++; return true }}
+	for i := 1; i <= 80; i++ {
+		h.Messages = append(h.Messages, ChatMessage{ID: uint64(i), Role: "user", Text: "newer", Done: true})
+	}
+	ts, publish := testPublishedConversation(&state, &h, 860, 600)
+	for range 4 {
+		ts.Advance(20 * time.Millisecond)
+		ts.Frame()
+	}
+	if calls != 0 {
+		t.Fatal("loaded before scrolling")
+	}
+	state.List.ScrollBy(-100000)
+	for range 6 {
+		ts.Advance(20 * time.Millisecond)
+		ts.Frame()
+	}
+	if calls != 1 {
+		first, last := state.List.Visible()
+		t.Fatalf("calls=%d viewport=%d..%d", calls, first, last)
+	}
+	var older []ChatMessage
+	for i := 81; i <= 100; i++ {
+		older = append(older, ChatMessage{ID: uint64(i), Role: "user", Text: "older", Done: true})
+	}
+	h.Messages = append(older, h.Messages...)
+	h.HistoryCursorKey = "page-2"
+	publish()
+	for range 4 {
+		ts.Advance(20 * time.Millisecond)
+		ts.Frame()
+	}
+	if first, last := state.List.Visible(); first > 21 || last <= 21 || calls != 1 {
+		t.Fatalf("anchor lost after prepend: %d..%d calls=%d", first, last, calls)
+	}
+
+	state.List.ScrollBy(-100000)
+	for range 5 {
+		ts.Advance(20 * time.Millisecond)
+		ts.Frame()
+	}
+	if calls != 2 {
+		t.Fatalf("returning to top did not load next page: %d", calls)
+	}
+}
+
+func TestConversationRouterFilterDispatchesFullID(t *testing.T) {
+	state := ConversationState{}
+	configs := fixtureConfigs()
+	model := &configs[1]
+	for i := 0; i < 10; i++ {
+		model.Options = append(model.Options, ConfigChoice{
+			Name: fmt.Sprintf("Other %d", i), Value: fmt.Sprintf("example/%d", i),
+		})
+	}
+	model.Options = append(model.Options, ConfigChoice{Name: "Auto Router", Value: "vercel/auto"})
+	var got [][2]string
+	h := ConversationHost{Ready: true, Configs: configs, SetConfig: func(id, value string) {
+		got = append(got, [2]string{id, value})
+	}}
+	ts := ui.NewTester(func() { Conversation(&state, h) }, 900, 800)
+	ts.Frame()
+	if err := ts.Click("glm-5.3-flash"); err != nil {
+		t.Fatal(err)
+	}
+	ts.Frame()
+	if err := ts.Click("Filter…"); err != nil {
+		t.Fatal(err)
+	}
+	ts.Type("VERCEL/AU")
+	mustHave(t, ts, "Auto Router")
+	mustNotHave(t, ts, "Other 0")
+	if err := ts.Click("Auto Router"); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != [2]string{"model", "vercel/auto"} {
+		t.Fatalf("router selection = %v", got)
+	}
 }

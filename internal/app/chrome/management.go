@@ -30,13 +30,16 @@ type ManagementState struct {
 	Details          []DetailSection
 	Doctor           []DoctorCheck
 	Credits          string
-	SlackLoaded      bool
-	Slack            SlackStatus
-	SlackProblem     string
-	GitHub           GitHubState
-	Models           []ModelInfo
-	ModelQuery       string
-	ModelsProblem    string
+	// GeminiAPIKeySet reports only whether GEMINI_API_KEY is present in the
+	// process environment. Its value is never stored, logged or displayed.
+	GeminiAPIKeySet bool
+	SlackLoaded     bool
+	Slack           SlackStatus
+	SlackProblem    string
+	GitHub          GitHubState
+	Models          []ModelInfo
+	ModelQuery      string
+	ModelsProblem   string
 	// MCP reads are structured from fx's --json output, never guessed.
 	MCPServers            []MCPServerInfo
 	MCPDetail             *MCPServerDetail
@@ -61,6 +64,35 @@ type ManagementState struct {
 	Skills        []SkillInfo
 	SkillQuery    string
 	SkillProblem  string
+	// Theme state reads and applies fx's own theme via `fx theme list/show/check/set --json`.
+	ThemeSupported     bool
+	ThemeRevision      uint64
+	ThemeLoaded        bool
+	ThemeValue         string
+	ThemeShown         string
+	ThemeOrigin        string
+	ThemeVariable      string
+	ThemeSource        string
+	ThemeMode          string
+	ThemeFile          string
+	ThemeProblems      []string
+	ThemeList          []ThemeInfo
+	ThemeInput         string
+	ThemeCheckSummary  string
+	ThemeCheckProblems []string
+	ThemeProblem       string
+}
+
+// ThemeInfo is one theme row reported by `fx theme list --json`.
+type ThemeInfo struct {
+	Name    string
+	Source  string
+	Mode    string
+	About   string
+	File    string
+	Mod     string
+	Problem string
+	Current bool
 }
 
 // SkillInfo is one skill found in fx's workspace or global discovery roots.
@@ -369,7 +401,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 							section("Provider")
 							ui.RadioGroup(func() {
 								choiceProvider := bindFormValue(&state.Provider)
-								for _, provider := range []string{"", "vercel", "codex", "grok"} {
+								for _, provider := range []string{"", "vercel", "google", "codex", "grok"} {
 									label := provider
 									if label == "" {
 										label = "Choose in terminal"
@@ -382,6 +414,13 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 							})
 							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Sign in", "login"); button("Sign out", "logout") })
 							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Configure Gateway key", "gateway-key"); button("Choose team", "teams") })
+							ui.Row().Style(style.Gap(Space4)).Children(func() {
+								button("Configure Gemini key", "google-api-key")
+								button("Disconnect Google Account", "google-disconnect")
+							})
+							if state.GeminiAPIKeySet {
+								badge("GEMINI_API_KEY")
+							}
 							ui.Box().Style(style.Height(1))
 							field("Default provider for new conversations", &state.ProviderDefault)
 							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Set default provider", "provider-set") })
@@ -994,6 +1033,76 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 								button("Project schema", "config-schema-project")
 								button("Migrate legacy display settings", "settings-migrate")
 							})
+							if state.ThemeSupported {
+								section("fx theme")
+								button("Refresh themes", "theme-refresh")
+								if state.ThemeLoaded {
+									ui.Column().Style(style.Width(style.Fill), style.Gap(Space2), style.Padding(Space4, Space5), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+										mono(ui.Text("Active fx theme")).Style(style.FontSize(TypeLabel), style.TextColor(p.Accent))
+										factRow("Shown", state.ThemeShown)
+										factRow("Value", state.ThemeValue)
+										factRow("Origin", state.ThemeOrigin)
+										factRow("Source", state.ThemeSource)
+										factRow("Mode", state.ThemeMode)
+										factRow("File", state.ThemeFile)
+										if state.ThemeVariable != "" {
+											factRow("Override", state.ThemeVariable)
+										}
+										for _, prob := range state.ThemeProblems {
+											ui.Text(prob).Style(style.FontSize(TypeLabel), style.TextColor(p.Warn))
+										}
+									})
+								}
+								if len(state.ThemeList) > 0 {
+									ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(220)).Children(func() {
+										ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
+											for _, theme := range state.ThemeList {
+												theme := theme
+												ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+													ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
+														name := theme.Name
+														if theme.Current {
+															name += " · active"
+														}
+														ui.Text(name).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+														ui.Text(theme.Source).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+														ui.Text(theme.Mode).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+														ui.Button("Use").Label("Use theme "+theme.Name).Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(state.Busy || h.Run == nil).OnClick(func() {
+															if !state.Busy && h.Run != nil {
+																state.ThemeInput = theme.Name
+																h.Run("theme-set")
+															}
+														})
+													})
+													if theme.About != "" {
+														ui.Text(theme.About).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+													}
+													if theme.File != "" {
+														ui.Text(theme.File).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+													}
+													if theme.Problem != "" {
+														ui.Text(theme.Problem).Style(style.FontSize(TypeLabel), style.TextColor(p.Warn))
+													}
+												})
+											}
+										})
+									})
+								}
+								field("Theme name or file", &state.ThemeInput)
+								ui.Row().Style(style.Gap(Space4)).Children(func() {
+									button("Apply theme", "theme-set")
+									button("Check theme", "theme-check")
+								})
+								if state.ThemeCheckSummary != "" {
+									ui.Text(state.ThemeCheckSummary).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+								}
+								for _, prob := range state.ThemeCheckProblems {
+									ui.Text(prob).Style(style.FontSize(TypeLabel), style.TextColor(p.Warn))
+								}
+								if state.ThemeProblem != "" {
+									ui.Text(state.ThemeProblem).Style(style.FontSize(TypeLabel), style.TextColor(p.Danger))
+								}
+							}
 							section("Experimental workspace capture")
 							ui.Row().Style(style.Gap(Space4)).Children(func() {
 								button("Enable capture", "capture-on")

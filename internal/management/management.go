@@ -113,14 +113,18 @@ func command(action string, form Form, checkFS bool) ([]string, bool, error) {
 	provider := strings.TrimSpace(form.Provider)
 	switch action {
 	case "login", "logout":
-		if provider != "" && provider != "vercel" && provider != "codex" && provider != "grok" {
-			return nil, false, fmt.Errorf("Choose default, vercel, codex or grok")
+		if provider != "" && provider != "vercel" && provider != "google" && provider != "codex" && provider != "grok" {
+			return nil, false, fmt.Errorf("Choose default, vercel, google, codex or grok")
 		}
 		args := []string{action}
 		if provider != "" {
 			args = append(args, provider)
 		}
 		return args, action == "logout", nil
+	case "google-api-key":
+		return []string{"login", "google", "--api-key"}, false, nil
+	case "google-disconnect":
+		return []string{"logout", "google", "--disconnect"}, true, nil
 	case "gateway-key", "setup":
 		// fx 0.0.17 deprecated `fx setup` and removes it in 0.0.18. The
 		// interactive console still runs the replacement login.

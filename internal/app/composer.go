@@ -249,6 +249,11 @@ func (s *ProjectWindow) acceptSubmit(request *submitRequest, mentions []promptMe
 		s.invalidate()
 		return
 	}
+	if s.coord != nil {
+		for i := len(mentions) - 1; i >= 0; i-- {
+			s.coord.recordRecentMention(s.project, mentions[i].Path)
+		}
+	}
 	// Clear only the draft revision that was accepted: anything typed while
 	// the files were being read stays in the composer (§B5).
 	if s.draftRevision == request.draftRevision {

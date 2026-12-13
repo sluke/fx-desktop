@@ -97,6 +97,7 @@ func (c *Coordinator) selectChange(s *ProjectWindow, path string) {
 		return
 	}
 	s.shell.ReviewPath = path
+	c.recordRecentMention(s.project, path)
 	s.loadReviewDiff(path)
 }
 

@@ -80,6 +80,7 @@ func TestClientTimeoutAndCloseReleasePendingRequests(t *testing.T) {
 		t.Fatal("pending requests leaked")
 	}
 }
+
 // When the peer never reads stdin, Call must still return promptly on cancel
 // instead of blocking in the pipe write forever.
 func TestCallCancelsDuringBlockedWrite(t *testing.T) {
@@ -363,5 +364,62 @@ func TestCallShorterCallerDeadlineWinsOverWriteBudget(t *testing.T) {
 	}
 	if elapsed > 500*time.Millisecond {
 		t.Fatalf("Call took %v, did not honor shorter caller deadline", elapsed)
+	}
+}
+
+func TestCallCancelableFinishesPartialFrameBeforeCancel(t *testing.T) {
+	c, decoder, encoder := pipeClient(t, nil)
+	timeout := time.AfterFunc(3*time.Second, func() { c.Close() })
+	defer timeout.Stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	// The decoder's first read from the synchronous pipe cannot consume
+	// this entire request. Cancel while the writer still owns the frame.
+	go func() { done <- c.CallCancelable(ctx, "session/set_config_option", make([]byte, 64<<10), nil) }()
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
+		t.Fatalf("start: %v %v", tok, err)
+	}
+	cancel()
+	var id json.RawMessage
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			t.Fatal(err)
+		}
+		if key == "id" {
+			id = value
+		}
+	}
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('}') {
+		t.Fatalf("end: %v %v", tok, err)
+	}
+	var pkt Packet
+	if err := decoder.Decode(&pkt); err != nil {
+		t.Fatal(err)
+	}
+	var params struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if pkt.Method != "$/cancel_request" || len(id) == 0 || json.Unmarshal(pkt.Params, &params) != nil || string(params.RequestID) != string(id) {
+		t.Fatalf("cancel: %+v", pkt)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	go func() { done <- c.Call(context.Background(), "next", nil, nil) }()
+	var next Packet
+	if err := decoder.Decode(&next); err != nil || next.Method != "next" {
+		t.Fatalf("next: %+v %v", next, err)
+	}
+	if err := encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": next.ID, "result": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

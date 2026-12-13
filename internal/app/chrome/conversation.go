@@ -40,6 +40,8 @@ type ChatPermission = conversation.Permission
 // DiffLine is one classified diff line: Kind is "context", "add" or "del".
 type DiffLine = workspace.DiffLine
 
+const historySentinelRowID = ^uint64(0)
+
 type transcriptRow struct {
 	id   uint64
 	role string
@@ -103,6 +105,9 @@ type ConversationState struct {
 	// while that pass runs, and the accept happens outside it.
 	MentionCaretAt      int
 	MentionCaretPending bool
+	// historyAutoLoadedCursor prevents auto-triggering the same older-history
+	// cursor more than once while the top sentinel remains visible.
+	historyAutoLoadedCursor string
 	// copied tracks which replies show their transient "Copied" feedback.
 	// The click runs on the UI thread; the revert runs on a timer
 	// goroutine, so access is guarded.
@@ -167,11 +172,28 @@ type ConversationHost struct {
 	// belongs to. Together they are the picker's cache key.
 	MentionEpoch uint64
 	MentionRoot  string
-	CanMention   bool
-	OpenMentions func()
+	// MentionRecent holds bounded project-relative paths recently chosen or
+	// referenced in this project, most recent first. Bare @ prioritizes these
+	// (when present in MentionFiles) before instruction files and normal files.
+	MentionRecent      []string
+	MentionRecentEpoch uint64
+	MentionAccepted    func(path string)
+	CanMention         bool
+	OpenMentions       func()
 	// SetConfig changes one option by its fx config id. Everything routes
-	// through here, mode included.
-	SetConfig func(configID, value string)
+	// through here, mode included. CancelConfig cancels an in-flight
+	// session/set_config_option via ACP $/cancel_request.
+	SetConfig    func(configID, value string)
+	CancelConfig func() bool
+	// Paged history state (fx 0.0.20+). When HasOlderHistory is true, scrolling
+	// to the top or clicking the header loads the next older page via
+	// _fx/session/history without replacing the session.
+	HasOlderHistory  bool
+	HistoryLoading   bool
+	HistoryDamaged   bool
+	HistoryProblem   string
+	HistoryCursorKey string
+	LoadOlderHistory func() bool
 	// Recovery and Thought are status. They are never written into the
 	// transcript: a retry stays visible while the turn is still running,
 	// and a thought chunk stays out of the assistant text.
@@ -315,7 +337,8 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 			})
 		})
 		ui.DynamicOn(func() bool {
-			return len(current().Messages) > 0
+			h := current()
+			return len(h.Messages) > 0 || showHistoryHeader(h)
 		}, func(hasTranscript bool) {
 			if !hasTranscript {
 				h := current()
@@ -341,16 +364,26 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 			}
 			var cachedRows []transcriptRow
 			var lastSeq uint64
+			var lastHeader bool
 			rowsSig := ui.NewSignalFunc([]transcriptRow(nil), nil)
 			syncRows := func(h ConversationHost) {
 				msgs := h.Messages
-				if h.TranscriptSeq != 0 && h.TranscriptSeq == lastSeq && len(msgs) == len(cachedRows) {
+				wantHeader := showHistoryHeader(h)
+				wantLen := len(msgs)
+				if wantHeader {
+					wantLen++
+				}
+				if h.TranscriptSeq != 0 && h.TranscriptSeq == lastSeq && wantHeader == lastHeader && wantLen == len(cachedRows) {
 					return
 				}
-				if h.TranscriptSeq == 0 && len(msgs) == len(cachedRows) {
+				if h.TranscriptSeq == 0 && wantHeader == lastHeader && wantLen == len(cachedRows) {
+					offset := 0
+					if wantHeader {
+						offset = 1
+					}
 					same := true
 					for i, m := range msgs {
-						if cachedRows[i].id != m.ID || cachedRows[i].role != m.Role {
+						if cachedRows[i+offset].id != m.ID || cachedRows[i+offset].role != m.Role {
 							same = false
 							break
 						}
@@ -359,22 +392,56 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						return
 					}
 				}
-				if state.List != nil && state.List.Valid() && !state.List.AtEnd() {
-					state.List.HoldPlace()
+				prevFirstMsgID := uint64(0)
+				prevOffset := 0
+				if lastHeader && len(cachedRows) > 0 && cachedRows[0].id == historySentinelRowID {
+					prevOffset = 1
 				}
-				if len(msgs) > len(cachedRows) && (len(cachedRows) == 0 ||
-					(cachedRows[0].id == msgs[0].ID && cachedRows[len(cachedRows)-1].id == msgs[len(cachedRows)-1].ID)) {
-					for i := len(cachedRows); i < len(msgs); i++ {
+				if len(cachedRows) > prevOffset {
+					prevFirstMsgID = cachedRows[prevOffset].id
+				}
+				prependedAnchorRow := -1
+				if prevFirstMsgID != 0 && len(msgs) > len(cachedRows)-prevOffset && msgs[0].ID != prevFirstMsgID {
+					for i, m := range msgs {
+						if m.ID == prevFirstMsgID && i > 0 {
+							prependedAnchorRow = i
+							if wantHeader {
+								prependedAnchorRow++
+							}
+							break
+						}
+					}
+				}
+				wasAtSentinel := false
+				if state.List != nil && state.List.Valid() {
+					if prependedAnchorRow >= 0 {
+						first, _ := state.List.Visible()
+						wasAtSentinel = lastHeader && first == 0
+						state.List.HoldPlace()
+					} else if !state.List.AtEnd() {
+						state.List.HoldPlace()
+					}
+				}
+				if wantHeader == lastHeader && len(msgs) > len(cachedRows)-prevOffset && (len(cachedRows) == prevOffset ||
+					(cachedRows[prevOffset].id == msgs[0].ID && cachedRows[len(cachedRows)-1].id == msgs[len(cachedRows)-prevOffset-1].ID)) {
+					for i := len(cachedRows) - prevOffset; i < len(msgs); i++ {
 						cachedRows = append(cachedRows, transcriptRow{id: msgs[i].ID, role: msgs[i].Role})
 					}
 				} else {
-					cachedRows = make([]transcriptRow, len(msgs))
-					for i, m := range msgs {
-						cachedRows[i] = transcriptRow{id: m.ID, role: m.Role}
+					cachedRows = make([]transcriptRow, 0, wantLen)
+					if wantHeader {
+						cachedRows = append(cachedRows, transcriptRow{id: historySentinelRowID, role: "history"})
+					}
+					for _, m := range msgs {
+						cachedRows = append(cachedRows, transcriptRow{id: m.ID, role: m.Role})
 					}
 				}
 				lastSeq = h.TranscriptSeq
+				lastHeader = wantHeader
 				rowsSig.Set(cachedRows)
+				if wasAtSentinel && prependedAnchorRow >= 0 && state.List != nil && state.List.Valid() {
+					state.List.ScrollTo(prependedAnchorRow, style.Start)
+				}
 			}
 			ui.Watch(revision, func(_, _ uint64) {
 				syncRows(current())
@@ -382,6 +449,10 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 			state.List = ui.List(rowsSig.Get, func(row transcriptRow) uint64 { return row.id }, func(row transcriptRow, r ui.ListRow) {
 				ui.Column().Style(style.Width(style.Fill), style.Align(style.Center)).Children(func() {
 					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space5)).Children(func() {
+						if row.id == historySentinelRowID {
+							conversationHistoryHeaderRow(state, current, p)
+							return
+						}
 						conversationMessageRow(state, current, row, r, p)
 					})
 				})
@@ -723,6 +794,16 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 								// "Rea…", which reads as a bug, not a status.
 
 								ui.Text(composerStatus(h, state)).Style(style.FontSize(composerStatusSize), style.TextColor(p.InkMuted), style.SingleLine(true), style.NoShrink(true))
+							}
+							if h.ConfigChanging && !h.Busy && h.CancelConfig != nil {
+								cancelBtn := ui.Button("Cancel").Label("Cancel setting change").Tooltip("Cancel pending setting change").
+									Style(style.FontSize(TypeControl), style.Padding(ButtonPadY, ButtonPadX), style.Radius(RadiusControl), style.BorderWidth(1), style.BorderColor(p.Hairline), style.Background(p.Surface), style.TextColor(p.Ink), style.NoShrink(true)).
+									OnClick(func() {
+										if cancel := current().CancelConfig; cancel != nil {
+											cancel()
+										}
+									})
+								stateSurface(cancelBtn, p, false)
 							}
 							if h.Busy {
 								// The stop square is drawn, not typed: a text
@@ -1411,12 +1492,89 @@ func findChatMessage(msgs []ChatMessage, id uint64, hint int) (ChatMessage, bool
 	if hint >= 0 && hint < len(msgs) && msgs[hint].ID == id {
 		return msgs[hint], true
 	}
+	if hint-1 >= 0 && hint-1 < len(msgs) && msgs[hint-1].ID == id {
+		return msgs[hint-1], true
+	}
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].ID == id {
 			return msgs[i], true
 		}
 	}
 	return ChatMessage{}, false
+}
+
+func showHistoryHeader(h ConversationHost) bool {
+	return h.HasOlderHistory || h.HistoryLoading || h.HistoryDamaged || h.HistoryProblem != ""
+}
+
+type historyHeaderKey struct {
+	hasOlder  bool
+	loading   bool
+	damaged   bool
+	problem   string
+	cursorKey string
+}
+
+func conversationHistoryHeaderRow(state *ConversationState, current func() ConversationHost, p Palette) {
+	c := ui.Current()
+	// Mounting the sentinel signals a scroll to the top. A changed cursor
+	// while that same row is still mounted is not another scroll.
+	initial := current()
+	key := initial.HistoryCursorKey
+	if key != "" && initial.HasOlderHistory && !initial.HistoryLoading && initial.HistoryProblem == "" && len(initial.Messages) > 0 {
+		stop := c.After(0, func() {
+			latest := current()
+			if !latest.HasOlderHistory || latest.HistoryCursorKey != key || latest.HistoryLoading || latest.HistoryProblem != "" || latest.LoadOlderHistory == nil || state.historyAutoLoadedCursor == key || state.List == nil || !state.List.Valid() || state.List.AtEnd() {
+				return
+			}
+			first, _ := state.List.Visible()
+			if first == 0 && latest.LoadOlderHistory() {
+				state.historyAutoLoadedCursor = key
+			}
+		})
+		ui.OnCleanup(stop)
+	}
+	ui.DynamicOn(func() historyHeaderKey {
+		h := current()
+		return historyHeaderKey{
+			hasOlder:  h.HasOlderHistory,
+			loading:   h.HistoryLoading,
+			damaged:   h.HistoryDamaged,
+			problem:   h.HistoryProblem,
+			cursorKey: h.HistoryCursorKey,
+		}
+	}, func(k historyHeaderKey) {
+		h := current()
+		ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center), style.Align(style.Center), style.Gap(Space4), style.Padding(Space3, Space0)).Children(func() {
+			switch {
+			case k.loading:
+				mono(ui.Text("Loading earlier messages…")).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+			case k.damaged:
+				ui.Text("Earlier history unavailable").Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+			case k.problem != "":
+				ui.Text("Could not load earlier messages.").Style(style.FontSize(TypeLabel), style.TextColor(p.Warn))
+				retryBtn := ui.Button("Retry").Label("Retry loading earlier messages").
+					Style(style.FontSize(TypeLabel), style.Padding(Space2, Space5), style.Radius(RadiusControl), style.BorderWidth(1), style.BorderColor(p.Hairline), style.Background(p.Surface), style.TextColor(p.Ink)).
+					Disabled(h.LoadOlderHistory == nil).
+					OnClick(func() {
+						if load := current().LoadOlderHistory; load != nil {
+							load()
+						}
+					})
+				stateSurface(retryBtn, p, false)
+			case k.hasOlder:
+				loadBtn := ui.Button("Load earlier messages").Label("Load earlier messages").
+					Style(style.FontSize(TypeLabel), style.Padding(Space2, Space5), style.Radius(RadiusControl), style.BorderWidth(1), style.BorderColor(p.Hairline), style.Background(p.Surface), style.TextColor(p.InkMuted)).
+					Disabled(h.LoadOlderHistory == nil).
+					OnClick(func() {
+						if load := current().LoadOlderHistory; load != nil {
+							load()
+						}
+					})
+				stateSurface(loadBtn, p, false)
+			}
+		})
+	})
 }
 
 func chatMessageRowKey(m ChatMessage) string {

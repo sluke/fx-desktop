@@ -169,49 +169,97 @@ func appendSanitizedUTF8(dst []byte, s string) []byte {
 // that match none of those are left out. Ties keep the order the app listed
 // them in, which is a stable order of its own.
 //
+// When query is empty (bare @), recent project files come first, then project
+// instruction files (AGENTS.md and CLAUDE.md, root before nested), then normal
+// files in snapshot order.
+//
 // It is one pass with one bounded bucket per rank, not a sort: a project can
 // hold a hundred thousand files, and the picker asks again on every frame it
 // is open. Each bucket holds at most limit files because earlier ranks fill
 // the answer first; a file beyond that could never be shown (§4.10.3).
 func rankMentionFiles(files []MentionFile, query string, limit int) []MentionFile {
-	if limit <= 0 {
+	return rankMentionFilesWithRecent(files, nil, query, limit)
+}
+
+func rankMentionFilesWithRecent(files []MentionFile, recent []string, query string, limit int) []MentionFile {
+	if limit <= 0 || len(files) == 0 {
 		return nil
 	}
 	q := strings.ToLower(workspace.MentionLabel(strings.TrimSpace(query)))
 	if q == "" {
-		return append([]MentionFile(nil), files[:min(limit, len(files))]...)
+		return rankBareMentionFiles(files, recent, limit)
 	}
-	letters := []rune(q)
+
+	qASCII := isASCIIString(q)
+	anchorByte := mentionAnchorByte(q)
+	var letterBuf [16]string
+	var letterStrs []string
+	if !qASCII {
+		letterStrs = splitUTF8Runes(q, letterBuf[:0])
+	}
+
 	var buckets [6][]MentionFile
-	for _, file := range files {
-		name, path := file.LowerName, file.LowerPath
+	maxRank := 5
+	for i := range files {
+		f := &files[i]
+		name, path := f.LowerName, f.LowerPath
 		if name == "" {
-			name = strings.ToLower(file.Name)
+			name = strings.ToLower(f.Name)
 		}
 		if path == "" {
-			path = strings.ToLower(workspace.MentionLabel(file.Path))
+			path = strings.ToLower(workspace.MentionLabel(f.Path))
 		}
-		// One index per string answers both "starts with" and "contains".
-		nameAt, pathAt := strings.Index(name, q), strings.Index(path, q)
+		// Every match contains every byte of the query, including the
+		// bytes of multibyte runes. Check just one byte here. The ranking
+		// below still verifies whole runes for scattered matches.
+		if strings.IndexByte(path, anchorByte) < 0 &&
+			(strings.HasSuffix(path, name) || strings.IndexByte(name, anchorByte) < 0) {
+			continue
+		}
+
 		rank := -1
 		switch {
 		case name == q:
 			rank = 0
-		case nameAt == 0:
+		case maxRank >= 1 && strings.HasPrefix(name, q):
 			rank = 1
-		case pathAt == 0:
+		case maxRank >= 2 && strings.HasPrefix(path, q):
 			rank = 2
-		case nameAt > 0:
+		case maxRank >= 3 && strings.Contains(name, q):
 			rank = 3
-		case pathAt > 0:
+		case maxRank >= 4 && strings.Contains(path, q):
 			rank = 4
-		case scattered(name, letters) || scattered(path, letters):
-			rank = 5
+		case maxRank >= 5:
+			var matched bool
+			if qASCII {
+				matched = scatteredASCII(path, q)
+				if !matched && !strings.HasSuffix(path, name) {
+					matched = scatteredASCII(name, q)
+				}
+			} else {
+				matched = scatteredUTF8(path, letterStrs)
+				if !matched && !strings.HasSuffix(path, name) {
+					matched = scatteredUTF8(name, letterStrs)
+				}
+			}
+			if matched {
+				rank = 5
+			}
 		}
 		if rank >= 0 && len(buckets[rank]) < limit {
-			buckets[rank] = append(buckets[rank], file)
+			buckets[rank] = append(buckets[rank], *f)
 			if rank == 0 && len(buckets[0]) >= limit {
 				break
+			}
+			total := 0
+			for r := 0; r <= maxRank; r++ {
+				total += len(buckets[r])
+				if total >= limit {
+					// Input order breaks ties. Later rows can only
+					// displace this result with a strictly better rank.
+					maxRank = r - 1
+					break
+				}
 			}
 		}
 	}
@@ -224,7 +272,245 @@ func rankMentionFiles(files []MentionFile, query string, limit int) []MentionFil
 			out = append(out, file)
 		}
 	}
+	// A moved or mistyped directory should not hide an otherwise
+	// discoverable filename. Only search the existing indexed snapshot.
+	if len(out) == 0 {
+		if slash := strings.LastIndexByte(q, '/'); slash >= 0 && slash+1 < len(q) {
+			return rankMentionFiles(files, q[slash+1:], limit)
+		}
+	}
 	return out
+}
+
+// rankBareMentionFiles orders candidates when the user types a bare @ with no
+// query yet: bounded recent project files first (only those present in the
+// live git-respecting snapshot), then instruction files (AGENTS.md and
+// CLAUDE.md, root before nested), then remaining project files in snapshot
+// order.
+func rankBareMentionFiles(files []MentionFile, recent []string, limit int) []MentionFile {
+	var (
+		recentMap     map[string]int
+		recentFound   []MentionFile
+		recentHas     []bool
+		minRecentLen  = int(^uint(0) >> 1)
+		maxRecentLen  = 0
+		foundTopSlots = 0
+		topTarget     = 0
+	)
+	if len(recent) > 0 {
+		recentMap = make(map[string]int, len(recent))
+		idx := 0
+		for _, p := range recent {
+			if p == "" {
+				continue
+			}
+			if _, dup := recentMap[p]; dup {
+				continue
+			}
+			recentMap[p] = idx
+			if len(p) < minRecentLen {
+				minRecentLen = len(p)
+			}
+			if len(p) > maxRecentLen {
+				maxRecentLen = len(p)
+			}
+			idx++
+		}
+		if idx > 0 {
+			recentFound = make([]MentionFile, idx)
+			recentHas = make([]bool, idx)
+			topTarget = min(idx, limit)
+		} else {
+			recentMap = nil
+		}
+	}
+
+	var rootInstr []MentionFile
+	var nestedInstr []MentionFile
+	normal := make([]MentionFile, 0, min(limit, len(files)))
+
+	for i := range files {
+		f := &files[i]
+		if recentMap != nil && len(f.Path) >= minRecentLen && len(f.Path) <= maxRecentLen {
+			if slot, ok := recentMap[f.Path]; ok && !recentHas[slot] {
+				recentFound[slot] = *f
+				recentHas[slot] = true
+				if slot < topTarget {
+					foundTopSlots++
+				}
+				if foundTopSlots >= limit {
+					// All limit slots of the highest-priority recent prefix are filled.
+					break
+				}
+				continue
+			}
+		}
+		if isInstructionMentionFile(f) {
+			if isRootMentionFile(f) {
+				if len(rootInstr) < limit {
+					rootInstr = append(rootInstr, *f)
+				}
+			} else if len(nestedInstr) < limit {
+				nestedInstr = append(nestedInstr, *f)
+			}
+			continue
+		}
+		if len(normal) < limit {
+			normal = append(normal, *f)
+		}
+	}
+
+	out := make([]MentionFile, 0, min(limit, len(files)))
+	for i, ok := range recentHas {
+		if !ok {
+			continue
+		}
+		out = append(out, recentFound[i])
+		if len(out) == limit {
+			return out
+		}
+	}
+	for _, f := range rootInstr {
+		out = append(out, f)
+		if len(out) == limit {
+			return out
+		}
+	}
+	for _, f := range nestedInstr {
+		out = append(out, f)
+		if len(out) == limit {
+			return out
+		}
+	}
+	for _, f := range normal {
+		out = append(out, f)
+		if len(out) == limit {
+			return out
+		}
+	}
+	return out
+}
+
+func isInstructionMentionFile(f *MentionFile) bool {
+	name := f.LowerName
+	if name == "" {
+		if f.Name != "" {
+			if len(f.Name) != 9 {
+				return false
+			}
+			name = strings.ToLower(f.Name)
+		} else {
+			base := f.Path
+			if slash := strings.LastIndexByte(base, '/'); slash >= 0 {
+				base = base[slash+1:]
+			}
+			if len(base) != 9 {
+				return false
+			}
+			name = strings.ToLower(base)
+		}
+	}
+	return len(name) == 9 && (name == "agents.md" || name == "claude.md")
+}
+
+func isRootMentionFile(f *MentionFile) bool {
+	if f.Dir != "" {
+		return false
+	}
+	return strings.IndexByte(f.Path, '/') < 0
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func splitUTF8Runes(s string, dst []string) []string {
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			dst = append(dst, s[i:i+1])
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		dst = append(dst, s[i:i+size])
+		i += size
+	}
+	return dst
+}
+
+// mentionByteRarity scores how selective a byte is in source file paths.
+// Higher score means rarer and therefore a stronger SIMD pre-filter anchor.
+func mentionByteRarity(b byte) uint8 {
+	switch {
+	case b == '/' || b == 'e' || b == 'a' || b == 'i' || b == 'o' || b == 't' || b == 'n' || b == 's' || b == 'r':
+		return 1
+	case b == 'l' || b == 'c' || b == 'd' || b == 'p' || b == 'g' || b == 'm' || b == 'u' || b == '.':
+		return 2
+	case b == 'f' || b == 'h' || b == 'b' || b == 'w' || b == 'y' || b == 'k' || b == 'v' || b == '-' || b == '_':
+		return 3
+	case b >= utf8.RuneSelf:
+		// UTF-8 lead bytes are shared by large ranges of characters.
+		if utf8.RuneStart(b) {
+			return 2
+		}
+		return 3
+	case b >= '0' && b <= '9':
+		return 4
+	case b == 'j' || b == 'q' || b == 'x' || b == 'z':
+		return 5
+	default:
+		return 6
+	}
+}
+
+func mentionAnchorByte(s string) byte {
+	best := s[0]
+	bestScore := mentionByteRarity(best)
+	for i := 1; i < len(s); i++ {
+		score := mentionByteRarity(s[i])
+		if score > bestScore {
+			best = s[i]
+			bestScore = score
+		}
+	}
+	return best
+}
+
+func scatteredASCII(text, query string) bool {
+	pos := 0
+	for i := 0; i < len(query); i++ {
+		idx := strings.IndexByte(text[pos:], query[i])
+		if idx < 0 {
+			return false
+		}
+		pos += idx + 1
+	}
+	return true
+}
+
+func scatteredUTF8(text string, letters []string) bool {
+	pos := 0
+	for _, seg := range letters {
+		if len(seg) == 1 {
+			idx := strings.IndexByte(text[pos:], seg[0])
+			if idx < 0 {
+				return false
+			}
+			pos += idx + 1
+			continue
+		}
+		idx := strings.Index(text[pos:], seg)
+		if idx < 0 {
+			return false
+		}
+		pos += idx + len(seg)
+	}
+	return true
 }
 
 // scattered reports whether the query's letters appear in order, which is how
@@ -247,26 +533,36 @@ func scattered(text string, letters []rune) bool {
 
 // activeMention is the file the picker would take now.
 type mentionRankKey struct {
-	epoch uint64
-	root  string
-	query string
-	limit int
+	epoch       uint64
+	recentEpoch uint64
+	recentLen   int
+	recentHead  string
+	root        string
+	query       string
+	limit       int
 }
 
 // rankedMentions is the shared ranking for the keyboard path and the picker.
 // A repeated query against the same snapshot returns the previous rows and
 // does not walk the file list again.
 func rankedMentions(state *ConversationState, h ConversationHost) []MentionFile {
+	recentHead := ""
+	if len(h.MentionRecent) > 0 {
+		recentHead = h.MentionRecent[0]
+	}
 	key := mentionRankKey{
-		epoch: h.MentionEpoch,
-		root:  h.MentionRoot,
-		query: strings.ToLower(strings.TrimSpace(state.MentionQuery)),
-		limit: mentionLimit,
+		epoch:       h.MentionEpoch,
+		recentEpoch: h.MentionRecentEpoch,
+		recentLen:   len(h.MentionRecent),
+		recentHead:  recentHead,
+		root:        h.MentionRoot,
+		query:       strings.ToLower(strings.TrimSpace(state.MentionQuery)),
+		limit:       mentionLimit,
 	}
 	if state.mentionRankOK && state.mentionRankKey == key {
 		return state.mentionRankRows
 	}
-	rows := rankMentionFiles(h.MentionFiles, state.MentionQuery, mentionLimit)
+	rows := rankMentionFilesWithRecent(h.MentionFiles, h.MentionRecent, state.MentionQuery, mentionLimit)
 	state.mentionRankKey = key
 	state.mentionRankRows = rows
 	state.mentionRankOK = true
@@ -302,6 +598,9 @@ func dismissMention(state *ConversationState) {
 func acceptMention(state *ConversationState, h ConversationHost, file MentionFile) {
 	var caret int
 	state.Draft, caret = mentionInsertionWithCaret(state.Draft, state.MentionStart, state.MentionEnd, file.Path)
+	if h.MentionAccepted != nil {
+		h.MentionAccepted(file.Path)
+	}
 	if h.DraftEdited != nil {
 		h.DraftEdited()
 	}
