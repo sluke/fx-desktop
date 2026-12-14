@@ -730,6 +730,207 @@ func TestChatEchoSuffixAndSteeringEdgeCases(t *testing.T) {
 	})
 }
 
+func TestChatEchoRestoresFirstArrivalOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks [][2]string
+		want   []string
+	}{
+		{"displaced", [][2]string{{"a", "Hello"}, {"b", "Other"}, {"real", "Hello world"}}, []string{"Hello", "Other"}},
+		{"diverged", [][2]string{{"a", "Hel"}, {"b", "Other"}, {"a", "p"}, {"real", "Hello world"}, {"a", "!"}}, []string{"Help!", "Other"}},
+		{"confirmed_then_extended", [][2]string{{"a", "Hello world"}, {"b", "Other"}, {"a", "!"}, {"real", "Hello world"}}, []string{"Hello world!", "Other"}},
+		{"reverse_completion", [][2]string{{"a", "He"}, {"b", "Hel"}, {"c", "Other"}, {"b", "p"}, {"a", "y"}, {"real", "Hello world"}}, []string{"Hey", "Help", "Other"}},
+		{"after_echo", [][2]string{{"real", "Hello world"}, {"a", "He"}, {"b", "Other"}}, []string{"He", "Other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPipeHarness(t, false)
+			if !h.chat.submit("Hello world", nil, nil) {
+				t.Fatal("submit")
+			}
+			p := h.read("session/prompt")
+			for _, pair := range tc.chunks {
+				h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": pair[0], "content": map[string]string{"type": "text", "text": pair[1]}})
+			}
+			h.finish(p, "end_turn")
+			rows, _, _ := userRows(h.chat.snapshotForView())
+			if !slices.Equal(rows, append([]string{"Hello world"}, tc.want...)) {
+				t.Fatalf("order: %q", rows)
+			}
+		})
+	}
+}
+
+func TestChatEchoPrefixByteBudget(t *testing.T) {
+	const limit = 64 << 10
+	local := strings.Repeat("x", limit+4)
+	for _, tc := range []struct {
+		name  string
+		sizes []int
+		keep  bool
+	}{
+		{"exact_limit", []int{limit}, false},
+		{"first_over", []int{limit + 1}, true},
+		{"later_over", []int{limit / 2, limit/2 + 1}, true},
+		{"limit_then_over", []int{limit, 1, 1}, true},
+		{"full_echo", []int{len(local)}, false},
+		{"complete_at_last_chunk", []int{limit, 4}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPipeHarness(t, false)
+			if !h.chat.submit(local, nil, nil) {
+				t.Fatal("submit")
+			}
+			p := h.read("session/prompt")
+			total := 0
+			for _, size := range tc.sizes {
+				total += size
+				h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": "other", "content": map[string]string{"type": "text", "text": local[:size]}})
+			}
+			h.finish(p, "cancelled")
+			rows, _, _ := userRows(h.chat.snapshot())
+			want := []string{local}
+			if tc.keep {
+				want = append(want, local[:total])
+			}
+			if !slices.Equal(rows, want) {
+				t.Fatalf("sent %v, got %d rows, want %d with original text", tc.sizes, len(rows), len(want))
+			}
+		})
+	}
+}
+
+func TestChatEchoSharedBudgetPreservesUTF8AndSuffix(t *testing.T) {
+	h := newPipeHarness(t, false)
+	prefix := strings.Repeat("中", 10922) // 32,766 bytes
+	local := prefix + "文中文"
+	if !h.chat.submit(local, nil, nil) {
+		t.Fatal("submit")
+	}
+	p := h.read("session/prompt")
+	for _, pair := range [][2]string{{"a", prefix}, {"b", prefix}, {"c", "Other"}, {"b", "文中"}} {
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": pair[0], "content": map[string]string{"type": "text", "text": pair[1]}})
+	}
+	// The two candidates now total 65,538 bytes. B must be visible before
+	// either a divergent suffix or the real echo can force it out.
+	awaitChat(t, h.chat, func(s chatSnapshot) bool {
+		return len(s.Messages) == 3 && s.Messages[1].Text == prefix+"文中" && s.Messages[2].Text == "Other"
+	})
+	for _, pair := range [][2]string{{"b", "!"}, {"echo", local}} {
+		h.update(map[string]any{"sessionUpdate": "user_message_chunk", "messageId": pair[0], "content": map[string]string{"type": "text", "text": pair[1]}})
+	}
+	h.finish(p, "end_turn")
+	rows, _, _ := userRows(h.chat.snapshot())
+	if !slices.Equal(rows, []string{local, prefix, prefix + "文中!", "Other"}) {
+		t.Fatalf("shared budget lost text or order: %d rows", len(rows))
+	}
+}
+
+func TestChatEchoSteerCompletesWithRequestIDOnly(t *testing.T) {
+	h := newPipeHarness(t, true)
+	if !h.chat.submit("main", nil, nil) {
+		t.Fatal("submit")
+	}
+	main := h.read("session/prompt")
+	if !h.chat.submit("Hello world", nil, nil) {
+		t.Fatal("steer")
+	}
+	steer := h.read("session/prompt")
+	h.update(map[string]any{
+		"sessionUpdate": "user_message_chunk", "messageId": "first",
+		"_meta":   map[string]any{"fx": map[string]any{"steering": true}},
+		"content": map[string]string{"type": "text", "text": "Hello "},
+	})
+	h.update(map[string]any{
+		"sessionUpdate": "user_message_chunk",
+		"_meta":         map[string]any{"fx": map[string]any{"steering": map[string]any{"requestId": steer.ID}}},
+		"content":       map[string]string{"type": "text", "text": "there"},
+	})
+	h.reply(steer, "end_turn")
+	h.finish(main, "end_turn")
+	rows, _, _ := userRows(h.chat.snapshot())
+	if !slices.Equal(rows, []string{"main", "Hello world", "Hello there"}) {
+		t.Fatalf("lost steer prefix: %q", rows)
+	}
+}
+
+func TestChatEchoSteerOverflowKeepsBothIdentities(t *testing.T) {
+	h := newPipeHarness(t, true)
+	if !h.chat.submit("main", nil, nil) {
+		t.Fatal("submit")
+	}
+	main := h.read("session/prompt")
+	prefix := strings.Repeat("x", 64<<10)
+	local := prefix + "yz"
+	if !h.chat.submit(local, nil, nil) {
+		t.Fatal("steer")
+	}
+	steer := h.read("session/prompt")
+	for i, text := range []string{prefix, "y", "!"} {
+		update := map[string]any{"sessionUpdate": "user_message_chunk", "content": map[string]string{"type": "text", "text": text}}
+		if i < 2 {
+			update["_meta"] = map[string]any{"fx": map[string]any{"steering": map[string]any{"requestId": steer.ID}}}
+		}
+		if i > 0 {
+			update["messageId"] = "later-id"
+		}
+		h.update(update)
+	}
+	h.reply(steer, "end_turn")
+	h.finish(main, "end_turn")
+	rows, _, _ := userRows(h.chat.snapshot())
+	if !slices.Equal(rows, []string{"main", local, prefix + "y!"}) {
+		t.Fatalf("steer overflow split or duplicated the remote text: %d rows", len(rows))
+	}
+}
+
+func TestChatEchoReinsertionAcrossHistoryAndLiveRows(t *testing.T) {
+	h := newPipeHarness(t, false)
+	c := h.chat
+	c.historyLoaded = true
+	c.historyCursor = json.RawMessage("1")
+	if !c.submit("Hello world", nil, nil) {
+		t.Fatal("submit")
+	}
+	p := h.read("session/prompt")
+	chunk := func(kind, id, text string) {
+		h.update(map[string]any{"sessionUpdate": kind, "messageId": id, "content": map[string]string{"type": "text", "text": text}})
+	}
+	chunk("user_message_chunk", "first", "Hello")
+	chunk("user_message_chunk", "other", "o")
+	chunk("user_message_chunk", "other", "th")
+	awaitChat(t, c, func(s chatSnapshot) bool { return len(s.Messages) == 2 && s.Messages[1].Text == "oth" })
+	if !c.submit("queued", nil, nil) {
+		t.Fatal("queue")
+	}
+	chunk("agent_message_chunk", "reply", "A")
+	chunk("agent_message_chunk", "reply", "B")
+	awaitChat(t, c, func(s chatSnapshot) bool { return len(s.Messages) == 4 && s.Messages[3].Text == "AB" })
+	before := c.snapshotForView()
+	if !c.loadOlderHistory() {
+		t.Fatal("page")
+	}
+	page := h.read("_fx/session/history")
+	h.write(map[string]any{"jsonrpc": "2.0", "id": page.ID, "result": map[string]any{"updates": []json.RawMessage{historyBenchChunk("user_message_chunk", "first", "older")}}})
+	awaitChat(t, c, func(s chatSnapshot) bool { return !s.HistoryLoading })
+	chunk("user_message_chunk", "echo", "Hello world")
+	chunk("user_message_chunk", "other", "er")
+	chunk("agent_message_chunk", "reply", "C")
+	awaitChat(t, c, func(s chatSnapshot) bool { return len(s.Messages) == 6 && s.Messages[5].Text == "ABC" })
+	if before.Messages[1].Text != "oth" || before.Messages[3].Text != "AB" {
+		t.Fatal("published view mutated")
+	}
+	ids := []uint64{before.Messages[0].ID, before.Messages[1].ID, before.Messages[2].ID, before.Messages[3].ID}
+	h.finish(p, "cancelled")
+	view := c.snapshotForView()
+	rows, after, statuses := userRows(view)
+	if !slices.Equal(rows, []string{"older", "Hello world", "Hello", "other", "queued"}) || statuses[4] != "paused" || view.Messages[5].Text != "ABC" || !view.Messages[5].Done {
+		t.Fatalf("view after insertion: %+v", view.Messages)
+	}
+	if !slices.Equal(ids, []uint64{after[1], after[3], after[4], view.Messages[5].ID}) {
+		t.Fatal("existing IDs changed")
+	}
+}
+
 func BenchmarkChatQueueStatusSingleOldest(b *testing.B) {
 	for _, count := range []int{100, 10000, 100000} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {

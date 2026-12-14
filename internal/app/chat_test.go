@@ -1253,12 +1253,12 @@ func TestFinishedTurnSettlesReopenedToolAndLateStream(t *testing.T) {
 		Params: json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call","status":"in_progress"}}`),
 	})
 	c.appendStreamText(text, " late")
-	if c.messages[tool].Done || len(c.reopenedTools) != 1 || len(c.streams) != 1 {
+	if c.messages[tool].Done || len(c.reopenedRows) != 1 || len(c.streams) != 1 {
 		t.Fatalf("reopened tool or late stream was lost: %+v", c.messages)
 	}
 	c.finishMessagesLocked()
 	got := c.snapshotForView().Messages
-	if !got[tool].Done || !got[text].Done || got[text].Text != "first late" || len(c.reopenedTools) != 0 || len(c.streams) != 0 {
+	if !got[tool].Done || !got[text].Done || got[text].Text != "first late" || len(c.reopenedRows) != 0 || len(c.streams) != 0 {
 		t.Fatalf("finish left unsettled state: %+v", got)
 	}
 }

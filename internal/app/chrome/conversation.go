@@ -1467,6 +1467,8 @@ func userMessageStatus(status string, p Palette) (string, style.Color) {
 		return "Not sent · paused", p.Warn
 	case "discarded":
 		return "Not sent · discarded", p.InkFaint
+	case "failed":
+		return "Not sent · failed", p.Danger
 	default:
 		return "", p.InkMuted
 	}

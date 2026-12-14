@@ -37,12 +37,15 @@ func historyBenchUpdates(turns int, bigText int) []json.RawMessage {
 			historyBenchChunk("agent_message_chunk", fmt.Sprintf("a%d", i), fmt.Sprintf("answer %d %s", i, strings.Repeat("text ", 20))),
 		)
 		if i%4 == 0 {
+			// toolContent decodes content[].content.{type,text}; a flat
+			// {type:Text} block silently drops the whole tool body, so the
+			// benchmarks measured JSON parsing but no tool-text handling.
 			tool, _ := json.Marshal(map[string]any{
 				"sessionId": "s",
 				"update": map[string]any{
 					"sessionUpdate": "tool_call", "toolCallId": fmt.Sprintf("t%d", i),
 					"title": "reading", "status": "completed",
-					"content": []map[string]any{{"type": "text", "text": strings.Repeat("tool output line\n", 40)}},
+					"content": []map[string]any{{"type": "content", "content": map[string]string{"type": "text", "text": strings.Repeat("tool output line\n", 40)}}},
 				},
 			})
 			updates = append(updates, tool)
@@ -51,10 +54,40 @@ func historyBenchUpdates(turns int, bigText int) []json.RawMessage {
 	return updates
 }
 
+// checkHistoryBenchFixture fails a benchmark whose fixture silently
+// stopped exercising what its comment claims: exactly wantUpdates raw
+// updates decoding to wantUpdates rows, with every tool row carrying its
+// nested text body.
+func checkHistoryBenchFixture(b *testing.B, updates []json.RawMessage, wantUpdates int) {
+	b.Helper()
+	if len(updates) != wantUpdates {
+		b.Fatalf("fixture has %d updates, want %d", len(updates), wantUpdates)
+	}
+	page := buildHistoryPage("s", updates)
+	if len(page.messages) != wantUpdates {
+		b.Fatalf("fixture decoded to %d rows, want %d", len(page.messages), wantUpdates)
+	}
+	tools, withText := 0, 0
+	for _, m := range page.messages {
+		if m.Role != "tool" {
+			continue
+		}
+		tools++
+		if strings.Contains(m.Text, "tool output line") {
+			withText++
+		}
+	}
+	if tools == 0 || withText != tools {
+		b.Fatalf("fixture dropped tool payload: %d/%d tool rows have text", withText, tools)
+	}
+}
+
 // BenchmarkHistoryPageBuild is one 256-update older page, the size fx
 // returns for a paged load.
 func BenchmarkHistoryPageBuild(b *testing.B) {
-	updates := historyBenchUpdates(102, 0)
+	// 114 turns yield 257 updates; take exactly the claimed 256.
+	updates := historyBenchUpdates(114, 0)[:256]
+	checkHistoryBenchFixture(b, updates, 256)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -64,6 +97,16 @@ func BenchmarkHistoryPageBuild(b *testing.B) {
 
 func BenchmarkHistoryPageBuildLargeText(b *testing.B) {
 	updates := historyBenchUpdates(64, 100000)
+	page := buildHistoryPage("s", updates)
+	big := false
+	for _, m := range page.messages {
+		if len(m.Text) >= 100000 {
+			big = true
+		}
+	}
+	if !big {
+		b.Fatal("fixture lost the 100k-char user message")
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

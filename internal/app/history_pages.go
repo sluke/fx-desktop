@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"strings"
 	"time"
 
 	"fx-desktop/internal/conversation"
@@ -182,57 +181,28 @@ func (c *chatSession) publishOlderHistoryLocked(
 				page.messages[i].Version = 1
 			}
 		}
-		combined := make([]conversation.Message, shift+len(c.messages))
-		copy(combined, page.messages)
-		copy(combined[shift:], c.messages)
-		c.messages = combined
-
-		// Shift every index-based reference by +shift so subsequent updates,
-		// late tool renames, queues, and streams address the right rows.
-		// Wire IDs are scoped to a turn. Retain only the current bindings:
-		// publishing an old key could redirect a new echo to a historical row.
-		for k, idx := range c.byID {
-			if idx >= 0 {
-				c.byID[k] = idx + shift
-			}
+		// Write the page into the head spare of the transcript backing
+		// (growing geometrically only when it runs out) instead of
+		// allocating an exact-size slice and copying every existing row
+		// on each page: continuous scroll-up stays linear-ish in total
+		// rows rather than quadratic. The slice remains one continuous
+		// window, so every index-based consumer is unchanged.
+		c.syncMsgBufferLocked()
+		if c.msgHead < shift {
+			c.growMsgBufferLocked(len(c.messages)+shift, shift)
 		}
+		copy(c.msgBuf[c.msgHead-shift:c.msgHead], page.messages)
+		oldLen := len(c.messages)
+		c.msgHead -= shift
+		c.messages = c.msgBuf[c.msgHead : c.msgHead+oldLen+shift]
 
-		if len(c.streams) > 0 {
-			shifted := make(map[int]*strings.Builder, len(c.streams))
-			for idx, b := range c.streams {
-				shifted[idx+shift] = b
-			}
-			c.streams = shifted
-		}
+		c.shiftMessageRefsLocked(0, shift)
 		c.finishedThrough += shift
-		if len(c.reopenedTools) > 0 {
-			shifted := make(map[int]struct{}, len(c.reopenedTools))
-			for idx := range c.reopenedTools {
-				shifted[idx+shift] = struct{}{}
-			}
-			c.reopenedTools = shifted
-		}
-		for i := range c.queued {
-			if c.queued[i].messageIndex >= 0 {
-				c.queued[i].messageIndex += shift
-			}
-		}
-		for i := range c.pausedQueued {
-			if c.pausedQueued[i].messageIndex >= 0 {
-				c.pausedQueued[i].messageIndex += shift
-			}
-		}
-		if c.activeDelivery != nil && c.activeDelivery.ref.index >= 0 {
-			c.activeDelivery.ref.index += shift
-		}
-		for _, d := range c.activeSteers {
-			if d != nil && d.ref.index >= 0 {
-				d.ref.index += shift
-			}
-		}
 
-		c.viewFullSync = true
-		clear(c.viewDirty)
+		// Fold the page into the rendered view the same way (head spare,
+		// dirty indices shifted), falling back to a full rebuild only when
+		// the view is not a prefix of the pre-prepend transcript.
+		c.prependViewLocked(shift, oldLen)
 		c.transcriptSeq++
 	}
 	return true
