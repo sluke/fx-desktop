@@ -265,18 +265,28 @@ type fxAskSubagent struct {
 	Usage *fxAskUsage `json:"usage"`
 }
 
+// askToolCallCount is a discarded tool_calls element: production only
+// ever reads the count, so decoding each element as RawMessage would
+// copy every argument blob (frames run to 1 MiB of tool calls) for
+// nothing. The decoder still scans/validates each element before
+// calling UnmarshalJSON, and a non-array tool_calls still fails the
+// result decode, so protocol validation is unchanged.
+type askToolCallCount struct{}
+
+func (*askToolCallCount) UnmarshalJSON([]byte) error { return nil }
+
 type fxAskResult struct {
-	Output           string            `json:"output"`
-	FinalOutput      string            `json:"final_output"`
-	ExitCode         int               `json:"exit_code"`
-	Model            string            `json:"model"`
-	ResolvedProvider string            `json:"resolved_provider"`
-	SessionID        string            `json:"session_id"`
-	Steps            int               `json:"steps"`
-	ToolCalls        []json.RawMessage `json:"tool_calls"`
-	Usage            *fxAskUsage       `json:"usage"`
-	Subagents        []fxAskSubagent   `json:"subagents"`
-	Error            string            `json:"error"`
+	Output           string             `json:"output"`
+	FinalOutput      string             `json:"final_output"`
+	ExitCode         int                `json:"exit_code"`
+	Model            string             `json:"model"`
+	ResolvedProvider string             `json:"resolved_provider"`
+	SessionID        string             `json:"session_id"`
+	Steps            int                `json:"steps"`
+	ToolCalls        []askToolCallCount `json:"tool_calls"`
+	Usage            *fxAskUsage        `json:"usage"`
+	Subagents        []fxAskSubagent    `json:"subagents"`
+	Error            string             `json:"error"`
 	// AuthFailure stays raw so a documented object decodes as one, while a
 	// string or other type becomes an explicit protocol error instead of
 	// failing the whole result.
@@ -421,6 +431,17 @@ func askOutcomeFromStreams(streams fxStreams, stream bool) askOutcome {
 	}
 }
 
+// appendResultExitCodeNote records a nonzero result exit_code exactly
+// once, shared by the plain-JSON and stream-events resolvers so neither
+// path silently downgrades a failed result to a clean success. The
+// answer itself is kept; process-level failures, auth failures,
+// cancellation and timeout keep their own diagnostics alongside it.
+func appendResultExitCodeNote(o *askOutcome) {
+	if o.parsed && o.result.ExitCode != 0 {
+		o.notes = append(o.notes, fmt.Sprintf("fx ask result exit_code %d.", o.result.ExitCode))
+	}
+}
+
 // resolveAskOutcome turns a complete fxStreams into an Ask result. A leading
 // JSON document is decoded with a streaming decoder so that valid JSON
 // followed by junk is reported as extra output rather than silently guessed
@@ -439,6 +460,7 @@ func resolveAskOutcome(streams fxStreams) askOutcome {
 	} else {
 		o.decode = err
 	}
+	appendResultExitCodeNote(&o)
 	if streams.stdoutTruncated {
 		o.truncated = true
 		o.notes = append(o.notes, "fx ask output exceeded the capture limit; the answer is incomplete.")

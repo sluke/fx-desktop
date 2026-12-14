@@ -1026,6 +1026,12 @@ func (c *chatSession) fail(err error) {
 	c.stopping = false
 	c.permission = nil
 	c.permissionQueue = nil
+	// Settlement must run before the deliveries are dropped: a confirmed
+	// echo plus a pending short remote message would otherwise lose the
+	// short message when the connection dies before finishTurnLocked.
+	// Idempotent with that path — whichever cleanup runs first settles,
+	// the other finds the deliveries already gone (C1).
+	c.flushPendingEchoesLocked()
 	c.activeDelivery = nil
 	c.activeSteers = nil
 	c.pauseQueuedLocked()
@@ -3247,7 +3253,15 @@ func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID, re
 		}
 		e.matchedBytes += len(text)
 		d.pendingEchoes[bound] = e
-		if e.matchedBytes == len(d.text) {
+		// A full match confirms the echo only when no other candidate
+		// coexists. With several same-text candidates the attribution is
+		// deferred: a suffix from any of them disambiguates, and turn
+		// settlement (flush/fail/steer rejection) decides the rest.
+		// Confirming here would write the earlier echo out as an
+		// independent row the moment a second ID reaches the same full
+		// text, duplicating it when the second ID turns out to carry the
+		// suffix (C2).
+		if e.matchedBytes == len(d.text) && len(d.pendingEchoes) == 1 {
 			c.confirmEchoLocked(d, bound)
 		}
 		return true
@@ -3266,7 +3280,7 @@ func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID, re
 	}
 	c.next++
 	d.pendingEchoes = append(d.pendingEchoes, pendingEcho{remoteID: messageID, reqID: reqID, matchedBytes: len(text), rowID: c.next})
-	if len(text) == len(d.text) {
+	if len(text) == len(d.text) && len(d.pendingEchoes) == 1 {
 		c.confirmEchoLocked(d, len(d.pendingEchoes)-1)
 	}
 	return true
@@ -3286,13 +3300,44 @@ func (c *chatSession) materializeEchoLocked(d *promptDelivery, e pendingEcho) in
 	return c.appendRemoteUserLocked(e.remoteID, e.reqID, e.rowID, d.text[:e.matchedBytes])
 }
 
-// flushPendingEchoesLocked materialises displaced candidates once the turn
-// is known to have a confirmed echo. A candidate that starts after the
-// echo already matched in full can still be pending at finish; the
-// confirmed candidate proves it independent. A lone incomplete prefix is
-// left swallowed: with no delimiter and no confirmed echo there is no
-// evidence it was a finished message rather than a cut-off echo, and on
-// cancellation materialising it would duplicate the local row.
+// settleDeliveryEchoLocked decides echo attribution for one delivery at
+// cleanup time (turn finish, connection failure, or this steer's own
+// rejection): among coexisting candidates the confirmed echo is the
+// complete candidate named by the delivery's explicit steering requestId
+// when present, otherwise the earliest complete candidate. Every other
+// candidate is an independent remote message and is materialised exactly
+// once — afterwards a single candidate remains, so repeat settlement is
+// a no-op. With no complete candidate nothing is materialised: a lone
+// (or wholly incomplete) prefix is left swallowed, because with no
+// delimiter and no confirmed echo there is no evidence it was a finished
+// message rather than a cut-off echo, and materialising it on
+// cancellation would duplicate the local row.
+func (c *chatSession) settleDeliveryEchoLocked(d *promptDelivery) {
+	if d == nil || len(d.pendingEchoes) < 2 {
+		return
+	}
+	chosen := -1
+	for i, e := range d.pendingEchoes {
+		if len(d.text) == 0 || e.matchedBytes != len(d.text) {
+			continue
+		}
+		if chosen < 0 {
+			chosen = i
+		}
+		if d.requestID != "" && e.reqID == d.requestID {
+			chosen = i
+			break
+		}
+	}
+	if chosen >= 0 {
+		c.confirmEchoLocked(d, chosen)
+	}
+}
+
+// flushPendingEchoesLocked settles every delivery of the current turn.
+// Running it before the deliveries are dropped — in finishTurnLocked,
+// fail, or per-steer rejection — makes the result independent of which
+// cleanup order the transport happens to take (C1).
 func (c *chatSession) flushPendingEchoesLocked() {
 	deliveries := make([]*promptDelivery, 0, 1+len(c.activeSteers))
 	if c.activeDelivery != nil {
@@ -3300,15 +3345,10 @@ func (c *chatSession) flushPendingEchoesLocked() {
 	}
 	deliveries = append(deliveries, c.activeSteers...)
 	for _, d := range deliveries {
-		if d == nil || d.turnGen != c.turnGen || len(d.pendingEchoes) < 2 {
+		if d == nil || d.turnGen != c.turnGen {
 			continue
 		}
-		for i, e := range d.pendingEchoes {
-			if len(d.text) > 0 && e.matchedBytes == len(d.text) {
-				c.confirmEchoLocked(d, i)
-				break
-			}
-		}
+		c.settleDeliveryEchoLocked(d)
 	}
 }
 
@@ -3404,6 +3444,13 @@ func (c *chatSession) deliverSteer(client *acp.Client, sid string, delivery *pro
 					break
 				}
 			}
+		}
+		// Settle this steer's echo candidates before dropping it, but
+		// only while it is still the current turn's registered delivery:
+		// a late rejection must not touch a newer turn, and settlement
+		// at the steer's own turn finish already ran in that case (C1).
+		if current {
+			c.settleDeliveryEchoLocked(delivery)
 		}
 		c.removeSteerDeliveryLocked(delivery)
 		if !c.closed && c.sessionID == sid {

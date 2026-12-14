@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"strings"
 	"sync"
 	"time"
@@ -31,9 +32,24 @@ const (
 	// 4-entry display window, while keeping memory O(1).
 	maxAskTerminalTools = 256
 
+	// maxAskSeenToolIDs bounds the separate hash summary of every tool ID
+	// ever started (or seen end-only). It is deliberately much larger
+	// than the terminal detail index: a replayed start for a call whose
+	// terminal detail was evicted is still recognized as a duplicate
+	// instead of inflating the exact count. Past this many distinct IDs
+	// the summary itself evicts, and new starts fall back to the
+	// untracked uncertainty notice.
+	maxAskSeenToolIDs = 8192
+
 	maxAskToolNameBytes   = 64
 	maxAskToolStatusBytes = 32
 	maxAskToolIDBytes     = 256
+
+	// askFrameHeadBytes bounds the prefix retained to classify an
+	// oversized frame. The rest of an oversized frame is drained, never
+	// buffered, so classification memory stays fixed regardless of frame
+	// size or how the writes are split.
+	askFrameHeadBytes = 4096
 )
 
 // askStreamEvent is one JSONL record from `fx ask --stream-events`.
@@ -77,7 +93,13 @@ type askStreamDecoder struct {
 	terminalRing    []string
 	terminalHead    int
 	terminalEvicted bool
-	recent          []askToolEntry
+	// seen/seenRing summarize tool IDs ever started, independent of the
+	// bounded terminal detail above (see maxAskSeenToolIDs).
+	seen        map[uint64]struct{}
+	seenRing    []uint64
+	seenHead    int
+	seenEvicted bool
+	recent      []askToolEntry
 
 	progressDirty  bool
 	cachedProgress string
@@ -87,23 +109,38 @@ func newAskStreamDecoder() *askStreamDecoder {
 	return &askStreamDecoder{active: make(map[string]*list.Element, 8)}
 }
 
+// detachedBounded returns the bounded form of value, cloned when the
+// value arrived inside a far larger string (e.g. a short name padded
+// with 128 KiB of spaces in the JSON frame). TrimSpace and boundUTF8
+// both return substrings that share the original backing; retaining
+// one in active/terminal/recent state would pin the whole frame-sized
+// allocation for the life of the decoder. Normal short inputs keep the
+// zero-copy path, and the already-cloning truncation path is untouched.
+func detachedBounded(original, trimmed string, maxBytes int) string {
+	bounded := boundUTF8(trimmed, maxBytes)
+	if len(trimmed) <= maxBytes && len(original) > 8*len(trimmed) && len(original) > 256 {
+		return strings.Clone(bounded)
+	}
+	return bounded
+}
+
 // askToolTerminal is the status fx put on tool_end. An empty status stays
 // the older "done" word. The word is bounded so a huge status cannot grow
 // the progress line.
 func askToolTerminal(status string) string {
-	status = strings.TrimSpace(status)
-	if status == "" {
+	trimmed := strings.TrimSpace(status)
+	if trimmed == "" {
 		return "done"
 	}
-	return boundUTF8(status, maxAskToolStatusBytes)
+	return detachedBounded(status, trimmed, maxAskToolStatusBytes)
 }
 
 func askToolName(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
 		return ""
 	}
-	return boundUTF8(name, maxAskToolNameBytes)
+	return detachedBounded(name, trimmed, maxAskToolNameBytes)
 }
 
 func askToolIsFailure(state, errText string) bool {
@@ -168,6 +205,39 @@ func askToolID(ev askStreamEvent) string {
 	return id
 }
 
+func seenToolHash(id string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(id))
+	return h.Sum64()
+}
+
+func (d *askStreamDecoder) hasSeenTool(id string) bool {
+	if d.seen == nil {
+		return false
+	}
+	_, ok := d.seen[seenToolHash(id)]
+	return ok
+}
+
+func (d *askStreamDecoder) recordSeenTool(id string) {
+	h := seenToolHash(id)
+	if d.seen == nil {
+		d.seen = make(map[uint64]struct{}, 16)
+	}
+	if _, ok := d.seen[h]; ok {
+		return
+	}
+	if len(d.seenRing) < maxAskSeenToolIDs {
+		d.seenRing = append(d.seenRing, h)
+	} else {
+		delete(d.seen, d.seenRing[d.seenHead])
+		d.seenRing[d.seenHead] = h
+		d.seenHead = (d.seenHead + 1) % maxAskSeenToolIDs
+		d.seenEvicted = true
+	}
+	d.seen[h] = struct{}{}
+}
+
 func (d *askStreamDecoder) noteToolStart(ev askStreamEvent) {
 	id := askToolID(ev)
 	if id == "" {
@@ -197,10 +267,22 @@ func (d *askStreamDecoder) noteToolStart(ev askStreamEvent) {
 		}
 		return
 	}
+	// A start replayed after its terminal detail was evicted is still a
+	// duplicate while the bounded ID summary remembers it: do not count
+	// it again or resurrect it as running. Beyond the summary's range a
+	// new ID cannot be distinguished from such a replay, so keep the
+	// count but surface the uncertainty instead of an exact total.
+	if d.hasSeenTool(id) {
+		return
+	}
+	if d.seenEvicted {
+		d.toolCountsIncomplete = true
+	}
 	if name == "" {
 		name = askToolName(id)
 	}
 	entry := askToolEntry{id: id, name: name, state: "running"}
+	d.recordSeenTool(id)
 	d.totalTools++
 	d.active[id] = d.activeOrder.PushBack(entry)
 	if len(d.active) > maxAskTrackedTools {
@@ -320,6 +402,7 @@ func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
 			d.completedCount++
 		}
 	}
+	d.recordSeenTool(id)
 	d.recordTerminal(id, askTerminalTool{name: name, state: state, failed: failed})
 	d.upsertRecent(askToolEntry{id: id, name: name, state: state, failed: failed})
 	d.progressDirty = true
@@ -464,7 +547,11 @@ type askStreamSnapshot struct {
 	partialTail     bool
 	oversizedFrames int
 	oversizedResult bool
-	stdoutTruncated bool
+	// oversizedUnknown records an oversized frame whose top-level type
+	// could not be determined within the retained prefix. It is distinct
+	// from a frame known to be a result or known not to be one.
+	oversizedUnknown bool
+	stdoutTruncated  bool
 }
 
 // askStreamSink reads `fx ask --stream-events` stdout as complete JSONL frames.
@@ -479,14 +566,17 @@ type askStreamSink struct {
 
 	frameLimit     int
 	frameBuf       []byte
+	frameHead      []byte
 	frameOversized bool
 	frameWasResult bool
+	frameUnknown   bool
 
-	dec             *askStreamDecoder
-	malformed       int
-	partialTail     bool
-	oversizedFrames int
-	oversizedResult bool
+	dec              *askStreamDecoder
+	malformed        int
+	partialTail      bool
+	oversizedFrames  int
+	oversizedResult  bool
+	oversizedUnknown bool
 
 	onProgress    func(string)
 	lastEmit      time.Time
@@ -533,8 +623,19 @@ func (s *askStreamSink) Write(p []byte) (int, error) {
 			s.appendFrameBytes(data)
 			break
 		}
-		s.appendFrameBytes(data[:idx])
-		s.completeFrameLocked(true)
+		segment := data[:idx]
+		// Zero-copy fast path: a whole frame contained in this write and
+		// within the frame limit is decoded straight from the caller's
+		// buffer instead of being copied into frameBuf first. The JSON
+		// decoder copies every string it retains, so nothing in the
+		// decoder aliases p after Write returns. Frames spanning writes
+		// keep the buffered path below.
+		if len(s.frameBuf) == 0 && !s.frameOversized && len(segment) <= s.frameLimit+1 {
+			s.completeFrameBytesLocked(segment, true)
+		} else {
+			s.appendFrameBytes(segment)
+			s.completeFrameLocked(true)
+		}
 		data = data[idx+1:]
 	}
 	progressChanged := previousNote != s.progressNote
@@ -547,7 +648,17 @@ func (s *askStreamSink) Write(p []byte) (int, error) {
 }
 
 func (s *askStreamSink) appendFrameBytes(chunk []byte) {
-	if len(chunk) == 0 || s.frameOversized {
+	if len(chunk) == 0 {
+		return
+	}
+	if s.frameOversized {
+		// Drain to the newline without buffering, but keep capturing
+		// the bounded head so a type field that starts past the frame
+		// limit in a later write is still classified correctly.
+		if len(s.frameHead) < askFrameHeadBytes {
+			n := min(len(chunk), askFrameHeadBytes-len(s.frameHead))
+			s.frameHead = append(s.frameHead, chunk[:n]...)
+		}
 		return
 	}
 	// Allow one extra byte before newline for a trailing '\r' in CRLF so a
@@ -559,47 +670,136 @@ func (s *askStreamSink) appendFrameBytes(chunk []byte) {
 	s.frameBuf = append(s.frameBuf, chunk...)
 }
 
+// markFrameOversizedLocked switches the current frame to draining. The
+// classification head starts from the bytes already buffered (the frame
+// prefix up to the limit) plus the overflowing chunk, then keeps
+// capturing while draining until the bound — so the prefix is contiguous
+// no matter how the writes were split, and frames that never oversize
+// pay no head allocation at all.
 func (s *askStreamSink) markFrameOversizedLocked(extra []byte) {
+	if s.frameOversized {
+		return
+	}
 	s.frameOversized = true
-	if !s.frameWasResult {
-		// Inspect only a small head of the frame to recognize oversized result
-		// frames without allocating or retaining the rest of the payload.
-		var head [256]byte
-		copied := copy(head[:], s.frameBuf)
-		if copied < len(head) {
-			copied += copy(head[copied:], extra)
-		}
-		s.frameWasResult = looksLikeResultFrame(head[:copied])
+	s.frameHead = append(s.frameHead[:0], s.frameBuf...)
+	if len(s.frameHead) < askFrameHeadBytes && len(extra) > 0 {
+		n := min(len(extra), askFrameHeadBytes-len(s.frameHead))
+		s.frameHead = append(s.frameHead, extra[:n]...)
+	}
+	switch classifyFrameHead(s.frameHead) {
+	case frameKindResult:
+		s.frameWasResult = true
+	case frameKindOther:
+		// A top-level type other than "result": known not a result.
+	default:
+		s.frameUnknown = true
 	}
 	s.frameBuf = nil
 }
 
-func looksLikeResultFrame(prefix []byte) bool {
-	return bytes.Contains(prefix, []byte(`"type":"result"`)) || bytes.Contains(prefix, []byte(`"type": "result"`))
+// reclassifyFrameLocked retries an undecided classification from the full
+// captured head at frame end: drained chunks may have completed a type
+// field that was cut off when the frame went oversized.
+func (s *askStreamSink) reclassifyFrameLocked() {
+	if !s.frameUnknown {
+		return
+	}
+	switch classifyFrameHead(s.frameHead) {
+	case frameKindResult:
+		s.frameWasResult = true
+		s.frameUnknown = false
+	case frameKindOther:
+		s.frameUnknown = false
+	}
+}
+
+type frameKind int
+
+const (
+	frameKindUnknown frameKind = iota
+	frameKindResult
+	frameKindOther
+)
+
+// classifyFrameHead recognizes the top-level "type" field within a bounded
+// prefix using a JSON token stream, so spacing, escapes, field order and
+// nested objects named "type" cannot confuse it the way a substring search
+// over the head could. Anything not decidable from the prefix — the field
+// sits past it, a string is cut off, the head is not an object — is
+// frameKindUnknown rather than a guess.
+func classifyFrameHead(prefix []byte) frameKind {
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	tok, err := dec.Token()
+	if err != nil {
+		return frameKindUnknown
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return frameKindUnknown
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return frameKindUnknown
+		}
+		key, ok := kt.(string)
+		if !ok {
+			return frameKindUnknown
+		}
+		if key == "type" {
+			vt, err := dec.Token()
+			if err != nil {
+				return frameKindUnknown
+			}
+			if s, ok := vt.(string); ok && s == "result" {
+				return frameKindResult
+			}
+			return frameKindOther
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return frameKindUnknown
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return frameKindUnknown
+	}
+	return frameKindOther
 }
 
 // completeFrameLocked processes the accumulated frame. endedWithNewline is true
 // for newline-delimited frames and false at EOF.
 func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) {
 	if s.frameOversized {
+		s.reclassifyFrameLocked()
 		s.oversizedFrames++
 		if s.frameWasResult {
 			s.oversizedResult = true
 		}
+		if s.frameUnknown {
+			s.oversizedUnknown = true
+		}
 		s.frameOversized = false
 		s.frameWasResult = false
+		s.frameUnknown = false
 		s.frameBuf = s.frameBuf[:0]
+		s.frameHead = s.frameHead[:0]
 		return
 	}
 	frame := bytes.TrimSuffix(s.frameBuf, []byte{'\r'})
 	if len(frame) > s.frameLimit {
 		s.markFrameOversizedLocked(nil)
+		s.reclassifyFrameLocked()
 		s.oversizedFrames++
 		if s.frameWasResult {
 			s.oversizedResult = true
 		}
+		if s.frameUnknown {
+			s.oversizedUnknown = true
+		}
 		s.frameOversized = false
 		s.frameWasResult = false
+		s.frameUnknown = false
+		s.frameHead = s.frameHead[:0]
 		return
 	}
 	trimmed := bytes.TrimSpace(frame)
@@ -610,7 +810,33 @@ func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) {
 		} else {
 			s.frameBuf = s.frameBuf[:0]
 		}
+		s.frameHead = s.frameHead[:0]
 	}()
+	s.feedFrameLocked(trimmed, endedWithNewline)
+}
+
+// completeFrameBytesLocked processes a complete frame that arrived in a
+// single write without copying it into frameBuf. endedWithNewline mirrors
+// completeFrameLocked.
+func (s *askStreamSink) completeFrameBytesLocked(frame []byte, endedWithNewline bool) {
+	frame = bytes.TrimSuffix(frame, []byte{'\r'})
+	if len(frame) > s.frameLimit {
+		s.oversizedFrames++
+		switch classifyFrameHead(frame[:min(len(frame), askFrameHeadBytes)]) {
+		case frameKindResult:
+			s.oversizedResult = true
+		case frameKindOther:
+		default:
+			s.oversizedUnknown = true
+		}
+		return
+	}
+	s.feedFrameLocked(bytes.TrimSpace(frame), endedWithNewline)
+}
+
+// feedFrameLocked decodes one complete, limit-sized frame and stages any
+// progress note. Shared by the buffered and zero-copy completion paths.
+func (s *askStreamSink) feedFrameLocked(trimmed []byte, endedWithNewline bool) {
 	if len(trimmed) == 0 {
 		return
 	}
@@ -692,14 +918,15 @@ func (s *askStreamSink) finish() *askStreamSnapshot {
 	result, saw, progress := s.dec.finish()
 	s.stageProgressLocked(progress)
 	snap := &askStreamSnapshot{
-		result:          result,
-		sawResult:       saw,
-		toolProgress:    progress,
-		malformed:       s.malformed,
-		partialTail:     s.partialTail,
-		oversizedFrames: s.oversizedFrames,
-		oversizedResult: s.oversizedResult,
-		stdoutTruncated: s.stdoutTruncated,
+		result:           result,
+		sawResult:        saw,
+		toolProgress:     progress,
+		malformed:        s.malformed,
+		partialTail:      s.partialTail,
+		oversizedFrames:  s.oversizedFrames,
+		oversizedResult:  s.oversizedResult,
+		oversizedUnknown: s.oversizedUnknown,
+		stdoutTruncated:  s.stdoutTruncated,
 	}
 	s.mu.Unlock()
 
@@ -741,9 +968,7 @@ func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
 	o.parsed = snap.sawResult
 	o.missingResult = !snap.sawResult
 	o.toolProgress = snap.toolProgress
-	if snap.sawResult && snap.result.ExitCode != 0 {
-		o.notes = append(o.notes, fmt.Sprintf("fx ask result exit_code %d.", snap.result.ExitCode))
-	}
+	appendResultExitCodeNote(&o)
 	if noSave {
 		o.notes = append(o.notes, "This run was not saved.")
 	}

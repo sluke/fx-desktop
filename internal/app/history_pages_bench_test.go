@@ -135,6 +135,42 @@ func BenchmarkHistoryPublishAndSync(b *testing.B) {
 	}
 }
 
+// BenchmarkHistoryPrependChain publishes a chain of pre-built 256-row pages
+// from an empty session, syncing the view after each page, as continuous
+// scroll-up does. Cumulative allocation per operation must grow roughly
+// linearly with page count (the head-spare buffers), not quadratically.
+func BenchmarkHistoryPrependChain(b *testing.B) {
+	const size = 256
+	for _, n := range []int{8, 16, 32, 64} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			cursors := make([]json.RawMessage, n+1)
+			for i := 0; i < n; i++ {
+				cursors[i] = json.RawMessage(fmt.Sprint(i + 1))
+			}
+			pages := make([]builtHistoryPage, n)
+			for i := range pages {
+				msgs := make([]conversation.Message, size)
+				for j := range msgs {
+					msgs[j] = conversation.Message{Role: "assistant", Version: 1, Done: true, Text: "page"}
+				}
+				pages[i] = builtHistoryPage{messages: msgs}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				c := &chatSession{sessionID: "s", historyCursor: cursors[0]}
+				for i := range pages {
+					c.mu.Lock()
+					ok := c.publishOlderHistoryLocked("s", uint64(i), cursors[i], pages[i], cursors[i+1], false, false)
+					c.mu.Unlock()
+					if !ok || len(c.snapshotForView().Messages) != (i+1)*size {
+						b.Fatal("lost page")
+					}
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkSessionLoadReplay is a full (unpaged) 400-turn replay through the
 // live update path.
 func BenchmarkSessionLoadReplay(b *testing.B) {
