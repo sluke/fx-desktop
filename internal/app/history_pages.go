@@ -157,13 +157,19 @@ func (c *chatSession) publishOlderHistoryLocked(
 		head := &c.messages[0]
 		if tail.Role == head.Role && (tail.Role == "user" || tail.Role == "assistant") {
 			if b := c.streams[0]; b != nil {
+				c.releaseHeadPrependLocked(false)
 				existing := b.String()
 				b.Reset()
 				b.WriteString(tail.Text)
 				b.WriteString(existing)
 				head.Text = b.String()
-			} else {
+			} else if tailIdx > 0 {
+				// Another row in this page will immediately prepend ahead of
+				// head, so head will not receive further continues merges.
+				c.releaseHeadPrependLocked(false)
 				head.Text = tail.Text + head.Text
+			} else {
+				c.prependHeadTextLocked(head, tail.Text)
 			}
 			page.messages = page.messages[:tailIdx]
 
@@ -174,6 +180,13 @@ func (c *chatSession) publishOlderHistoryLocked(
 
 	shift := len(page.messages)
 	if shift > 0 {
+		if c.headPrependBuf != nil {
+			headLen := 0
+			if len(c.messages) > 0 {
+				headLen = len(c.messages[0].Text)
+			}
+			c.releaseHeadPrependLocked(c.headPrependOff > max(headLen/2, 4096))
+		}
 		for i := range page.messages {
 			c.next++
 			page.messages[i].ID = c.next
@@ -204,6 +217,13 @@ func (c *chatSession) publishOlderHistoryLocked(
 		// the view is not a prefix of the pre-prepend transcript.
 		c.prependViewLocked(shift, oldLen)
 		c.transcriptSeq++
+	}
+	if len(nextCursor) == 0 && c.headPrependBuf != nil {
+		headLen := 0
+		if len(c.messages) > 0 {
+			headLen = len(c.messages[0].Text)
+		}
+		c.releaseHeadPrependLocked(c.headPrependOff > max(headLen/2, 4096))
 	}
 	return true
 }

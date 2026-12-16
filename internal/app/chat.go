@@ -77,13 +77,74 @@ const (
 // Every incomplete candidate shares one per-delivery byte budget. A full
 // match needs only its identity for detecting a later suffix on the same ID.
 func (d *promptDelivery) fitsEchoBudget(extra int) bool {
+	return d.fitsEchoBudgetExcluding(extra, -1)
+}
+
+func (d *promptDelivery) fitsEchoBudgetExcluding(extra, exclude int) bool {
 	remaining := maxPendingEchoBytes
-	for _, e := range d.pendingEchoes {
+	for i, e := range d.pendingEchoes {
+		if i == exclude {
+			continue
+		}
 		if e.matchedBytes < len(d.text) {
 			remaining -= e.matchedBytes
 		}
 	}
 	return extra <= remaining
+}
+
+// echoTier ranks a candidate on this delivery so capacity eviction preserves
+// explicit steering request matches and the earliest complete match.
+//
+//	3: explicit requestId match + complete text
+//	2: explicit requestId match + incomplete prefix
+//	1: complete text (without explicit requestId match)
+//	0: incomplete prefix (without explicit requestId match)
+func (d *promptDelivery) echoTier(reqID string, matchedBytes int) int {
+	explicit := d.requestID != "" && reqID == d.requestID
+	full := len(d.text) > 0 && matchedBytes == len(d.text)
+	switch {
+	case explicit && full:
+		return 3
+	case explicit:
+		return 2
+	case full:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// evictableEchoIndex chooses a candidate to materialize when pendingEchoes is
+// already at maxPendingEchoCandidates. Only a strictly lower-tier candidate may
+// be displaced; explicit request matches and the earliest complete match are
+// never evicted. Among eligible victims, the newest lowest-tier candidate is
+// chosen so earliest arrivals stay protected and reinsertion scans stay short.
+func (d *promptDelivery) evictableEchoIndex(incomingTier int) int {
+	earliestFull := -1
+	for i, e := range d.pendingEchoes {
+		if len(d.text) > 0 && e.matchedBytes == len(d.text) {
+			earliestFull = i
+			break
+		}
+	}
+	victim := -1
+	victimTier := incomingTier
+	for i := len(d.pendingEchoes) - 1; i >= 0; i-- {
+		e := d.pendingEchoes[i]
+		tier := d.echoTier(e.reqID, e.matchedBytes)
+		if tier >= incomingTier || tier >= 2 || i == earliestFull {
+			continue
+		}
+		if victim < 0 || tier < victimTier {
+			victim = i
+			victimTier = tier
+			if tier == 0 {
+				break
+			}
+		}
+	}
+	return victim
 }
 
 func (d *promptDelivery) echoIndexByRemote(messageID string) int {
@@ -310,6 +371,13 @@ type chatSession struct {
 	// in sync via syncMsgBufferLocked.
 	msgBuf  []conversation.Message
 	msgHead int
+	// headPrepend* backs messages[0].Text across consecutive continues=true
+	// history page merges with a head-spare byte slice (mirroring msgBuf/msgHead).
+	// Each prepend writes strictly before headPrependOff, and growth allocates a
+	// new slice, so strings already handed to snapshots stay immutable.
+	headPrependID  uint64
+	headPrependBuf []byte
+	headPrependOff int
 	byID    map[string]int
 	// finishedThrough separates the last settled prefix from newly appended
 	// rows. A tool update or a continuation chunk can reopen an older row
@@ -386,6 +454,11 @@ type chatSession struct {
 	// rather than guessing from the tail of messages.
 	activeDelivery *promptDelivery
 	activeSteers   []*promptDelivery
+	// remoteUserReq remembers the explicit steering requestId bound to each
+	// materialized remote user row (keyed by local message ID) for the current
+	// turn so a conflicting requestId reusing the same messageId cannot silently
+	// splice text into another request's row.
+	remoteUserReq map[uint64]string
 	// contextUsed/contextTotal mirror fx's usage_update: provider-confirmed
 	// context consumption and the window size, both 0 until fx knows.
 	contextUsed, contextTotal int
@@ -1662,10 +1735,99 @@ func releaseRowSpare(buf, rows []conversation.Message, head int) ([]conversation
 }
 
 func (c *chatSession) releaseMsgSpareLocked() {
+	c.releaseHeadPrependLocked(true)
 	c.syncMsgBufferLocked()
 	c.msgBuf, c.messages, c.msgHead = releaseRowSpare(c.msgBuf, c.messages, c.msgHead)
 	c.syncViewBufferLocked()
 	c.viewBuf, c.viewMessages, c.viewHead = releaseRowSpare(c.viewBuf, c.viewMessages, c.viewHead)
+}
+
+func (c *chatSession) prependHeadTextLocked(head *conversation.Message, prefix string) {
+	if prefix == "" {
+		return
+	}
+	existing := head.Text
+	if c.headPrependBuf != nil &&
+		c.headPrependID == head.ID &&
+		len(existing) == len(c.headPrependBuf)-c.headPrependOff &&
+		(len(existing) == 0 || unsafe.StringData(existing) == unsafe.SliceData(c.headPrependBuf[c.headPrependOff:])) {
+		if c.headPrependOff >= len(prefix) {
+			c.headPrependOff -= len(prefix)
+			copy(c.headPrependBuf[c.headPrependOff:], prefix)
+			head.Text = unsafe.String(unsafe.SliceData(c.headPrependBuf[c.headPrependOff:]), len(c.headPrependBuf)-c.headPrependOff)
+			return
+		}
+		need := len(existing) + len(prefix)
+		newCap := max(len(c.headPrependBuf)*2, need*2)
+		buf := make([]byte, newCap)
+		off := newCap - len(existing)
+		copy(buf[off:], existing)
+		off -= len(prefix)
+		copy(buf[off:], prefix)
+		c.headPrependBuf = buf
+		c.headPrependOff = off
+		head.Text = unsafe.String(unsafe.SliceData(buf[off:]), newCap-off)
+		return
+	}
+	need := len(existing) + len(prefix)
+	newCap := max(need*2, 4096)
+	buf := make([]byte, newCap)
+	off := newCap - len(existing)
+	copy(buf[off:], existing)
+	off -= len(prefix)
+	copy(buf[off:], prefix)
+	c.headPrependID = head.ID
+	c.headPrependBuf = buf
+	c.headPrependOff = off
+	head.Text = unsafe.String(unsafe.SliceData(buf[off:]), newCap-off)
+}
+
+// releaseHeadPrependLocked drops the head-spare prepend buffer. When shrinkText
+// is true, any message text still aliasing the oversized backing array is
+// cloned so the unused head spare can be reclaimed without mutating published
+// snapshots in place.
+func (c *chatSession) releaseHeadPrependLocked(shrinkText bool) {
+	if c.headPrependBuf == nil {
+		c.headPrependID = 0
+		c.headPrependOff = 0
+		return
+	}
+	if shrinkText && c.headPrependOff > 0 {
+		base := uintptr(unsafe.Pointer(unsafe.SliceData(c.headPrependBuf)))
+		end := base + uintptr(len(c.headPrependBuf))
+		aliases := func(s string) bool {
+			if len(s) == 0 {
+				return false
+			}
+			p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+			return p >= base && p < end
+		}
+		for i := range c.messages {
+			if c.messages[i].ID == c.headPrependID {
+				if aliases(c.messages[i].Text) {
+					c.messages[i].Text = strings.Clone(c.messages[i].Text)
+					c.markMessageDirtyLocked(i)
+				}
+				break
+			}
+		}
+		for i := range c.viewMessages {
+			if c.viewMessages[i].ID == c.headPrependID {
+				if aliases(c.viewMessages[i].Text) {
+					// Detach the cached view slice without mutating any
+					// previously returned snapshot window in place.
+					c.viewBuf = nil
+					c.viewMessages = nil
+					c.viewHead = 0
+					c.viewFullSync = true
+				}
+				break
+			}
+		}
+	}
+	c.headPrependID = 0
+	c.headPrependBuf = nil
+	c.headPrependOff = 0
 }
 
 // shiftMessageRefsLocked moves references to the suffix displaced by an
@@ -1803,6 +1965,9 @@ func (c *chatSession) appendStreamText(index int, text string) {
 	}
 	b.WriteString(text)
 	c.messages[index].Text = b.String()
+	if index == 0 && c.headPrependBuf != nil && c.headPrependID == c.messages[0].ID {
+		c.releaseHeadPrependLocked(false)
+	}
 	c.markMessageDirtyLocked(index)
 }
 
@@ -2079,9 +2244,9 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 				break
 			}
 			isSteer, steerReqID := parseSteeringMeta(u.Meta.Fx.Steering)
-			if c.matchUserEchoLocked(u.MessageID, isSteer, steerReqID, preContentText) {
-				// A confirmed echo may have released earlier remote rows.
-				if !recoveryChanged && len(c.messages) == prevCount {
+			if consumed, mutated := c.matchUserEchoDetailLocked(u.MessageID, isSteer, steerReqID, preContentText); consumed {
+				// A confirmed echo or overflow/conflict may have released or updated remote rows.
+				if !recoveryChanged && !mutated {
 					c.mu.Unlock()
 					return
 				}
@@ -2754,6 +2919,7 @@ func (c *chatSession) beginTurnLocked(ref messageRef, text string, images []prom
 	c.recovery = ""
 	c.thought = ""
 	c.activeSteers = nil
+	clear(c.remoteUserReq)
 	// Every wire-ID binding is scoped to one turn: user echoes keyed by
 	// messageId (user:) or by steering requestId (user-steer:), assistant
 	// and tool rows likewise. Clearing user-steer: matters when fx reuses
@@ -3121,48 +3287,288 @@ func parseSteeringRequestID(raw json.RawMessage) string {
 // messageId — and only then with starting a new tentative candidate on
 // the earliest eligible delivery.
 func (c *chatSession) matchUserEchoLocked(messageID string, isSteer bool, steerReqID, text string) bool {
-	if _, ok := c.remoteUserIndexLocked(messageID, steerReqID); ok {
-		return false
+	consumed, _ := c.matchUserEchoDetailLocked(messageID, isSteer, steerReqID, text)
+	return consumed
+}
+
+func (c *chatSession) isActiveSteerLocked(target *promptDelivery) bool {
+	for _, d := range c.activeSteers {
+		if d != nil && d == target && d.turnGen == c.turnGen {
+			return true
+		}
 	}
-	consume := func(d *promptDelivery) bool {
-		return c.consumeDeliveryEchoLocked(d, messageID, steerReqID, text)
+	return false
+}
+
+func (c *chatSession) findSteerDeliveryByReqLocked(reqID string) *promptDelivery {
+	if reqID == "" {
+		return nil
 	}
-	trySteers := func(eligible func(*promptDelivery) bool) bool {
+	for _, d := range c.activeSteers {
+		if d != nil && d.turnGen == c.turnGen && d.requestID == reqID {
+			return d
+		}
+	}
+	for _, d := range c.activeSteers {
+		if d != nil && d.turnGen == c.turnGen && d.echoIndexByReq(reqID) >= 0 {
+			return d
+		}
+	}
+	return nil
+}
+
+func (c *chatSession) findPendingEchoByMessageLocked(messageID string) (*promptDelivery, int) {
+	if messageID == "" {
+		return nil, -1
+	}
+	if d := c.activeDelivery; d != nil && d.turnGen == c.turnGen {
+		if i := d.echoIndexByRemote(messageID); i >= 0 {
+			return d, i
+		}
+	}
+	for _, d := range c.activeSteers {
+		if d != nil && d.turnGen == c.turnGen {
+			if i := d.echoIndexByRemote(messageID); i >= 0 {
+				return d, i
+			}
+		}
+	}
+	return nil, -1
+}
+
+func (c *chatSession) findCompatibleSteerLocked(prefix, text string, unboundOnly bool) *promptDelivery {
+	for _, emptyFirst := range []bool{true, false} {
 		for _, d := range c.activeSteers {
-			if d != nil && d.turnGen == c.turnGen && eligible(d) && consume(d) {
+			if d == nil || d.turnGen != c.turnGen {
+				continue
+			}
+			if unboundOnly && d.requestID != "" {
+				continue
+			}
+			if emptyFirst && len(d.pendingEchoes) != 0 {
+				continue
+			}
+			if strings.HasPrefix(d.text, prefix) && strings.HasPrefix(d.text[len(prefix):], text) {
+				return d
+			}
+		}
+	}
+	return nil
+}
+
+func (c *chatSession) matchUserEchoDetailLocked(messageID string, isSteer bool, steerReqID, text string) (consumed, mutated bool) {
+	if text == "" {
+		return false, false
+	}
+	reqID := ""
+	if isSteer {
+		reqID = steerReqID
+	}
+
+	// Resolve existing materialized bindings first, guarding against silent
+	// cross-request splicing when a messageId and an explicit requestId disagree.
+	matMsgIdx, matMsgOK := -1, false
+	if messageID != "" {
+		if i, ok := c.byID["user:"+messageID]; ok {
+			matMsgIdx, matMsgOK = i, true
+		}
+	}
+	matReqIdx, matReqOK := -1, false
+	if reqID != "" {
+		if i, ok := c.byID["user-steer:"+reqID]; ok {
+			matReqIdx, matReqOK = i, true
+		}
+	}
+	if matMsgOK {
+		if reqID != "" {
+			if matReqOK && matReqIdx != matMsgIdx {
+				c.appendStreamText(matReqIdx, text)
+				return true, true
+			}
+			if rowReq := c.remoteUserReq[c.messages[matMsgIdx].ID]; rowReq != "" && rowReq != reqID {
+				messageID = ""
+				matMsgOK = false
+			}
+		}
+		if matMsgOK {
+			return false, false
+		}
+	}
+
+	prevD, prevIdx := c.findPendingEchoByMessageLocked(messageID)
+	if matReqOK {
+		if prevD != nil {
+			prevE := prevD.pendingEchoes[prevIdx]
+			if prevE.reqID != "" && prevE.reqID != reqID {
+				c.appendStreamText(matReqIdx, text)
+				return true, true
+			}
+			// prevE was only tentatively bound while reqID already owns a
+			// materialized row. Preserve prevE's prefix at its reserved slot
+			// without overwriting user-steer:reqID.
+			prevD.pendingEchoes = slices.Delete(prevD.pendingEchoes, prevIdx, prevIdx+1)
+			idx := c.appendRemoteUserLocked(messageID, "", prevE.rowID, prevD.text[:prevE.matchedBytes])
+			c.appendStreamText(idx, text)
+			return true, true
+		}
+		return false, false
+	}
+
+	prevCount := len(c.messages)
+	consume := func(d *promptDelivery, msgID, rID string) bool {
+		return c.consumeDeliveryEchoLocked(d, msgID, rID, text)
+	}
+	trySteers := func(msgID, rID string, eligible func(*promptDelivery) bool) bool {
+		for _, d := range c.activeSteers {
+			if d != nil && d.turnGen == c.turnGen && eligible(d) && consume(d, msgID, rID) {
 				return true
 			}
 		}
 		return false
 	}
-	if isSteer && steerReqID != "" {
-		for _, d := range c.activeSteers {
-			if d != nil && d.turnGen == c.turnGen && d.requestID == steerReqID {
-				return consume(d)
-			}
+	routeByExplicitReq := func(msgID, rID string) bool {
+		if d := c.findSteerDeliveryByReqLocked(rID); d != nil {
+			return consume(d, msgID, rID)
 		}
-		return trySteers(func(d *promptDelivery) bool { return d.echoIndexByReq(steerReqID) >= 0 }) ||
-			trySteers(func(d *promptDelivery) bool { return d.requestID == "" && len(d.pendingEchoes) == 0 }) ||
-			trySteers(func(d *promptDelivery) bool { return d.requestID == "" })
+		return trySteers(msgID, rID, func(d *promptDelivery) bool { return d.requestID == "" && len(d.pendingEchoes) == 0 }) ||
+			trySteers(msgID, rID, func(d *promptDelivery) bool { return d.requestID == "" })
 	}
-	if messageID != "" {
-		if d := c.activeDelivery; !isSteer && d != nil && d.turnGen == c.turnGen && d.echoIndexByRemote(messageID) >= 0 {
-			return consume(d)
-		}
-		for _, d := range c.activeSteers {
-			if d != nil && d.turnGen == c.turnGen && d.echoIndexByRemote(messageID) >= 0 {
-				return consume(d)
+
+	// If messageID already has a pending candidate on some delivery of this
+	// turn, reconcile its ownership before routing to a fresh delivery.
+	if prevD != nil {
+		prevE := prevD.pendingEchoes[prevIdx]
+		if reqID != "" {
+			if prevE.reqID != "" && prevE.reqID != reqID {
+				// Explicit identity conflict: keep prevE on its original request
+				// and route this chunk solely under reqID.
+				if routeByExplicitReq("", reqID) {
+					return true, len(c.messages) != prevCount
+				}
+				c.appendRemoteUserLocked("", reqID, 0, text)
+				return true, true
 			}
+			if prevE.reqID == reqID {
+				ok := consume(prevD, messageID, reqID)
+				return ok, len(c.messages) != prevCount
+			}
+			// Tentative binding (prevE.reqID == ""): determine target delivery.
+			targetD := c.findSteerDeliveryByReqLocked(reqID)
+			if targetD == nil {
+				if c.isActiveSteerLocked(prevD) && prevD.requestID == "" {
+					targetD = prevD
+				} else {
+					prefix := prevD.text[:prevE.matchedBytes]
+					targetD = c.findCompatibleSteerLocked(prefix, text, true)
+				}
+			}
+			if targetD == prevD {
+				if otherIdx := prevD.echoIndexByReq(reqID); otherIdx >= 0 && otherIdx != prevIdx {
+					// Another candidate on prevD already owns reqID; materialize
+					// prevE at its reserved slot without hijacking reqID.
+					prevD.pendingEchoes = slices.Delete(prevD.pendingEchoes, prevIdx, prevIdx+1)
+					idx := c.appendRemoteUserLocked(messageID, "", prevE.rowID, prevD.text[:prevE.matchedBytes])
+					c.appendStreamText(idx, text)
+					return true, true
+				}
+				ok := consume(prevD, messageID, reqID)
+				return ok, len(c.messages) != prevCount
+			}
+			// Detach tentative candidate, recover its prefix from prevD, and
+			// migrate to targetD or materialize at prevE.rowID.
+			prevD.pendingEchoes = slices.Delete(prevD.pendingEchoes, prevIdx, prevIdx+1)
+			prefix := prevD.text[:prevE.matchedBytes]
+			c.migratePendingEchoLocked(targetD, prevE, prefix, messageID, reqID, text)
+			return true, len(c.messages) != prevCount
 		}
+		if isSteer && prevD == c.activeDelivery && prevE.reqID == "" {
+			prefix := prevD.text[:prevE.matchedBytes]
+			targetD := c.findCompatibleSteerLocked(prefix, text, false)
+			prevD.pendingEchoes = slices.Delete(prevD.pendingEchoes, prevIdx, prevIdx+1)
+			c.migratePendingEchoLocked(targetD, prevE, prefix, messageID, "", text)
+			return true, len(c.messages) != prevCount
+		}
+		ok := consume(prevD, messageID, "")
+		return ok, len(c.messages) != prevCount
+	}
+
+	if reqID != "" {
+		if routeByExplicitReq(messageID, reqID) {
+			return true, len(c.messages) != prevCount
+		}
+		// If a conflicting messageID was stripped above, materialize under reqID
+		// alone so the caller does not re-bind the conflicting messageID.
+		if messageID == "" && matMsgIdx >= 0 {
+			c.appendRemoteUserLocked("", reqID, 0, text)
+			return true, true
+		}
+		return false, false
 	}
 	if isSteer {
-		if trySteers(func(d *promptDelivery) bool { return len(d.pendingEchoes) == 0 }) {
-			return true
+		if trySteers(messageID, "", func(d *promptDelivery) bool { return len(d.pendingEchoes) == 0 }) {
+			return true, len(c.messages) != prevCount
 		}
-	} else if c.activeDelivery != nil && consume(c.activeDelivery) {
-		return true
+	} else if c.activeDelivery != nil && consume(c.activeDelivery, messageID, "") {
+		return true, len(c.messages) != prevCount
 	}
-	return trySteers(func(*promptDelivery) bool { return true })
+	ok := trySteers(messageID, "", func(*promptDelivery) bool { return true })
+	return ok, len(c.messages) != prevCount
+}
+
+func (c *chatSession) migratePendingEchoLocked(targetD *promptDelivery, prevE pendingEcho, prefix, messageID, reqID, text string) {
+	bindReqID := reqID
+	targetOK := targetD != nil && targetD.turnGen == c.turnGen
+	if targetOK {
+		if idx := c.resolveMessageLocked(targetD.ref); idx < 0 || c.messages[idx].Role != "user" {
+			targetOK = false
+		}
+	}
+	if targetOK && reqID != "" && targetD.echoIndexByReq(reqID) >= 0 {
+		// Another candidate on targetD already owns reqID; materialize prevE
+		// independently without hijacking user-steer:reqID.
+		targetOK = false
+		bindReqID = ""
+	}
+	if !targetOK || !strings.HasPrefix(targetD.text, prefix) || !strings.HasPrefix(targetD.text[len(prefix):], text) {
+		idx := c.appendRemoteUserLocked(messageID, bindReqID, prevE.rowID, prefix)
+		c.appendStreamText(idx, text)
+		return
+	}
+	c.addPendingEchoLocked(targetD, messageID, reqID, len(prefix)+len(text), prevE.rowID)
+}
+
+func (c *chatSession) addPendingEchoLocked(d *promptDelivery, messageID, reqID string, matchedBytes int, rowID uint64) {
+	isFull := matchedBytes == len(d.text)
+	victim := -1
+	if len(d.pendingEchoes) >= maxPendingEchoCandidates {
+		victim = d.evictableEchoIndex(d.echoTier(reqID, matchedBytes))
+		if victim < 0 {
+			c.appendRemoteUserLocked(messageID, reqID, rowID, d.text[:matchedBytes])
+			return
+		}
+	}
+	if !isFull && !d.fitsEchoBudgetExcluding(matchedBytes, victim) {
+		c.appendRemoteUserLocked(messageID, reqID, rowID, d.text[:matchedBytes])
+		return
+	}
+	if victim >= 0 {
+		evicted := d.pendingEchoes[victim]
+		d.pendingEchoes = slices.Delete(d.pendingEchoes, victim, victim+1)
+		c.materializeEchoLocked(d, evicted)
+	}
+	if rowID == 0 {
+		c.next++
+		rowID = c.next
+	}
+	d.pendingEchoes = append(d.pendingEchoes, pendingEcho{
+		remoteID:     messageID,
+		reqID:        reqID,
+		matchedBytes: matchedBytes,
+		rowID:        rowID,
+	})
+	if isFull && len(d.pendingEchoes) == 1 {
+		c.confirmEchoLocked(d, 0)
+	}
 }
 
 func (c *chatSession) remoteUserIndexLocked(messageID, reqID string) (int, bool) {
@@ -3207,6 +3613,13 @@ func (c *chatSession) appendRemoteUserLocked(messageID, reqID string, reserved u
 			if _, exists := c.byID["user-steer:"+reqID]; !exists {
 				c.byID["user-steer:"+reqID] = idx
 			}
+			if c.remoteUserReq == nil {
+				c.remoteUserReq = make(map[uint64]string)
+			}
+			rowID := c.messages[idx].ID
+			if _, exists := c.remoteUserReq[rowID]; !exists {
+				c.remoteUserReq[rowID] = reqID
+			}
 		}
 	}
 	c.appendStreamText(idx, text)
@@ -3222,9 +3635,20 @@ func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID, re
 	if idx := c.resolveMessageLocked(d.ref); idx < 0 || c.messages[idx].Role != "user" {
 		return false
 	}
-	bound := d.echoIndexByReq(reqID)
+	bound := -1
+	if i := d.echoIndexByReq(reqID); i >= 0 {
+		existing := d.pendingEchoes[i]
+		if messageID == "" || existing.remoteID == "" || existing.remoteID == messageID {
+			bound = i
+		}
+	}
 	if bound < 0 {
-		bound = d.echoIndexByRemote(messageID)
+		if i := d.echoIndexByRemote(messageID); i >= 0 {
+			existing := d.pendingEchoes[i]
+			if reqID == "" || existing.reqID == "" || existing.reqID == reqID {
+				bound = i
+			}
+		}
 	}
 	// Some steer chunks switch from messageId to requestId alone. Only
 	// bridge an unambiguous prefix for this exact request. A different
@@ -3239,7 +3663,7 @@ func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID, re
 		if e.remoteID == "" {
 			e.remoteID = messageID
 		}
-		if e.reqID == "" {
+		if e.reqID == "" && reqID != "" && d.echoIndexByReq(reqID) < 0 {
 			e.reqID = reqID
 		}
 		remaining := d.text[e.matchedBytes:]
@@ -3272,21 +3696,14 @@ func (c *chatSession) consumeDeliveryEchoLocked(d *promptDelivery, messageID, re
 	if !strings.HasPrefix(d.text, text) {
 		return false
 	}
-	if len(text) < len(d.text) && (len(d.pendingEchoes) >= maxPendingEchoCandidates || !d.fitsEchoBudget(len(text))) {
-		// Preserve the first chunk verbatim. A binding prevents later
-		// chunks from being reconsidered for this or another delivery.
-		c.appendRemoteUserLocked(messageID, reqID, 0, text)
-		return true
-	}
-	c.next++
-	d.pendingEchoes = append(d.pendingEchoes, pendingEcho{remoteID: messageID, reqID: reqID, matchedBytes: len(text), rowID: c.next})
-	if len(text) == len(d.text) && len(d.pendingEchoes) == 1 {
-		c.confirmEchoLocked(d, len(d.pendingEchoes)-1)
-	}
+	c.addPendingEchoLocked(d, messageID, reqID, len(text), 0)
 	return true
 }
 
 func (c *chatSession) confirmEchoLocked(d *promptDelivery, chosen int) {
+	if len(d.pendingEchoes) <= 1 {
+		return
+	}
 	keep := d.pendingEchoes[chosen]
 	for i, e := range d.pendingEchoes {
 		if i != chosen {

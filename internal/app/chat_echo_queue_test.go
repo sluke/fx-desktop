@@ -915,7 +915,10 @@ func TestChatEchoReinsertionAcrossHistoryAndLiveRows(t *testing.T) {
 	chunk("user_message_chunk", "echo", "Hello world")
 	chunk("user_message_chunk", "other", "er")
 	chunk("agent_message_chunk", "reply", "C")
-	awaitChat(t, c, func(s chatSnapshot) bool { return len(s.Messages) == 6 && s.Messages[5].Text == "ABC" })
+	// With both "first" and "echo" pending on the delivery, "first" stays
+	// deferred until turn settlement (h.finish below) rather than confirming
+	// mid-turn, so 5 rows are visible until finish materializes "first".
+	awaitChat(t, c, func(s chatSnapshot) bool { return len(s.Messages) == 5 && s.Messages[4].Text == "ABC" })
 	if before.Messages[1].Text != "oth" || before.Messages[3].Text != "AB" {
 		t.Fatal("published view mutated")
 	}

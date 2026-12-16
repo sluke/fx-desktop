@@ -50,6 +50,12 @@ const (
 	// buffered, so classification memory stays fixed regardless of frame
 	// size or how the writes are split.
 	askFrameHeadBytes = 4096
+
+	// askFrameReusableBytes caps the single contiguous buffer reused across
+	// short split frames. Larger frames spill into fixed-size slabs and merge
+	// once at decode time so repeated writes never reallocate and recopy the
+	// already-received prefix.
+	askFrameReusableBytes = 64 << 10
 )
 
 // askStreamEvent is one JSONL record from `fx ask --stream-events`.
@@ -566,10 +572,12 @@ type askStreamSink struct {
 
 	frameLimit     int
 	frameBuf       []byte
+	frameChunks    [][]byte
+	frameLen       int
 	frameHead      []byte
 	frameOversized bool
-	frameWasResult bool
-	frameUnknown   bool
+	frameKind      frameKind
+	frameHeadDirty bool
 
 	dec              *askStreamDecoder
 	malformed        int
@@ -624,13 +632,13 @@ func (s *askStreamSink) Write(p []byte) (int, error) {
 			break
 		}
 		segment := data[:idx]
-		// Zero-copy fast path: a whole frame contained in this write and
-		// within the frame limit is decoded straight from the caller's
-		// buffer instead of being copied into frameBuf first. The JSON
+		// Zero-copy fast path: a whole frame contained in this write is
+		// decoded or classified straight from the caller's buffer instead
+		// of being copied into frameBuf or frameHead first. The JSON
 		// decoder copies every string it retains, so nothing in the
 		// decoder aliases p after Write returns. Frames spanning writes
 		// keep the buffered path below.
-		if len(s.frameBuf) == 0 && !s.frameOversized && len(segment) <= s.frameLimit+1 {
+		if s.frameLen == 0 && !s.frameOversized {
 			s.completeFrameBytesLocked(segment, true)
 		} else {
 			s.appendFrameBytes(segment)
@@ -647,6 +655,52 @@ func (s *askStreamSink) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+func (s *askStreamSink) appendFrameHeadLocked(chunk []byte) bool {
+	rem := askFrameHeadBytes - len(s.frameHead)
+	if rem <= 0 || len(chunk) == 0 {
+		return false
+	}
+	if s.frameHead == nil {
+		s.frameHead = make([]byte, 0, askFrameHeadBytes)
+	}
+	n := min(len(chunk), rem)
+	s.frameHead = append(s.frameHead, chunk[:n]...)
+	return true
+}
+
+func (s *askStreamSink) collectBufferedHeadLocked() {
+	s.appendFrameHeadLocked(s.frameBuf)
+	for _, c := range s.frameChunks {
+		if len(s.frameHead) >= askFrameHeadBytes {
+			break
+		}
+		s.appendFrameHeadLocked(c)
+	}
+}
+
+func (s *askStreamSink) releaseFrameBufLocked() {
+	// Release unusually large backing buffers and spilled slabs once the frame is done.
+	if cap(s.frameBuf) > askFrameReusableBytes {
+		s.frameBuf = nil
+	} else {
+		s.frameBuf = s.frameBuf[:0]
+	}
+	s.frameChunks = nil
+	s.frameLen = 0
+}
+
+func (s *askStreamSink) recordOversizedKindLocked(kind frameKind) {
+	s.oversizedFrames++
+	switch kind {
+	case frameKindResult:
+		s.oversizedResult = true
+	case frameKindOther:
+		// A top-level type other than "result": known not a result.
+	default:
+		s.oversizedUnknown = true
+	}
+}
+
 func (s *askStreamSink) appendFrameBytes(chunk []byte) {
 	if len(chunk) == 0 {
 		return
@@ -655,62 +709,75 @@ func (s *askStreamSink) appendFrameBytes(chunk []byte) {
 		// Drain to the newline without buffering, but keep capturing
 		// the bounded head so a type field that starts past the frame
 		// limit in a later write is still classified correctly.
-		if len(s.frameHead) < askFrameHeadBytes {
-			n := min(len(chunk), askFrameHeadBytes-len(s.frameHead))
-			s.frameHead = append(s.frameHead, chunk[:n]...)
+		if s.appendFrameHeadLocked(chunk) {
+			s.frameHeadDirty = true
 		}
 		return
 	}
 	// Allow one extra byte before newline for a trailing '\r' in CRLF so a
 	// frame whose exact JSON payload is frameLimit bytes is not rejected.
-	if len(s.frameBuf)+len(chunk) > s.frameLimit+1 {
+	need := s.frameLen + len(chunk)
+	if need > s.frameLimit+1 {
 		s.markFrameOversizedLocked(chunk)
 		return
 	}
-	s.frameBuf = append(s.frameBuf, chunk...)
+	s.frameLen = need
+	if len(s.frameChunks) == 0 && len(s.frameBuf)+len(chunk) <= askFrameReusableBytes {
+		s.frameBuf = append(s.frameBuf, chunk...)
+		return
+	}
+	for len(chunk) > 0 {
+		if n := len(s.frameChunks); n > 0 {
+			tail := s.frameChunks[n-1]
+			if avail := cap(tail) - len(tail); avail > 0 {
+				take := min(len(chunk), avail)
+				s.frameChunks[n-1] = append(tail, chunk[:take]...)
+				chunk = chunk[take:]
+				continue
+			}
+		}
+		remToLimit := (s.frameLimit + 1) - (s.frameLen - len(chunk))
+		slabCap := min(max(askFrameReusableBytes, len(chunk)), remToLimit)
+		slab := make([]byte, 0, slabCap)
+		take := min(len(chunk), slabCap)
+		slab = append(slab, chunk[:take]...)
+		s.frameChunks = append(s.frameChunks, slab)
+		chunk = chunk[take:]
+	}
 }
 
 // markFrameOversizedLocked switches the current frame to draining. The
-// classification head starts from the bytes already buffered (the frame
-// prefix up to the limit) plus the overflowing chunk, then keeps
-// capturing while draining until the bound — so the prefix is contiguous
-// no matter how the writes were split, and frames that never oversize
-// pay no head allocation at all.
+// classification head collects up to askFrameHeadBytes from the bytes already
+// buffered plus the overflowing chunk, then keeps capturing while draining
+// until the bound — so the prefix is contiguous and strictly bounded to
+// askFrameHeadBytes no matter how writes were split, and frames that never
+// oversize pay no head allocation at all.
 func (s *askStreamSink) markFrameOversizedLocked(extra []byte) {
 	if s.frameOversized {
 		return
 	}
 	s.frameOversized = true
-	s.frameHead = append(s.frameHead[:0], s.frameBuf...)
-	if len(s.frameHead) < askFrameHeadBytes && len(extra) > 0 {
-		n := min(len(extra), askFrameHeadBytes-len(s.frameHead))
-		s.frameHead = append(s.frameHead, extra[:n]...)
-	}
-	switch classifyFrameHead(s.frameHead) {
-	case frameKindResult:
-		s.frameWasResult = true
-	case frameKindOther:
-		// A top-level type other than "result": known not a result.
-	default:
-		s.frameUnknown = true
-	}
-	s.frameBuf = nil
+	s.frameHead = s.frameHead[:0]
+	s.collectBufferedHeadLocked()
+	s.appendFrameHeadLocked(extra)
+	s.frameKind = classifyFrameHead(s.frameHead)
+	s.frameHeadDirty = false
+	s.releaseFrameBufLocked()
 }
 
-// reclassifyFrameLocked retries an undecided classification from the full
-// captured head at frame end: drained chunks may have completed a type
-// field that was cut off when the frame went oversized.
-func (s *askStreamSink) reclassifyFrameLocked() {
-	if !s.frameUnknown {
-		return
+// finishOversizedFrameLocked finalizes one drained oversized frame, retrying
+// classification only when it was undecided and drained chunks extended the
+// bounded head.
+func (s *askStreamSink) finishOversizedFrameLocked() {
+	if s.frameKind == frameKindUnknown && s.frameHeadDirty {
+		s.frameKind = classifyFrameHead(s.frameHead)
 	}
-	switch classifyFrameHead(s.frameHead) {
-	case frameKindResult:
-		s.frameWasResult = true
-		s.frameUnknown = false
-	case frameKindOther:
-		s.frameUnknown = false
-	}
+	s.recordOversizedKindLocked(s.frameKind)
+	s.frameOversized = false
+	s.frameKind = frameKindUnknown
+	s.frameHeadDirty = false
+	s.frameHead = s.frameHead[:0]
+	s.releaseFrameBufLocked()
 }
 
 type frameKind int
@@ -770,46 +837,45 @@ func classifyFrameHead(prefix []byte) frameKind {
 // for newline-delimited frames and false at EOF.
 func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) {
 	if s.frameOversized {
-		s.reclassifyFrameLocked()
-		s.oversizedFrames++
-		if s.frameWasResult {
-			s.oversizedResult = true
-		}
-		if s.frameUnknown {
-			s.oversizedUnknown = true
-		}
-		s.frameOversized = false
-		s.frameWasResult = false
-		s.frameUnknown = false
-		s.frameBuf = s.frameBuf[:0]
-		s.frameHead = s.frameHead[:0]
+		s.finishOversizedFrameLocked()
 		return
 	}
-	frame := bytes.TrimSuffix(s.frameBuf, []byte{'\r'})
-	if len(frame) > s.frameLimit {
-		s.markFrameOversizedLocked(nil)
-		s.reclassifyFrameLocked()
-		s.oversizedFrames++
-		if s.frameWasResult {
-			s.oversizedResult = true
+	var frame []byte
+	if len(s.frameChunks) == 0 {
+		frame = bytes.TrimSuffix(s.frameBuf, []byte{'\r'})
+		if len(frame) > s.frameLimit {
+			s.recordOversizedKindLocked(classifyFrameHead(frame[:min(len(frame), askFrameHeadBytes)]))
+			s.releaseFrameBufLocked()
+			s.frameHead = s.frameHead[:0]
+			return
 		}
-		if s.frameUnknown {
-			s.oversizedUnknown = true
+	} else {
+		trimCR := false
+		if last := s.frameChunks[len(s.frameChunks)-1]; len(last) > 0 && last[len(last)-1] == '\r' {
+			trimCR = true
 		}
-		s.frameOversized = false
-		s.frameWasResult = false
-		s.frameUnknown = false
-		s.frameHead = s.frameHead[:0]
-		return
+		effectiveLen := s.frameLen
+		if trimCR {
+			effectiveLen--
+		}
+		if effectiveLen > s.frameLimit {
+			s.frameHead = s.frameHead[:0]
+			s.collectBufferedHeadLocked()
+			s.recordOversizedKindLocked(classifyFrameHead(s.frameHead))
+			s.frameHead = s.frameHead[:0]
+			s.releaseFrameBufLocked()
+			return
+		}
+		merged := make([]byte, s.frameLen)
+		off := copy(merged, s.frameBuf)
+		for _, c := range s.frameChunks {
+			off += copy(merged[off:], c)
+		}
+		frame = merged[:effectiveLen]
 	}
 	trimmed := bytes.TrimSpace(frame)
 	defer func() {
-		// Release unusually large backing buffers once the frame is decoded.
-		if cap(s.frameBuf) > 64<<10 {
-			s.frameBuf = nil
-		} else {
-			s.frameBuf = s.frameBuf[:0]
-		}
+		s.releaseFrameBufLocked()
 		s.frameHead = s.frameHead[:0]
 	}()
 	s.feedFrameLocked(trimmed, endedWithNewline)
@@ -821,14 +887,7 @@ func (s *askStreamSink) completeFrameLocked(endedWithNewline bool) {
 func (s *askStreamSink) completeFrameBytesLocked(frame []byte, endedWithNewline bool) {
 	frame = bytes.TrimSuffix(frame, []byte{'\r'})
 	if len(frame) > s.frameLimit {
-		s.oversizedFrames++
-		switch classifyFrameHead(frame[:min(len(frame), askFrameHeadBytes)]) {
-		case frameKindResult:
-			s.oversizedResult = true
-		case frameKindOther:
-		default:
-			s.oversizedUnknown = true
-		}
+		s.recordOversizedKindLocked(classifyFrameHead(frame[:min(len(frame), askFrameHeadBytes)]))
 		return
 	}
 	s.feedFrameLocked(bytes.TrimSpace(frame), endedWithNewline)
@@ -911,7 +970,7 @@ func (s *askStreamSink) deliverProgress() {
 // once if anything was held back by throttling, and returns the decoded state.
 func (s *askStreamSink) finish() *askStreamSnapshot {
 	s.mu.Lock()
-	if s.frameOversized || len(s.frameBuf) > 0 {
+	if s.frameOversized || s.frameLen > 0 {
 		s.completeFrameLocked(false)
 	}
 	s.stopProgressTimerLocked()
@@ -957,7 +1016,7 @@ func resolveAskStream(streams fxStreams, noSave bool) askOutcome {
 		o.notes = append(o.notes, "fx ask stream ended on a partial line.")
 	}
 	if snap.oversizedFrames > 0 {
-		if snap.oversizedResult || !snap.sawResult {
+		if snap.oversizedResult {
 			o.truncated = true
 			o.notes = append(o.notes, "fx ask result frame exceeded the size limit; the answer is incomplete.")
 		} else {

@@ -171,6 +171,36 @@ func BenchmarkHistoryPrependChain(b *testing.B) {
 	}
 }
 
+// BenchmarkHistoryContinuesPrepend publishes a chain of continues=true pages
+// merging onto the same head row, syncing the view on every page. Cumulative
+// allocation grows linearly with total bytes via head-spare storage.
+func BenchmarkHistoryContinuesPrepend(b *testing.B) {
+	for _, n := range []int{8, 16, 32, 64} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			part := strings.Repeat("x", 16384)
+			page := builtHistoryPage{messages: []conversation.Message{{Role: "assistant", Text: part}}}
+			cursors := make([]json.RawMessage, n+1)
+			for i := range cursors {
+				cursors[i] = json.RawMessage(fmt.Sprint(i))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				c := &chatSession{sessionID: "s", historyCursor: cursors[0]}
+				c.appendLocked("assistant", "", "!")
+				for i := range n {
+					if !c.publishOlderHistoryLocked("s", uint64(i), cursors[i], page, cursors[i+1], false, true) {
+						b.Fatal("publish")
+					}
+					c.syncViewLocked()
+					if len(c.viewMessages[0].Text) != (i+1)*len(part)+1 {
+						b.Fatal("merge")
+					}
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkSessionLoadReplay is a full (unpaged) 400-turn replay through the
 // live update path.
 func BenchmarkSessionLoadReplay(b *testing.B) {
