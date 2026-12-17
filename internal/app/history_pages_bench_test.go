@@ -241,3 +241,37 @@ func BenchmarkHistoryResultDecode(b *testing.B) {
 		_ = buildHistoryPage("s", resp.Updates)
 	}
 }
+
+// BenchmarkHistoryTerminalReleaseEnd reuses an already-synced N-row session:
+// each round prepends a fixed 16 KiB continues page, syncs, publishes the
+// empty final page (which releases the head spare), and syncs again. The
+// terminal release must clone only the head text, not rebuild the whole
+// view, so cost stays flat in N.
+func BenchmarkHistoryTerminalReleaseEnd(b *testing.B) {
+	for _, n := range []int{128, 2048, 8192} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			page := builtHistoryPage{messages: []conversation.Message{{Role: "assistant", Text: strings.Repeat("x", 16384)}}}
+			c := &chatSession{sessionID: "s"}
+			for range n {
+				c.appendLocked("assistant", "", "!")
+			}
+			c.syncViewLocked()
+			b.ReportAllocs()
+			for b.Loop() {
+				c.messages[0].Text = "!"
+				c.historyCursor = []byte("0")
+				if !c.publishOlderHistoryLocked("s", c.historyGen, []byte("0"), page, []byte("1"), false, true) {
+					b.Fatal("first")
+				}
+				c.syncViewLocked()
+				if !c.publishOlderHistoryLocked("s", c.historyGen, []byte("1"), builtHistoryPage{}, nil, false, false) {
+					b.Fatal("end")
+				}
+				c.syncViewLocked()
+				if len(c.viewMessages) != n || len(c.viewMessages[0].Text) != 16385 {
+					b.Fatal("view")
+				}
+			}
+		})
+	}
+}

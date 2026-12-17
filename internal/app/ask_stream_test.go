@@ -508,3 +508,268 @@ func TestAskStreamToolIdentitySameNameEndOnlyAndPaired1000Bounded(t *testing.T) 
 		}
 	})
 }
+
+// A failure word past the 32-byte display bound must still count: failure is
+// judged on the full status, while only the bounded prefix is retained.
+func TestAskToolLongStatusFailureCounts(t *testing.T) {
+	feedEnd := func(dec *askStreamDecoder, id, status string) {
+		t.Helper()
+		if !dec.feedBytes([]byte(fmt.Sprintf(`{"type":"tool_end","call_id":%q,"name":"read","status":%q}`, id, status))) {
+			t.Fatal("invalid frame")
+		}
+	}
+
+	t.Run("end only long failed", func(t *testing.T) {
+		dec := newAskStreamDecoder()
+		for i := range 5 {
+			status := "done"
+			if i == 4 {
+				status = "remote tool execution on worker 42 failed"
+			}
+			feedEnd(dec, fmt.Sprint(i), status)
+		}
+		if dec.failedCount != 1 || dec.completedCount != 4 || dec.totalTools != 5 {
+			t.Fatalf("counts done=%d failed=%d total=%d", dec.completedCount, dec.failedCount, dec.totalTools)
+		}
+		if got := dec.progressSummary(); !strings.Contains(got, "1 failed") || !strings.Contains(got, "4 done") {
+			t.Fatalf("summary = %q", got)
+		}
+		if state := dec.terminal["4"].state; len(state) > maxAskToolStatusBytes {
+			t.Fatalf("retained status escaped its bound: %d bytes", len(state))
+		}
+	})
+
+	t.Run("with start and uppercase", func(t *testing.T) {
+		dec := newAskStreamDecoder()
+		dec.feedBytes([]byte(`{"type":"tool_start","call_id":"a","name":"read"}`))
+		feedEnd(dec, "a", "REMOTE TOOL EXECUTION ON WORKER 42 FAILED")
+		if dec.failedCount != 1 || dec.completedCount != 0 {
+			t.Fatalf("counts done=%d failed=%d", dec.completedCount, dec.failedCount)
+		}
+	})
+
+	t.Run("error field fails a short done status", func(t *testing.T) {
+		dec := newAskStreamDecoder()
+		dec.feedBytes([]byte(`{"type":"tool_end","call_id":"a","name":"read","status":"done","error":"boom"}`))
+		if dec.failedCount != 1 || dec.completedCount != 0 {
+			t.Fatalf("counts done=%d failed=%d", dec.completedCount, dec.failedCount)
+		}
+	})
+
+	t.Run("empty status keeps the done default", func(t *testing.T) {
+		dec := newAskStreamDecoder()
+		feedEnd(dec, "a", "")
+		feedEnd(dec, "b", "   ")
+		if dec.completedCount != 2 || dec.failedCount != 0 || dec.terminal["a"].state != "done" {
+			t.Fatalf("counts done=%d failed=%d state=%q", dec.completedCount, dec.failedCount, dec.terminal["a"].state)
+		}
+	})
+
+	t.Run("multibyte prefix crossing the bound", func(t *testing.T) {
+		dec := newAskStreamDecoder()
+		status := strings.Repeat("界", 11) + " failed"
+		feedEnd(dec, "a", status)
+		state := dec.terminal["a"].state
+		if dec.failedCount != 1 || len(state) > maxAskToolStatusBytes {
+			t.Fatalf("counts failed=%d retained %d bytes %q", dec.failedCount, len(state), state)
+		}
+		if got := askToolTerminal(status); got != state || !strings.HasPrefix(status, got) {
+			t.Fatalf("display prefix = %q, want a prefix of the status", got)
+		}
+	})
+}
+
+// A correction whose bounded display prefix is unchanged must migrate the
+// count exactly once, in either direction, and a repeated end must not move
+// it again.
+func TestAskToolLongStatusCorrectionMigratesOnce(t *testing.T) {
+	dec := newAskStreamDecoder()
+	prefix := strings.Repeat("x", 40)
+	end := func(status string) {
+		t.Helper()
+		if !dec.feedBytes([]byte(fmt.Sprintf(`{"type":"tool_end","call_id":"a","name":"read","status":%q}`, status))) {
+			t.Fatal("invalid frame")
+		}
+	}
+	end(prefix + " ok")
+	if dec.completedCount != 1 || dec.failedCount != 0 {
+		t.Fatalf("initial counts done=%d failed=%d", dec.completedCount, dec.failedCount)
+	}
+	end(prefix + " failed")
+	if dec.completedCount != 0 || dec.failedCount != 1 || dec.totalTools != 1 {
+		t.Fatalf("corrected counts done=%d failed=%d total=%d", dec.completedCount, dec.failedCount, dec.totalTools)
+	}
+	end(prefix + " failed")
+	if dec.completedCount != 0 || dec.failedCount != 1 {
+		t.Fatalf("duplicate correction moved counts: done=%d failed=%d", dec.completedCount, dec.failedCount)
+	}
+	end(prefix + " ok")
+	if dec.completedCount != 1 || dec.failedCount != 0 {
+		t.Fatalf("corrected back counts done=%d failed=%d", dec.completedCount, dec.failedCount)
+	}
+	if dec.terminal["a"].failed || len(dec.terminal["a"].state) > maxAskToolStatusBytes {
+		t.Fatalf("terminal = %+v", dec.terminal["a"])
+	}
+}
+
+func TestAskToolIsFailureOnFullStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status, err string
+		want        bool
+	}{
+		{"done", "", false},
+		{"failed", "", true},
+		{"Error: exit 1", "", true},
+		{"cancelled by user", "", true},
+		{"timed_out waiting", "", true},
+		{"timeout after retries", "", true},
+		{"", "boom", true},
+		{"done", "   ", false},
+		{strings.Repeat("worker ", 20) + "FAILED", "", true},
+		{strings.Repeat("worker ", 20) + "completed", "", false},
+	} {
+		if got := askToolIsFailure(tc.status, tc.err); got != tc.want {
+			t.Errorf("askToolIsFailure(%q, %q) = %v, want %v", tc.status, tc.err, got, tc.want)
+		}
+	}
+	// The retained display prefix is detached from a long status.
+	long := strings.Repeat("x", 4096) + " failed"
+	if got := askToolTerminal(long); len(got) > maxAskToolStatusBytes || sharesBacking(got, long) {
+		t.Fatalf("display prefix retained frame backing: %d bytes", len(got))
+	}
+}
+
+// askToolIsFailure must agree with a plain lowercased substring search over
+// ordinary and UTF-8 inputs: keywords at either end, mixed case, partial
+// keywords, and multibyte text before or inside a would-be keyword.
+func TestAskToolIsFailureEquivalentToSubstringSearch(t *testing.T) {
+	keywords := []string{"fail", "error", "cancel", "timeout", "timed_out"}
+	reference := func(s string) bool {
+		low := strings.ToLower(s)
+		for _, kw := range keywords {
+			if strings.Contains(low, kw) {
+				return true
+			}
+		}
+		return false
+	}
+	corpus := []string{
+		"", "done", "failed", "FAILED", "xFailedx", "fail", "fai", "failure",
+		"error", "ERROR: exit 1", "an error occurred", "cancelled", "Cancel",
+		"cancellation", "timeout", "timed_out", "timedout", "timetout",
+		"TIMEOUT after retries", "worker Timed_Out waiting",
+		"界failed界", "fa界il", "界界TIMEOUT", "ｅｒｒｏｒ", "FＡIL",
+		strings.Repeat("x", 100) + "error", "error" + strings.Repeat("x", 100),
+		strings.Repeat("界", 20) + "cancelled", "no failure here",
+		"ffail", "faiil", "errerror", "cancancel", "ti timeout",
+	}
+	for _, s := range corpus {
+		if got, want := askToolIsFailure(s, ""), reference(s); got != want {
+			t.Errorf("askToolIsFailure(%q) = %v, reference = %v", s, got, want)
+		}
+	}
+}
+
+// A tool_end correction from done to failed (same status text, error field
+// now set) must replace the presented summary through both the live
+// callback and the finished snapshot, at one, four, and five tools. A
+// repeated correction frame publishes nothing new.
+func TestAskToolFailureCorrectionUpdatesSummary(t *testing.T) {
+	for _, n := range []int{1, 4, 5} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			var notes []string
+			s := newAskStreamSink(0, 0, func(x string) { notes = append(notes, x) })
+			for i := 1; i < n; i++ {
+				fmt.Fprintf(s, "{\"type\":\"tool_end\",\"call_id\":\"%d\",\"status\":\"done\"}\n", i)
+			}
+			fmt.Fprintln(s, `{"type":"tool_end","call_id":"a","name":"read","status":"done"}`)
+			fmt.Fprintln(s, `{"type":"tool_end","call_id":"a","name":"read","status":"done","error":"boom"}`)
+			snap := s.finish()
+			if s.dec.failedCount != 1 || strings.Contains(snap.toolProgress, "read done") ||
+				!strings.Contains(snap.toolProgress, "read failed") {
+				t.Fatalf("failed tool still presented as done: %q notes=%q", snap.toolProgress, notes)
+			}
+			if len(notes) == 0 || notes[len(notes)-1] != snap.toolProgress {
+				t.Fatalf("last callback %q != final summary %q (notes=%q)", notes[len(notes)-1], snap.toolProgress, notes)
+			}
+			// Repeating the correction frame changes nothing and must not
+			// publish the failed summary a second time.
+			before := len(notes)
+			fmt.Fprintln(s, `{"type":"tool_end","call_id":"a","name":"read","status":"done","error":"boom"}`)
+			_ = s.finish()
+			failedNotes := 0
+			for _, note := range notes {
+				if strings.Contains(note, "read failed") {
+					failedNotes++
+				}
+			}
+			if failedNotes != 1 || len(notes) != before {
+				t.Fatalf("duplicate correction republished: notes=%q", notes)
+			}
+		})
+	}
+}
+
+// Display-state selection: a failed entry adopts the short "failed" only
+// when its bounded prefix names no failure; an explicit error/cancel/
+// timeout prefix is preserved verbatim, and the raw error is never shown.
+func TestAskToolDisplayStateSelection(t *testing.T) {
+	summaryFor := func(status, errText string) string {
+		t.Helper()
+		dec := newAskStreamDecoder()
+		frame := fmt.Sprintf(`{"type":"tool_end","call_id":"a","name":"read","status":%q,"error":%q}`, status, errText)
+		if !dec.feedBytes([]byte(frame)) {
+			t.Fatal("invalid frame")
+		}
+		return dec.progressSummary()
+	}
+	if got := summaryFor("", "boom"); got != "read failed" {
+		t.Fatalf("empty status + error = %q", got)
+	}
+	longNoKeyword := strings.Repeat("x", 40) + " failed"
+	if got := summaryFor(longNoKeyword, ""); got != "read failed" {
+		t.Fatalf("long failed status = %q", got)
+	}
+	prefixed := "failed: remote worker 42 " + strings.Repeat("y", 40)
+	if got, want := summaryFor(prefixed, ""), "read "+askToolTerminal(prefixed); got != want {
+		t.Fatalf("explicit failed prefix = %q, want %q", got, want)
+	}
+	if got := summaryFor("cancelled by user", ""); got != "read cancelled by user" {
+		t.Fatalf("cancelled prefix replaced: %q", got)
+	}
+	if got := summaryFor("done", ""); got != "read done" {
+		t.Fatalf("success changed: %q", got)
+	}
+	// Same bounded prefix, success → failure → success: each step's summary
+	// text differs, so deliveries are not deduplicated away.
+	dec := newAskStreamDecoder()
+	prefix := strings.Repeat("x", 40)
+	steps := []string{prefix + " ok", prefix + " failed", prefix + " ok"}
+	want := []string{"read " + prefix[:maxAskToolStatusBytes], "read failed", "read " + prefix[:maxAskToolStatusBytes]}
+	for i, status := range steps {
+		if !dec.feedBytes([]byte(fmt.Sprintf(`{"type":"tool_end","call_id":"a","name":"read","status":%q}`, status))) {
+			t.Fatal("invalid frame")
+		}
+		if got := dec.progressSummary(); got != want[i] {
+			t.Fatalf("step %d summary = %q, want %q", i, got, want[i])
+		}
+	}
+}
+
+// BenchmarkAskToolIsFailureLong guards the single-pass status scan: the
+// no-match cost must stay flat per byte with zero allocations at every
+// length, short statuses included.
+func BenchmarkAskToolIsFailureLong(b *testing.B) {
+	for _, n := range []int{32, 32768, 524288} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			s := strings.Repeat("X", n)
+			b.SetBytes(int64(n))
+			b.ReportAllocs()
+			for b.Loop() {
+				if askToolIsFailure(s, "") {
+					b.Fatal("failure")
+				}
+			}
+		})
+	}
+}

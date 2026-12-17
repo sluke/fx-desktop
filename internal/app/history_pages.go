@@ -139,6 +139,10 @@ func (c *chatSession) publishOlderHistoryLocked(
 			c.historyDamaged = true
 			c.historyVisited = nil
 			c.historyCursor = nil
+			// A cycle ends paging just like a final page does, but returns
+			// before the page is applied; it must still drop the
+			// head-prepend spare the normal terminal path releases below.
+			c.releaseTerminalHistoryLocked()
 			return true
 		}
 	}
@@ -218,12 +222,26 @@ func (c *chatSession) publishOlderHistoryLocked(
 		c.prependViewLocked(shift, oldLen)
 		c.transcriptSeq++
 	}
-	if len(nextCursor) == 0 && c.headPrependBuf != nil {
-		headLen := 0
-		if len(c.messages) > 0 {
-			headLen = len(c.messages[0].Text)
-		}
-		c.releaseHeadPrependLocked(c.headPrependOff > max(headLen/2, 4096))
+	if len(nextCursor) == 0 {
+		c.releaseTerminalHistoryLocked()
 	}
 	return true
+}
+
+// releaseTerminalHistoryLocked drops the head-prepend spare once paging has
+// terminated — a final page, a damaged response, or a cursor cycle. The
+// spare is only worth cloning the head text away from when it is a
+// substantial fraction of the text it backs; the threshold matches the one
+// the final page has always used. Callers invoke it only after the response
+// has been validated as the current chain's, so a stale or retryable reply
+// never clears a live chain's head state.
+func (c *chatSession) releaseTerminalHistoryLocked() {
+	if c.headPrependBuf == nil {
+		return
+	}
+	headLen := 0
+	if len(c.messages) > 0 {
+		headLen = len(c.messages[0].Text)
+	}
+	c.releaseHeadPrependLocked(c.headPrependOff > max(headLen/2, 4096))
 }

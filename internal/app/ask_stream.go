@@ -149,12 +149,77 @@ func askToolName(name string) string {
 	return detachedBounded(name, trimmed, maxAskToolNameBytes)
 }
 
+// askToolIsFailure reports whether a tool_end status or error marks the
+// call failed. It must be handed the status in full: the caller displays a
+// separate bounded prefix, and a failure word past that prefix (a long
+// worker status ending in "failed") would otherwise be cut away before the
+// check. The scan is a single pass that folds ASCII case byte-wise and
+// dispatches on each byte's folded value to the one or two failure words
+// starting with it, so a frame-sized status costs no temporary copy, the
+// decoder never retains it, and the common no-match case touches each byte
+// once instead of once per keyword. Bytes of a multibyte UTF-8 sequence are
+// never ASCII letters, so they cannot start or extend a match.
 func askToolIsFailure(state, errText string) bool {
 	if strings.TrimSpace(errText) != "" {
 		return true
 	}
-	low := strings.ToLower(state)
-	return strings.Contains(low, "fail") || strings.Contains(low, "error") || strings.Contains(low, "cancel") || strings.Contains(low, "timeout") || strings.Contains(low, "timed_out")
+	for i := 0; i < len(state); i++ {
+		c := state[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		switch c {
+		case 'f':
+			if matchFoldAt(state, i, "fail") {
+				return true
+			}
+		case 'e':
+			if matchFoldAt(state, i, "error") {
+				return true
+			}
+		case 'c':
+			if matchFoldAt(state, i, "cancel") {
+				return true
+			}
+		case 't':
+			if matchFoldAt(state, i, "timeout") || matchFoldAt(state, i, "timed_out") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// matchFoldAt reports whether sub matches s starting at i under ASCII case
+// folding. sub is already lowercase.
+func matchFoldAt(s string, i int, sub string) bool {
+	if i+len(sub) > len(s) {
+		return false
+	}
+	for j := range sub {
+		c := s[i+j]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != sub[j] {
+			return false
+		}
+	}
+	return true
+}
+
+// askToolDisplayState is the one place a tool entry becomes summary text.
+// A failed entry whose retained (bounded) status prefix carries no failure
+// word — the failure arrived via the error field, an empty status, or a
+// failure word past the display bound — is shown with the short explicit
+// "failed" instead of the misleading success-looking prefix. A prefix that
+// already names the failure (failed/error/cancel/timeout…) is kept as is,
+// and the raw error text is never spliced in.
+func askToolDisplayState(entry askToolEntry) string {
+	if entry.failed && !askToolIsFailure(entry.state, "") {
+		return "failed"
+	}
+	return entry.state
 }
 
 func boundUTF8(s string, maxBytes int) string {
@@ -326,8 +391,10 @@ func (d *askStreamDecoder) noteToolEnd(ev askStreamEvent) {
 		return
 	}
 	name := askToolName(ev.Name)
+	// Failure is judged on the full status; only the bounded display prefix
+	// is retained in terminal/recent state.
 	state := askToolTerminal(ev.Status)
-	failed := askToolIsFailure(state, ev.Error)
+	failed := askToolIsFailure(ev.Status, ev.Error)
 
 	if active := d.active[id]; active != nil {
 		entry := d.activeOrder.Remove(active).(askToolEntry)
@@ -458,7 +525,7 @@ func (d *askStreamDecoder) progressSummary() string {
 			}
 			b.WriteString(entry.name)
 			b.WriteByte(' ')
-			b.WriteString(entry.state)
+			b.WriteString(askToolDisplayState(entry))
 		}
 		d.cachedProgress = b.String()
 		return d.cachedProgress
@@ -525,7 +592,7 @@ func (d *askStreamDecoder) progressSummary() string {
 		b.WriteString(" · ")
 		b.WriteString(shown[i].name)
 		b.WriteByte(' ')
-		b.WriteString(shown[i].state)
+		b.WriteString(askToolDisplayState(shown[i]))
 	}
 	d.cachedProgress = b.String()
 	return d.cachedProgress

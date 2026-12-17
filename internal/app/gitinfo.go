@@ -184,7 +184,10 @@ func gitInfoWithin(ctx context.Context, dir string, statusBudget, countsBudget i
 		return nil, status.err
 	}
 	out := completeNULRecords(status.data, status.truncated)
-	adds, dels, countsCut, countsErr := parseGitNumstat(gitCommandOutput(ctx, root, countsBudget, "diff", "--numstat", "-z", base))
+	adds, dels, numstatRenames, countsCut, countsErr := parseGitNumstatDetailed(gitCommandOutput(ctx, root, countsBudget, "diff", "--numstat", "-z", base))
+	// The recreated-paths reread below reuses countsCut/countsErr for its own
+	// diff, so capture this numstat read's reliability before it is replaced.
+	numstatUnreliable := countsCut || countsErr != nil
 	info.ListTruncated = status.truncated
 	info.CountsTruncated = countsCut
 	info.CountsUnknown = countsErr != nil
@@ -257,12 +260,27 @@ func gitInfoWithin(ctx context.Context, dir string, statusBudget, countsBudget i
 		info.CountsTruncated = info.CountsTruncated || countsCut
 		info.CountsUnknown = info.CountsUnknown || countsErr != nil || !compared
 	}
+	var renameDels map[string]int
+	if len(info.RenamedFrom) > 0 {
+		statusPaths := make(map[string]bool, len(paths))
+		for _, path := range paths {
+			statusPaths[path] = true
+		}
+		var conflict bool
+		renameDels, conflict = reconcileRenamedNumstat(info.RenamedFrom, statusPaths, adds, dels, numstatRenames, numstatUnreliable, info.ListTruncated)
+		if conflict {
+			// Cross-paired or otherwise unattributable deletion counts must
+			// not be shown as exact numbers (possibly zero); the drawer
+			// already renders CountsUnknown as "counts unavailable".
+			info.CountsUnknown = true
+		}
+	}
 	for _, path := range paths {
 		if fi, statErr := os.Lstat(filepath.Join(root, path)); statErr == nil {
 			info.Modified[path] = fi.ModTime()
 		}
 		state := states[path]
-		change := workspace.Change{Path: path, Kind: gitMark(state.xy), Adds: adds[path], Dels: dels[path]}
+		change := workspace.Change{Path: path, Kind: gitMark(state.xy), Adds: adds[path], Dels: dels[path] + renameDels[path]}
 		switch {
 		case info.Recreated[path]:
 			change.Kind, change.Adds, change.Dels = "M", recreatedAdds[path], recreatedDels[path]
@@ -458,12 +476,24 @@ func gitMark(xy string) string {
 
 // parseGitNumstat maps Git's NUL-terminated numstat records to paths.
 func parseGitNumstat(res gitCommandResult) (map[string]int, map[string]int, bool, error) {
-	adds := map[string]int{}
-	dels := map[string]int{}
+	adds, dels, _, cut, err := parseGitNumstatDetailed(res)
+	return adds, dels, cut, err
+}
+
+// parseGitNumstatDetailed is parseGitNumstat plus the rename pairings the
+// diff itself reported: merged maps a rename record's target path to its
+// source path. A rename git's diff recognized arrives as one record naming
+// both paths, with its counts already attributed to the target; a rename it
+// did not recognize arrives as an independent add of the new path and an
+// independent deletion of the old one, with no entry in merged.
+func parseGitNumstatDetailed(res gitCommandResult) (adds, dels map[string]int, merged map[string]string, cut bool, err error) {
+	adds = map[string]int{}
+	dels = map[string]int{}
+	merged = map[string]string{}
 	if res.err != nil && !res.truncated {
 		var exitErr *exec.ExitError
 		if !errors.As(res.err, &exitErr) || exitErr.ExitCode() != 1 || len(res.data) == 0 {
-			return adds, dels, false, res.err
+			return adds, dels, merged, false, res.err
 		}
 	}
 	out := completeNULRecords(res.data, res.truncated)
@@ -489,8 +519,12 @@ func parseGitNumstat(res gitCommandResult) (map[string]int, map[string]int, bool
 			if i+2 >= len(records) {
 				break
 			}
+			source := records[i+1]
 			path = records[i+2]
 			i += 2
+			if path != "" && source != "" {
+				merged[path] = source
+			}
 		}
 		if path == "" {
 			continue
@@ -498,7 +532,97 @@ func parseGitNumstat(res gitCommandResult) (map[string]int, map[string]int, bool
 		adds[path] += addN
 		dels[path] += delN
 	}
-	return adds, dels, res.truncated, nil
+	return adds, dels, merged, res.truncated, nil
+}
+
+// reconcileRenamedNumstat returns, per status rename target, the deletion
+// count of its source that the base-to-worktree numstat reported as a
+// stand-alone deletion instead of folding into a rename record, plus
+// whether any rename's counts could not be attributed exactly (conflict),
+// in which case the caller marks the counts unknown rather than showing a
+// possibly-wrong number as fact.
+//
+// Status and diff judge rename similarity independently: a staged rename
+// whose content was then rewritten wholesale is a rename to status but an
+// add-plus-delete pair to diff, so the deletion of the old path would
+// otherwise vanish from the row and the totals. Only a source with its own
+// stand-alone deletion record, claimed by exactly one rename and having no
+// status entry of its own, is merged. The reverse index over diff pairings
+// keeps this linear in the number of renames, and each numstat record is
+// consumed at most once: a record already folded into a diff pairing is
+// never merged again, and a stand-alone record is merged only by its single
+// claiming target.
+//
+// Two situations are conflicts rather than merges. When diff paired a
+// target with a different source than status claims (cross-pairing, e.g.
+// a→c and b→d in status but b→c plus stand-alone records in diff), the
+// counts already attributed to the target compare against the wrong source
+// and the claimed source's stand-alone deletion has no exact home. And when
+// the status list itself was truncated, an unseen source cannot be proved
+// absent — it may be a rebuilt file whose own row lies past the cut — so a
+// would-be merge is withheld and flagged. A truncated or failed numstat
+// read likewise withholds every merge, but that incompleteness is already
+// reported through CountsTruncated/CountsUnknown, so it is not a conflict.
+func reconcileRenamedNumstat(renamedFrom map[string]string, statusPaths map[string]bool, adds, dels map[string]int, merged map[string]string, unreliable, statusTruncated bool) (extra map[string]int, conflict bool) {
+	if unreliable || len(renamedFrom) == 0 {
+		return nil, false
+	}
+	extra = map[string]int{}
+	claims := make(map[string]int, len(renamedFrom))
+	for target, source := range renamedFrom {
+		if source != "" && source != target {
+			claims[source]++
+		}
+	}
+	// Reverse index: diff source -> diff target, built once so the
+	// "already paired elsewhere" check is a key lookup, not a scan.
+	mergedBySource := make(map[string]string, len(merged))
+	mergedDupSource := map[string]bool{}
+	for target, source := range merged {
+		if prev, dup := mergedBySource[source]; dup && prev != target {
+			mergedDupSource[source] = true
+			continue
+		}
+		mergedBySource[source] = target
+	}
+	for target, source := range renamedFrom {
+		if source == "" || source == target {
+			continue
+		}
+		if diffSource, paired := merged[target]; paired {
+			if diffSource != source {
+				conflict = true
+			}
+			continue
+		}
+		if mergedDupSource[source] {
+			conflict = true
+			continue
+		}
+		if _, pairedElsewhere := mergedBySource[source]; pairedElsewhere {
+			conflict = true
+			continue
+		}
+		if claims[source] != 1 {
+			if claims[source] > 1 && dels[source] > 0 {
+				conflict = true
+			}
+			continue
+		}
+		if statusPaths[source] {
+			continue
+		}
+		d, ok := dels[source]
+		if !ok || d == 0 || adds[source] != 0 {
+			continue
+		}
+		if statusTruncated {
+			conflict = true
+			continue
+		}
+		extra[target] = d
+	}
+	return extra, conflict
 }
 
 // completeNULRecords drops a trailing partial record when the read stopped

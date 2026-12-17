@@ -378,7 +378,14 @@ type chatSession struct {
 	headPrependID  uint64
 	headPrependBuf []byte
 	headPrependOff int
-	byID    map[string]int
+	// staleViewTextID is the row whose view copy still aliases a released
+	// head-prepend buffer while its transcript text was cloned away from
+	// it: the next syncViewLocked replaces that one view row from the dirty
+	// index. If the session closes before any frame syncs, Close cannot
+	// rewrite the (possibly published) view row in place, so this ID lets
+	// it detach the view instead of pinning the released buffer.
+	staleViewTextID uint64
+	byID            map[string]int
 	// finishedThrough separates the last settled prefix from newly appended
 	// rows. A tool update or a continuation chunk can reopen an older row
 	// without rescanning the prefix; reopenedRows holds every such row
@@ -1736,6 +1743,7 @@ func releaseRowSpare(buf, rows []conversation.Message, head int) ([]conversation
 
 func (c *chatSession) releaseMsgSpareLocked() {
 	c.releaseHeadPrependLocked(true)
+	c.releaseStaleViewTextLocked()
 	c.syncMsgBufferLocked()
 	c.msgBuf, c.messages, c.msgHead = releaseRowSpare(c.msgBuf, c.messages, c.msgHead)
 	c.syncViewBufferLocked()
@@ -1814,12 +1822,29 @@ func (c *chatSession) releaseHeadPrependLocked(shrinkText bool) {
 		for i := range c.viewMessages {
 			if c.viewMessages[i].ID == c.headPrependID {
 				if aliases(c.viewMessages[i].Text) {
-					// Detach the cached view slice without mutating any
-					// previously returned snapshot window in place.
-					c.viewBuf = nil
-					c.viewMessages = nil
-					c.viewHead = 0
-					c.viewFullSync = true
+					if c.closed {
+						// No later frame can be relied on to sync the
+						// row, so detach the cached view slice without
+						// mutating any previously returned snapshot
+						// window in place.
+						c.viewBuf = nil
+						c.viewMessages = nil
+						c.viewHead = 0
+						c.viewFullSync = true
+					} else {
+						// Leave the view row alone: writing it here
+						// would mutate a snapshot the renderer may
+						// still be drawing. The transcript row above
+						// was cloned and marked dirty, so the next
+						// syncViewLocked — which the snapshotForView
+						// contract guarantees runs only after the
+						// previous frame finished — replaces just
+						// this row instead of rebuilding the whole
+						// view. Remember the row so a Close with no
+						// intervening frame can still drop the view's
+						// reference to the released buffer.
+						c.staleViewTextID = c.headPrependID
+					}
 				}
 				break
 			}
@@ -1828,6 +1853,41 @@ func (c *chatSession) releaseHeadPrependLocked(shrinkText bool) {
 	c.headPrependID = 0
 	c.headPrependBuf = nil
 	c.headPrependOff = 0
+}
+
+// releaseStaleViewTextLocked detaches the cached view when a row's view
+// text still aliases a head-prepend buffer that was released and cloned
+// away from the transcript, and no frame synced the row in between. It runs
+// at close, where rewriting the view row in place could mutate a snapshot
+// still being drawn; dropping the session's view slice cannot. A row whose
+// view text already is the transcript text (synced since) is left alone.
+func (c *chatSession) releaseStaleViewTextLocked() {
+	id := c.staleViewTextID
+	if id == 0 {
+		return
+	}
+	c.staleViewTextID = 0
+	var msgText, viewText string
+	foundMsg, foundView := false, false
+	for i := range c.messages {
+		if c.messages[i].ID == id {
+			msgText, foundMsg = c.messages[i].Text, true
+			break
+		}
+	}
+	for i := range c.viewMessages {
+		if c.viewMessages[i].ID == id {
+			viewText, foundView = c.viewMessages[i].Text, true
+			break
+		}
+	}
+	if foundMsg && foundView && len(msgText) > 0 && len(viewText) > 0 &&
+		unsafe.StringData(msgText) != unsafe.StringData(viewText) {
+		c.viewBuf = nil
+		c.viewMessages = nil
+		c.viewHead = 0
+		c.viewFullSync = true
+	}
 }
 
 // shiftMessageRefsLocked moves references to the suffix displaced by an
