@@ -183,6 +183,7 @@ type Usage struct {
 	Models        []json.RawMessage `json:"models"`
 	Codex         json.RawMessage   `json:"codex"`
 	Grok          json.RawMessage   `json:"grok"`
+	Google        json.RawMessage   `json:"google"`
 	Totals        struct {
 		TotalTokens      int64   `json:"total_tokens"`
 		InputTokens      int64   `json:"input_tokens"`

@@ -265,28 +265,56 @@ type fxAskSubagent struct {
 	Usage *fxAskUsage `json:"usage"`
 }
 
-// askToolCallCount is a discarded tool_calls element: production only
-// ever reads the count, so decoding each element as RawMessage would
-// copy every argument blob (frames run to 1 MiB of tool calls) for
-// nothing. The decoder still scans/validates each element before
-// calling UnmarshalJSON, and a non-array tool_calls still fails the
-// result decode, so protocol validation is unchanged.
-type askToolCallCount struct{}
+// Keep only bounded, already masked fx previews. Older releases only supply counts.
+type askToolCall struct{ detail string }
 
-func (*askToolCallCount) UnmarshalJSON([]byte) error { return nil }
+func (t *askToolCall) UnmarshalJSON(b []byte) error {
+	if len(b) > 64<<10 {
+		t.detail = "Tool details exceed 64 KiB"
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(b, &fields) != nil || len(fields["call_id"]) == 0 {
+		return nil
+	}
+	var lines []string
+	for _, key := range strings.Fields("name status call_id started_at ended_at duration_ms arguments result") {
+		raw := fields[key]
+		if len(raw) == 0 {
+			continue
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			value = string(raw)
+		}
+		lines = append(lines, key+" · "+value)
+	}
+	t.detail = strings.Join(lines, "\n")
+	return nil
+}
+
+func askToolDetails(calls []askToolCall) string {
+	var details []string
+	for _, call := range calls {
+		if call.detail != "" {
+			details = append(details, call.detail)
+		}
+	}
+	return strings.Join(details, "\n\n")
+}
 
 type fxAskResult struct {
-	Output           string             `json:"output"`
-	FinalOutput      string             `json:"final_output"`
-	ExitCode         int                `json:"exit_code"`
-	Model            string             `json:"model"`
-	ResolvedProvider string             `json:"resolved_provider"`
-	SessionID        string             `json:"session_id"`
-	Steps            int                `json:"steps"`
-	ToolCalls        []askToolCallCount `json:"tool_calls"`
-	Usage            *fxAskUsage        `json:"usage"`
-	Subagents        []fxAskSubagent    `json:"subagents"`
-	Error            string             `json:"error"`
+	Output           string          `json:"output"`
+	FinalOutput      string          `json:"final_output"`
+	ExitCode         int             `json:"exit_code"`
+	Model            string          `json:"model"`
+	ResolvedProvider string          `json:"resolved_provider"`
+	SessionID        string          `json:"session_id"`
+	Steps            int             `json:"steps"`
+	ToolCalls        []askToolCall   `json:"tool_calls"`
+	Usage            *fxAskUsage     `json:"usage"`
+	Subagents        []fxAskSubagent `json:"subagents"`
+	Error            string          `json:"error"`
 	// AuthFailure stays raw so a documented object decodes as one, while a
 	// string or other type becomes an explicit protocol error instead of
 	// failing the whole result.
@@ -657,6 +685,7 @@ func formatAskLiveMeta(toolProgress, stderrLine string) string {
 }
 
 func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
+	s.shell.AskToolDetails = ""
 	s.shell.AskGeneration++
 	generation := s.shell.AskGeneration
 	if c.quitting() {
@@ -764,6 +793,7 @@ func (c *Coordinator) runAsk(s *ProjectWindow, req chrome.AskRequest) {
 			}
 			s.shell.AskBusy = false
 			s.shell.AskOutput, s.shell.AskMeta, s.shell.AskProblem = output, meta, problem
+			s.shell.AskToolDetails = askToolDetails(outcome.result.ToolCalls)
 			s.shell.AskAgents = askSubagentUsage(outcome.result.Subagents)
 			s.invalidate()
 		})

@@ -116,7 +116,7 @@ func preflightLaunch(ctx context.Context, fxPath, project string, args []string,
 	callErr := client.Call(probeCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientInfo":         map[string]string{"name": brand.Slug, "version": "0.2.201"},
-		"clientCapabilities": map[string]any{"session": map[string]any{"notices": map[string]any{}}},
+		"clientCapabilities": clientCapabilities(),
 		"_meta":              map[string]any{"fx": map[string]bool{"terminal": false}},
 	}, &init)
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), shutdownTimeout)

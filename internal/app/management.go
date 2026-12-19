@@ -54,7 +54,9 @@ func (c *Coordinator) openManagement(s *ProjectWindow) {
 	s.shell.Tools.Open = true
 	s.shell.Tools.Project = s.project
 	s.shell.Tools.GeminiAPIKeySet = geminiAPIKeyAvailable()
-	s.shell.Tools.ThemeSupported = c.fxTargetSnapshot().supports020()
+	target := c.fxTargetSnapshot()
+	s.shell.Tools.ThemeSupported = target.supports020()
+	s.shell.Tools.Supports021 = target.supports021()
 	// A mutation that is still running keeps the sheet busy across a close
 	// and reopen. Clearing Busy here let a second job start, and starting it
 	// cancelled the first one's scope: a running `fx upgrade` was killed
@@ -160,7 +162,7 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 						s.invalidate()
 						return
 					}
-					if target := c.sessionFor(workspace); target != nil && target.chat != nil && (target.chat.status().Busy || strings.TrimSpace(target.chatUI.Draft) != "") {
+					if target := c.sessionFor(workspace); target != nil && target.chat != nil && (target.chat.status().Busy || strings.TrimSpace(target.chatUI.Draft) != "" || len(target.chatUI.Attachments) > 0) {
 						result, err := mygo.Dialog.Message(mygo.MessageOptions{Parent: s.winSnapshot(), Type: mygo.MessageQuestion, Title: "Resume saved session", Message: "The target project has an active turn or an unsent draft. Close its current connection and resume this saved session?", Buttons: []string{"Cancel", "Resume"}, DefaultButton: 0, CancelButton: 0})
 						if err != nil || result.Button != 1 {
 							return
@@ -382,6 +384,35 @@ func (c *Coordinator) runManagement(s *ProjectWindow, action string) {
 		return
 	}
 	target := c.fxTargetSnapshot()
+	if action == "theme-preview" || action == "gateway-endpoint" || action == "gateway-default" || action == "provider-key-file" || strings.HasPrefix(action, "placement-") {
+		if !target.supports021() {
+			state.Output = "This action requires fx 0.0.21 or later."
+			s.invalidate()
+			return
+		}
+		switch action {
+		case "theme-preview":
+			c.previewTheme(s)
+		case "gateway-endpoint", "gateway-default", "provider-key-file":
+			c.finishManagement(s, action, nil, true, "")
+		default:
+			key := "tool_placement." + strings.TrimSpace(state.PlacementTool)
+			var args []string
+			var err error
+			if action == "placement-default" {
+				args, err = fxconfig.UnsetArgs(key)
+			} else {
+				args, err = fxconfig.SetArgs(key, strings.TrimPrefix(action, "placement-"))
+			}
+			if err != nil {
+				state.Output = err.Error()
+				s.invalidate()
+				return
+			}
+			c.runManagementJob(s, action, args)
+		}
+		return
+	}
 	state.ConfigRelease = target.configRelease()
 	state.DeprecatedKeys = append([]string(nil), state.SchemaDeprecated...)
 	switch action {
@@ -515,6 +546,14 @@ func (c *Coordinator) finishManagement(s *ProjectWindow, action string, args []s
 	if confirm {
 		message := "Run fx " + strings.Join(args, " ") + "?"
 		buttons := []string{"Cancel", "Continue"}
+		switch action {
+		case "gateway-default":
+			message = "Restore the default AI Gateway endpoint for new fx processes?"
+		case "gateway-endpoint":
+			message = "Replace the profile gateway endpoint with " + state.GatewayURL + " using " + state.KeyFile + "?"
+		case "provider-key-file":
+			message = "Replace authentication for " + state.KeyProvider + " with the key file " + state.KeyFile + "?"
+		}
 		if action == "doctor-fix" {
 			message = "Remove old terminal and side folders whose saved session is gone?"
 		}
@@ -776,6 +815,15 @@ func (c *Coordinator) runManagementJob(s *ProjectWindow, action string, args []s
 		var fork sessionForkResult
 		var doctor *managementReadResult
 		switch action {
+		case "gateway-default", "gateway-endpoint", "provider-key-file":
+			path, err := fxSettingsPath()
+			if err == nil {
+				err = setProfileEndpoint(path, action, form.KeyProvider, form.GatewayURL, form.KeyFile)
+			}
+			runErr = err
+			if err == nil {
+				text = "Profile saved for new fx processes."
+			}
 		case "doctor-fix":
 			report := readManagementDoctor(ctx, executable, dir, args)
 			doctor = &report
@@ -1618,6 +1666,7 @@ func readManagementDoctor(ctx context.Context, executable, dir string, args []st
 func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []string) {
 	state := &s.shell.Tools
 	period := state.Period
+	chat := s.chat
 	if period == "" {
 		period = "month"
 	}
@@ -1747,6 +1796,12 @@ func (c *Coordinator) readManagement(s *ProjectWindow, action string, args []str
 			}()
 			go func() {
 				defer wg.Done()
+				if used, err := chat.googleUsage(ctx, &usage); used {
+					if err != nil {
+						usageFail = "Google usage: " + err.Error()
+					}
+					return
+				}
 				if text, err := managementReadJSON(ctx, executable, dir, "usage", "--period", period, "--json"); err != nil {
 					usageFail = "Usage: " + readProblem(text, err, "fx usage failed")
 				} else if json.Unmarshal([]byte(text), &usage) != nil {

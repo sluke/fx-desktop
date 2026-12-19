@@ -46,11 +46,8 @@ func (c *Coordinator) chromeActions(parent *mygo.Window) chrome.Actions {
 		OpenDocs:        nativeAction(openDocs),
 		OpenConfig:      nativeAction(c.openFxConfig),
 		RunDoctor:       nativeAction(func() { c.openCommandSession("fx doctor", "", "doctor") }),
-		// Signing in is an interactive CLI flow and ACP advertises no auth
-		// method (§12.1), so the honest affordance is a terminal window
-		// running the command fx itself names in its guidance.
-		SignIn:       nativeAction(func() { c.signIn(nil) }),
-		CheckUpdates: nativeAction(c.checkUpdates),
+		SignIn:          nativeAction(func() { c.signIn(nil) }),
+		CheckUpdates:    nativeAction(c.checkUpdates),
 	}
 }
 
@@ -106,10 +103,7 @@ func resolveFileManagerPath(path string) (string, error) {
 	return path, nil
 }
 
-// signIn runs the CLI that can sign in. ACP advertises no auth method
-// (fx 0.0.14 returns an empty authMethods, §12.1), so the GUI cannot collect
-// credentials itself: it runs fx's own flow and says so.
-//
+// signIn opens the generic CLI flow outside an ACP challenge.
 // A project window gets that flow in its console drawer, where the login can
 // actually be typed into (§4.7); a window with no session to hang a drawer on
 // gets a command window, as every command did before.
@@ -122,18 +116,19 @@ func (c *Coordinator) signIn(s *ProjectWindow) {
 }
 
 type actionsCacheKey struct {
-	valid           bool
-	parent          *mygo.Window
-	chat            *chatSession
-	term            bool
-	hasProject      bool
-	canTakeImages   bool
-	canInterrupt    bool
-	canCompact      bool
-	canContinue     bool
-	canChooseConfig bool
-	canChooseModel  bool
-	notRepo         bool
+	valid              bool
+	parent             *mygo.Window
+	chat               *chatSession
+	term               bool
+	hasProject         bool
+	canTakeImages      bool
+	canInterrupt       bool
+	canCompact         bool
+	canRename, canFork bool
+	canContinue        bool
+	canChooseConfig    bool
+	canChooseModel     bool
+	notRepo            bool
 }
 
 // sessionActions extends the shared actions with the ones only a project
@@ -152,7 +147,9 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 		s.chat.mu.Lock()
 		key.canTakeImages = s.chat.images
 		key.canInterrupt = s.chat.busy && !s.chat.stopping && s.chat.client != nil
-		key.canCompact = s.chat.compactAdvertised && s.chat.ready && !s.chat.busy && !s.chat.stopping && !s.chat.compacting && s.chat.client != nil && s.chat.sessionID != ""
+		key.canRename = !s.chat.forking && s.chat.renameAdvertised && s.chat.ready && !s.chat.busy && !s.chat.configuring
+		key.canFork = s.chat.ready && !s.chat.stopping && !s.chat.forkAfter && !s.chat.forking && !s.chat.compacting && !s.chat.configuring && s.chat.sessionID != ""
+		key.canCompact = !s.chat.forking && s.chat.compactAdvertised && s.chat.ready && !s.chat.busy && !s.chat.stopping && !s.chat.compacting && s.chat.client != nil && s.chat.sessionID != ""
 		key.canContinue = !s.chat.ready && !s.chat.busy && s.chat.resumableSessionIDLocked() != "" && s.chat.problem != ""
 		if s.chat.ready && !s.chat.busy && !s.chat.configuring && len(s.chat.configs) > 0 {
 			key.canChooseConfig = true
@@ -203,6 +200,12 @@ func (c *Coordinator) sessionActions(s *ProjectWindow) chrome.Actions {
 	if s.chat != nil {
 		if key.canInterrupt {
 			a.InterruptSession = s.chat.stopTurn
+		}
+		if key.canRename {
+			a.RenameSession = func() { s.chat.submit("/rename", nil, nil) }
+		}
+		if key.canFork {
+			a.ForkSession = func() { s.chat.requestFork() }
 		}
 		if key.canCompact {
 			a.CompactSession = func() { _ = s.chat.send("/compact", nil, nil, true) }
@@ -450,8 +453,7 @@ func (c *Coordinator) runCommand(s *ProjectWindow, id string) {
 	case "toggle-console":
 		c.toggleConsole(s)
 	case "sign-in":
-		// ACP has no sign-in method, so the palette's row opens the CLI
-		// that does — the same flow the start screen points at.
+		// The palette offers the general account picker.
 		c.signIn(s)
 	case "attach-image":
 		c.pickImage(s)
@@ -475,6 +477,14 @@ func (c *Coordinator) runCommand(s *ProjectWindow, id string) {
 			s.chat.stopTurn()
 		} else if s.term != nil {
 			s.term.Send([]byte{0x03})
+		}
+	case "session-rename":
+		if s.chat != nil {
+			s.chat.submit("/rename", nil, nil)
+		}
+	case "session-fork":
+		if s.chat != nil {
+			s.chat.requestFork()
 		}
 	case "session-compact":
 		if s.chat != nil {

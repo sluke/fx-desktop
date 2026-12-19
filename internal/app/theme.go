@@ -226,3 +226,24 @@ func (c *Coordinator) runThemeAction(s *ProjectWindow, action string) {
 		})
 	}()
 }
+
+// The interactive picker previews the whole terminal, including custom
+// themes. Only fx handles saving (Enter) or reverting (Escape).
+func (c *Coordinator) previewTheme(s *ProjectWindow) bool {
+	run, err := c.startConsoleRun(s, "fx /theme")
+	if err != nil {
+		s.shell.Tools.Output = err.Error()
+		s.chatUI.AttachError = err.Error()
+		s.invalidate()
+		return false
+	}
+	s.shell.Tools.Open = false
+	run.interactiveFx, run.focusPending = true, true
+	s.shell.ConsoleExpanded = true
+	run.done = func(int) { s.shell.Tools.ThemeLoaded = false; go s.refreshFxInfo() }
+	// Prefill without submitting anything. Startup can also present an
+	// approval or authentication prompt, which must never receive Enter.
+	run.term.Send([]byte("/theme"))
+	s.invalidate()
+	return true
+}

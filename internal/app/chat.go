@@ -265,6 +265,14 @@ func (g *producerGroup) signalLocked() {
 }
 
 type chatSession struct {
+	login            *pendingLogin
+	sessionUsage     bool
+	renameAdvertised bool
+	lastUsage        string
+	failed           *failedPrompt
+	forkAfter        bool
+	forking          bool
+	fork             sessionForkResult
 	// producers tracks every goroutine that can still write session stats.
 	// It is separate from closedDone on purpose (Q5).
 	producers producerGroup
@@ -470,9 +478,8 @@ type chatSession struct {
 	// context consumption and the window size, both 0 until fx knows.
 	contextUsed, contextTotal int
 	// inputTokens/outputTokens accumulate the usage reported by each
-	// completed session/prompt result. That result is the only token count
-	// every provider reports: `fx usage` reads AI Gateway alone. They are
-	// the conversation's processed tokens, not the window's occupancy.
+	// completed session/prompt result, separately from context occupancy
+	// and account-level usage or allowance reports.
 	inputTokens, outputTokens int
 	// stats is the app's per-conversation usage record. It is attached by
 	// the window that owns this session and stays nil in tests and in
@@ -551,6 +558,12 @@ func findConfigOption(options []conversation.ConfigOption, id string) (conversat
 }
 
 type chatSnapshot struct {
+	login                                 *pendingLogin
+	loginRunning                          bool
+	failed                                *failedPrompt
+	lastUsage                             string
+	fork                                  sessionForkResult
+	forkPending                           bool
 	Notices                               []string
 	Messages                              []conversation.Message
 	TranscriptSeq                         uint64
@@ -620,8 +633,8 @@ func newChatSessionWithContext(ctx context.Context, executable, project string, 
 			// fx global flag, not an fx acp flag. Keeping it in a separate
 			// slice lets acp.Start put it before the subcommand.
 			c.globalArgs = append(c.globalArgs, args[i])
-		case "--context-limit", "--add-dir":
-			// Context limits and additional directories are global too. They
+		case "--context-limit", "--add-dir", "--tool-placement":
+			// Context, tool placement and additional directories are global. They
 			// must precede `acp`; fx rejects them after the subcommand.
 			if i+1 < len(args) {
 				i++
@@ -903,7 +916,7 @@ func (c *chatSession) snapshotForView() chatSnapshot {
 
 func (c *chatSession) snapshotLocked(messages []conversation.Message) chatSnapshot {
 	st := c.statusLocked()
-	s := chatSnapshot{
+	s := chatSnapshot{login: c.login, loginRunning: c.login != nil && c.login.running, failed: c.failed, lastUsage: c.lastUsage, fork: c.fork, forkPending: c.forkAfter || c.forking,
 		Ready: st.Ready, Busy: st.Busy, Stopping: st.Stopping, ConfigChanging: st.ConfigChanging,
 		Problem: st.Problem, Model: st.Model, Mode: st.Mode, SessionID: st.SessionID,
 		Steering: st.Steering, Images: st.Images, Files: st.Files, Queued: st.Queued, PausedQueued: st.PausedQueued,
@@ -1106,6 +1119,7 @@ func (c *chatSession) fail(err error) {
 	c.stopping = false
 	c.permission = nil
 	c.permissionQueue = nil
+	c.login = nil
 	// Settlement must run before the deliveries are dropped: a confirmed
 	// echo plus a pending short remote message would otherwise lose the
 	// short message when the connection dies before finishTurnLocked.
@@ -1210,6 +1224,7 @@ func (c *chatSession) start() (*acp.Client, error) {
 	ctx, cancel := context.WithTimeout(c.handshakeCtx, c.openingBudget())
 	defer cancel()
 	var init struct {
+		AuthMethods     []terminalMethod
 		ProtocolVersion int `json:"protocolVersion"`
 		// Negotiate steering and history paging independently of the fx version.
 		AgentCapabilities struct {
@@ -1228,11 +1243,12 @@ func (c *chatSession) start() (*acp.Client, error) {
 				FX struct {
 					Steering     bool `json:"steering"`
 					HistoryPages bool `json:"historyPages"`
+					SessionUsage bool
 				} `json:"fx"`
 			} `json:"_meta"`
 		} `json:"agentCapabilities"`
 	}
-	if err = client.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": brand.Slug, "version": "0.2.201"}, "clientCapabilities": map[string]any{"session": map[string]any{"notices": map[string]any{}}}, "_meta": map[string]any{"fx": map[string]bool{"terminal": false}}}, &init); err != nil {
+	if err = client.Call(ctx, "initialize", map[string]any{"protocolVersion": 1, "clientInfo": map[string]string{"name": brand.Slug, "version": "0.2.201"}, "clientCapabilities": clientCapabilities(), "_meta": map[string]any{"fx": map[string]bool{"terminal": false}}}, &init); err != nil {
 		return client, c.abandonStart(client, err)
 	}
 	if init.ProtocolVersion != 1 {
@@ -1320,7 +1336,7 @@ func (c *chatSession) start() (*acp.Client, error) {
 			} `json:"fx"`
 		} `json:"_meta"`
 	}
-	if err = client.Call(ctx, method, params, &result); err != nil {
+	if err = c.openWithLogin(ctx, client, method, params, &result, init.AuthMethods); err != nil {
 		return client, c.abandonStart(client, err)
 	}
 	if result.SessionID == "" {
@@ -1343,6 +1359,7 @@ func (c *chatSession) start() (*acp.Client, error) {
 	c.mode = result.Modes.Current
 	c.steering = init.AgentCapabilities.Meta.FX.Steering
 	c.historyPages = init.AgentCapabilities.Meta.FX.HistoryPages
+	c.sessionUsage = init.AgentCapabilities.Meta.FX.SessionUsage
 	if fxMeta["historyPages"] {
 		c.historyDamaged = result.Meta.FX.HistoryDamaged
 		if !c.historyDamaged {
@@ -2111,6 +2128,10 @@ func recoveryLabel(state string, attempt int, message string) string {
 }
 
 func (c *chatSession) event(p acp.Packet) {
+	if p.Method == "elicitation/create" {
+		c.requestForm(p)
+		return
+	}
 	if p.Method == "session/request_permission" {
 		var params struct {
 			SessionID string `json:"sessionId"`
@@ -2355,6 +2376,9 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 			index = c.appendLocked("tool", key, "")
 		}
 		m := &c.messages[index]
+		if u.Kind == "tool_call" && u.Name != "" {
+			m.ToolName = u.Name
+		}
 		if u.Title != "" {
 			m.Title = u.Title
 		}
@@ -2727,12 +2751,15 @@ func (c *chatSession) send(text string, images []promptImage, mentions []promptM
 		return false
 	}
 	c.mu.Lock()
-	if !c.ready || c.configuring || c.closed {
+	if !c.ready || c.configuring || c.closed || c.forking {
 		c.mu.Unlock()
 		return false
 	}
 	if bareCompact(text, images, mentions) {
-		return c.beginCompactLocked()
+		return c.beginCommandLocked("/compact", c.compactAdvertised)
+	}
+	if len(images) == 0 && len(mentions) == 0 && (text == "/rename" || strings.HasPrefix(text, "/rename ")) {
+		return c.beginCommandLocked(text, c.renameAdvertised)
 	}
 	if c.busy {
 		if len(images) > 0 || !appending || c.stopping {
@@ -2787,10 +2814,13 @@ func (c *chatSession) noteCommandsLocked(sessionID string, names []string) {
 	}
 	c.commandSession = sessionID
 	c.compactAdvertised = false
+	c.renameAdvertised = false
 	for _, name := range names {
 		switch strings.TrimPrefix(strings.TrimSpace(name), "/") {
 		case "compact":
 			c.compactAdvertised = true
+		case "rename":
+			c.renameAdvertised = true
 		}
 	}
 }
@@ -2798,18 +2828,19 @@ func (c *chatSession) noteCommandsLocked(sessionID string, names []string) {
 func (c *chatSession) bindCommandSessionLocked() {
 	if c.commandSession != "" && c.sessionID != "" && c.commandSession != c.sessionID {
 		c.compactAdvertised = false
+		c.renameAdvertised = false
 	}
 }
 
-// beginCompactLocked starts /compact while c.mu is held. It always returns
-// false so the composer keeps the draft, the attachments and the paused queue.
-// The command is not a user message and it is not steering.
-func (c *chatSession) beginCompactLocked() bool {
+// Commands share cancellation and usage accounting, without creating a
+// transcript row. The palette keeps the draft, typed /rename consumes it.
+func (c *chatSession) beginCommandLocked(text string, offered bool) bool {
+	name, _, _ := strings.Cut(text, " ")
 	switch {
-	case c.compacting || c.busy || c.stopping:
-		c.problem = "/compact waits until the session is idle."
-	case !c.compactAdvertised || c.client == nil || c.sessionID == "":
-		c.problem = "This session has not offered /compact."
+	case c.busy || c.stopping || c.forking:
+		c.problem = name + " waits until the session is idle."
+	case !offered || c.client == nil || c.sessionID == "":
+		c.problem = "This session has not offered " + name + "."
 	case !c.producers.enter():
 		c.mu.Unlock()
 		return false
@@ -2819,12 +2850,15 @@ func (c *chatSession) beginCompactLocked() bool {
 		c.compacting = true
 		c.problem = ""
 		c.recovery = compactProgress
+		if name == "/rename" {
+			c.recovery = "Renaming session…"
+		}
 		c.turnGen++
-		turnGen := c.turnGen
+		gen := c.turnGen
 		c.mu.Unlock()
 		c.invalidate()
-		go c.runCompact(client, sid, turnGen)
-		return false
+		go c.runCommandTurn(client, sid, gen, text)
+		return name == "/rename"
 	}
 	c.mu.Unlock()
 	c.invalidate()
@@ -2832,16 +2866,17 @@ func (c *chatSession) beginCompactLocked() bool {
 }
 
 type promptUsage struct {
-	InputTokens  int `json:"inputTokens"`
-	OutputTokens int `json:"outputTokens"`
+	CachedReadTokens, CachedWriteTokens, ThoughtTokens *int
+	CacheReadTokens, CacheWriteTokens, ReasoningTokens *int
+	InputTokens                                        int `json:"inputTokens"`
+	OutputTokens                                       int `json:"outputTokens"`
 }
 
 type promptResult struct {
 	StopReason string `json:"stopReason"`
 	// Usage is the provider-reported total for this ACP prompt, which
 	// can include several main-agent rounds. A provider that does not report token
-	// counts leaves it out. It is the one token count that works on every
-	// provider, unlike the AI-Gateway-only `fx usage` totals.
+	// counts leaves it out.
 	Usage *promptUsage `json:"usage"`
 }
 
@@ -2864,7 +2899,7 @@ func (c *chatSession) finishTurnLocked(turnGen int, usage *promptUsage) bool {
 		c.activeDelivery = nil
 	}
 	c.clearSteersForTurnLocked(turnGen)
-	if c.recovery == compactProgress || strings.HasPrefix(c.recovery, "Retrying") {
+	if c.recovery == compactProgress || c.recovery == "Renaming session…" || strings.HasPrefix(c.recovery, "Retrying") {
 		c.recovery = ""
 	}
 	c.thought = ""
@@ -2872,6 +2907,7 @@ func (c *chatSession) finishTurnLocked(turnGen int, usage *promptUsage) bool {
 	c.permission = nil
 	c.permissionQueue = nil
 	c.finishMessagesLocked()
+	c.lastUsage = usage.label()
 	if usage != nil {
 		// The result describes one ACP prompt, while
 		// the stat is for the whole conversation.
@@ -2885,12 +2921,12 @@ func (c *chatSession) finishTurnLocked(turnGen int, usage *promptUsage) bool {
 	return true
 }
 
-func (c *chatSession) runCompact(client *acp.Client, sid string, turnGen int) {
+func (c *chatSession) runCommandTurn(client *acp.Client, sid string, turnGen int, text string) {
 	defer c.producers.exit()
 	var result promptResult
 	err := client.Call(c.ctx, "session/prompt", map[string]any{
 		"sessionId": sid,
-		"prompt":    promptBlocks("/compact", nil, nil),
+		"prompt":    promptBlocks(text, nil, nil),
 	}, &result)
 	c.mu.Lock()
 	wasStopping := c.stopping
@@ -2904,6 +2940,9 @@ func (c *chatSession) runCompact(client *acp.Client, sid string, turnGen int) {
 			c.problem = err.Error()
 		case wasStopping || strings.EqualFold(result.StopReason, "cancelled"):
 			c.problem = "Compact was cancelled."
+			if text != "/compact" {
+				c.problem = "Rename was cancelled."
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -2972,6 +3011,7 @@ func (c *chatSession) continueLoadedTurn(client *acp.Client, sessionID string) {
 // forgets the reply, user and tool bindings of the last turn: a new prompt is
 // a new reply even if fx reuses a message or tool-call ID across prompts.
 func (c *chatSession) beginTurnLocked(ref messageRef, text string, images []promptImage, appending bool) (*acp.Client, string, int) {
+	c.failed = nil
 	c.busy = true
 	c.problem = ""
 	c.turnGen++
@@ -3028,13 +3068,29 @@ func (c *chatSession) runTurn(client *acp.Client, sid string, turnGen int, text 
 	}
 	var next activeTurn
 	var hasNext bool
+	if c.turnGen == turnGen && c.forkAfter {
+		c.forkAfter = false
+		if !wasStopping && err == nil && result.StopReason == "end_turn" && !c.closed {
+			c.forking = true
+			c.mu.Unlock()
+			c.createFork(sid)
+			c.mu.Lock()
+			c.forking = false
+		}
+	}
 	if c.finishTurnLocked(turnGen, usage) {
+		if !c.closed && !wasStopping && (err != nil || result.StopReason == "refusal" || result.StopReason == "failed") {
+			c.failed = &failedPrompt{text, images, mentions}
+			if err == nil {
+				c.problem = "Request stopped · " + result.StopReason
+			}
+		}
 		if err != nil && !c.closed {
 			c.problem = err.Error()
 		}
 		if c.closed {
 			c.clearAllQueuedLocked()
-		} else if err == nil && !wasStopping && result.StopReason != "cancelled" {
+		} else if err == nil && c.failed == nil && !wasStopping && result.StopReason != "cancelled" {
 			next, hasNext = c.nextQueuedLocked()
 		} else {
 			c.pauseQueuedLocked()
@@ -3163,7 +3219,7 @@ func (c *chatSession) resumeQueued() bool {
 		return false
 	}
 	c.mu.Lock()
-	if len(c.pausedQueued) == 0 || !c.ready || c.busy || c.stopping || c.configuring || c.closed || c.client == nil {
+	if len(c.pausedQueued) == 0 || !c.ready || c.busy || c.forking || c.stopping || c.configuring || c.closed || c.client == nil {
 		c.mu.Unlock()
 		return false
 	}
@@ -3969,7 +4025,7 @@ func (c *chatSession) queue(text string, mentions []promptMention) bool {
 }
 func (c *chatSession) stopTurn() {
 	c.mu.Lock()
-	if !c.busy || c.stopping || c.client == nil {
+	if !c.busy || c.forking || c.stopping || c.client == nil {
 		c.mu.Unlock()
 		return
 	}
@@ -3983,6 +4039,13 @@ func (c *chatSession) stopTurn() {
 	// session/request_permission with the cancelled outcome. An agent that
 	// waits for those answers before it resolves the prompt would otherwise
 	// never end the turn, and Stop is disabled while stopping.
+	forms := map[string]bool{}
+	if c.permission != nil {
+		forms[c.permission.ID] = len(c.permission.Questions) > 0
+	}
+	for _, r := range c.permissionQueue {
+		forms[r.ID] = len(r.Questions) > 0
+	}
 	pending := c.takePermissionsLocked()
 	c.mu.Unlock()
 	c.invalidate()
@@ -3992,7 +4055,11 @@ func (c *chatSession) stopTurn() {
 			return
 		}
 		for _, id := range pending {
-			if err := client.Respond(json.RawMessage(id), permissionCancelled()); err != nil {
+			response := permissionCancelled()
+			if forms[id] {
+				response = map[string]any{"action": "cancel"}
+			}
+			if err := client.Respond(json.RawMessage(id), response); err != nil {
 				c.fail(err)
 				return
 			}
@@ -4052,7 +4119,7 @@ func (c *chatSession) takePermissionsLocked() []string {
 func (c *chatSession) choosePermission(requestID, option string) {
 	c.mu.Lock()
 	p := c.permission
-	if c.closed || c.stopping || p == nil || p.ID != requestID || c.client == nil {
+	if c.closed || c.stopping || p == nil || len(p.Questions) > 0 || p.ID != requestID || c.client == nil {
 		c.mu.Unlock()
 		return
 	}
@@ -4067,11 +4134,7 @@ func (c *chatSession) choosePermission(requestID, option string) {
 		return
 	}
 	client := c.client
-	c.permission = nil
-	if len(c.permissionQueue) > 0 {
-		c.permission = c.permissionQueue[0]
-		c.permissionQueue = c.permissionQueue[1:]
-	}
+	c.popPermissionLocked()
 	c.mu.Unlock()
 	c.invalidate()
 	go func() {
@@ -4120,7 +4183,9 @@ func (c *chatSession) cancelConfig() bool {
 // session/update carries config changes (§12.3).
 func (c *chatSession) setConfig(configID, value string) {
 	c.mu.Lock()
-	if c.busy || c.configuring || c.closed || !c.ready || c.client == nil {
+	mode, hasMode := conversation.ModeConfig(c.configs)
+	activeMode := c.busy && hasMode && mode.ID == configID
+	if (c.busy && !activeMode) || c.stopping || c.forking || c.configuring || c.closed || !c.ready || c.client == nil {
 		c.mu.Unlock()
 		return
 	}
@@ -4138,7 +4203,12 @@ func (c *chatSession) setConfig(configID, value string) {
 		var result struct {
 			ConfigOptions []configOptionWire `json:"configOptions"`
 		}
-		err := client.CallCancelable(ctx, "session/set_config_option", map[string]string{"sessionId": sid, "configId": configID, "value": value}, &result)
+		var err error
+		if activeMode {
+			err = client.Call(ctx, "session/set_mode", map[string]string{"sessionId": sid, "modeId": value}, nil)
+		} else {
+			err = client.CallCancelable(ctx, "session/set_config_option", map[string]string{"sessionId": sid, "configId": configID, "value": value}, &result)
+		}
 		if err != nil {
 			c.mu.Lock()
 			if c.closed || c.configGen != gen {
@@ -4146,6 +4216,14 @@ func (c *chatSession) setConfig(configID, value string) {
 				return
 			}
 			if isCancelledRPCError(err) {
+				c.configuring = false
+				c.configCancel = nil
+				c.mu.Unlock()
+				c.invalidate()
+				return
+			}
+			if activeMode {
+				c.problem = err.Error()
 				c.configuring = false
 				c.configCancel = nil
 				c.mu.Unlock()
@@ -4203,7 +4281,7 @@ func (c *chatSession) setConfig(configID, value string) {
 // conversation.
 func (c *chatSession) setAdvanced(effort string, fast, ultra bool) {
 	c.mu.Lock()
-	if c.busy || c.configuring || c.closed || !c.ready || c.client == nil {
+	if c.busy || c.forking || c.configuring || c.closed || !c.ready || c.client == nil {
 		c.mu.Unlock()
 		return
 	}

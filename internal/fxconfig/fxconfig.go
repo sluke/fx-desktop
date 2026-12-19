@@ -157,6 +157,9 @@ func fieldsFor(release string) map[string]field {
 	for key, value := range writable {
 		out[key] = value
 	}
+	for _, tool := range strings.Fields("glob_files grep_files read_file write_file edit_file web_fetch web_search shell install_skill subagent ask_user_question read_tool_result") {
+		out["tool_placement."+tool] = field{kind: kindEnum, enum: []string{"always", "on_demand", "direct", "toolbox"}}
+	}
 	scrollback := field{kind: kindBool}
 	monitor := field{kind: kindBool}
 	sandbox := field{kind: kindBool}

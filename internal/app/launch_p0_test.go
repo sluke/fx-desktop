@@ -437,13 +437,33 @@ func TestRealFx020ProviderOnlyLaunchAndErrors(t *testing.T) {
 		t.Fatalf("real fx fixture error %q classified as %v, want launchFailureMissingModel", err, got)
 	}
 
-	// 2. Google without credentials -> -32600 classified as launchFailureMissingAuth
+	// With terminal authentication the challenge moves from initialize to
+	// session/new. Verify the actual offers without launching a login.
 	err = preflightLaunch(context.Background(), fxPath, project, []string{"--provider", "google"}, "")
-	if err == nil {
-		t.Fatal("expected missing auth error for google without credentials")
+	version, versionErr := exec.Command(fxPath, "--version").Output()
+	if versionErr != nil {
+		t.Fatal(versionErr)
 	}
-	if got := classifyLaunchFailure(err); got != launchFailureMissingAuth {
-		t.Fatalf("real fx google error %q classified as %v, want launchFailureMissingAuth", err, got)
+	if fxbin.ParseIdentity(strings.TrimSpace(string(version))).AtLeast(0, 0, 21) {
+		if err != nil {
+			t.Fatalf("terminal auth preflight: %v", err)
+		}
+		google := newChatSession(fxPath, project, []string{"--provider", "google"}, nil)
+		go google.connect()
+		defer google.Close()
+		waitForCondition(t, 5*time.Second, func() bool { return google.snapshot().Problem != "" })
+		snap := google.snapshot()
+		if snap.login == nil || len(snap.login.methods) != 2 || snap.login.methods[0].ID != "google" || snap.login.methods[1].ID != "google-api-key" {
+			t.Fatalf("Google terminal methods: %+v, %s", snap.login, snap.Problem)
+		}
+		google.Close()
+		select {
+		case <-google.closedDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("login blocked close")
+		}
+	} else if classifyLaunchFailure(err) != launchFailureMissingAuth {
+		t.Fatalf("Google preflight must fail with missing auth: %v", err)
 	}
 
 	// 3. Custom provider with explicit --model -> succeeds and reports provider=fixture, model=fixture-model

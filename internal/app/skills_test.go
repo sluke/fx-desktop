@@ -20,12 +20,21 @@ func TestScanSkillsReadsFxDiscoveryRoots(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(alpha, "SKILL.md"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	beta := filepath.Join(home, ".claude", "skills", "beta")
+	beta := filepath.Join(home, ".agents", "skills", "beta")
 	if err := os.MkdirAll(beta, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(beta, "SKILL.md"), []byte("---\nname: beta-skill\ndescription: Global beta\n---\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	for _, stale := range []string{"skills", ".claude/skills", ".codex/skills", ".opencode/skills", ".claw/skills"} {
+		dir := filepath.Join(workspace, stale, "legacy")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: legacy\n---\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	skills := scanSkills(context.Background(), workspace, "", home).Skills
 	if len(skills) != 2 {

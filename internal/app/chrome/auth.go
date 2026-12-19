@@ -10,10 +10,7 @@ import (
 
 // AuthNotice is what fx reports about being able to reach a provider.
 //
-// The words are fx's own: ACP advertises no way to sign in (fx 0.0.14 returns
-// an empty authMethods, §12.1), so the one honest thing the GUI can do is
-// repeat what fx says and offer the CLI that can. Paraphrasing an auth
-// condition the GUI cannot observe would be a guess dressed up as a status.
+// Session-specific ACP sign-in methods take precedence over this fallback.
 type AuthNotice struct {
 	// Help is fx's explanation of what is missing (its auth_help). Empty
 	// means fx is satisfied and there is nothing to guide.

@@ -380,6 +380,7 @@ func (c *Coordinator) adoptAttachment(s *ProjectWindow, attachment chrome.Attach
 	s.attachmentSeq++
 	attachment.ID = s.attachmentSeq
 	s.chatUI.Attachments = append(s.chatUI.Attachments, attachment)
+	s.saveDraft(false)
 	s.chatUI.AttachError = ""
 	s.invalidate()
 	return nil
@@ -400,6 +401,7 @@ func (c *Coordinator) removeAttachment(s *ProjectWindow, id uint64) {
 		}
 	}
 	s.chatUI.Attachments = kept
+	s.saveDraft(false)
 	s.chatUI.AttachError = ""
 	s.invalidate()
 }

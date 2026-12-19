@@ -61,6 +61,14 @@ The name **Fenghuang** comes from the first and fourth letters of `fx.sh`, count
 - **System integration** — menu-bar tray, close-to-tray, single instance and `fenghuang://` deep links
 - **Themes** — System, Light, Dark, and the icon-inspired Emerald. Preview live in Preferences and save to apply everywhere.
 
+### Working with [fx 0.0.21](https://fx.sh/changelog#v0.0.21)
+
+- **Drafts** save automatically after a short pause. The desktop stores unsent text and image data unencrypted in its local configuration directory under `drafts/`, scoped to the fx profile, project and explicitly resumed session. Sending or clearing a draft removes the saved copy.
+- **Conversation** supports inline questions and permission changes during a turn. A custom choice sends `Other` with your clarification in the same turn. If a prompt fails, choose **Edit** or **Retry**. To change providers, choose **Provider**, select a provider, then retry.
+- **Session commands** include `/rename` to generate a title, `/rename Title` to set one and `/fork` to branch after the current reply and tool results. Choose **Open fork** to switch. Quick Ask exposes tool arguments, timing and result previews under **Tool calls**.
+- **Workspace tools** shows Google AI Ultra usage in **Details** via `/usage`. **Account** accepts a Gateway URL and a private `.key` filename in the active fx profile. **Rules** sets tool placement defaults and **Launch** accepts overrides such as `shell=on_demand`. Keep skills in `.fx/skills` or `.agents/skills` in the project or home directory.
+- **Terminal features** use the embedded fx terminal. Submit the prefilled `/theme` to preview themes, then press Enter to save or Esc to cancel. For Gateway aliases, use **Launch → Open fx terminal** and press Ctrl+O to inspect the model answering a request in that terminal.
+
 ## Requirements
 
 - Go 1.27.3+

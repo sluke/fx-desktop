@@ -66,6 +66,7 @@ type ManagementState struct {
 	SkillProblem  string
 	// Theme state reads and applies fx's own theme via `fx theme list/show/check/set --json`.
 	ThemeSupported     bool
+	Supports021        bool
 	ThemeRevision      uint64
 	ThemeLoaded        bool
 	ThemeValue         string
@@ -424,6 +425,14 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 							ui.Box().Style(style.Height(1))
 							field("Default provider for new conversations", &state.ProviderDefault)
 							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Set default provider", "provider-set") })
+							if state.Supports021 {
+								section("AI Gateway")
+								field("Base URL", &state.GatewayURL)
+								field("Profile key filename (.key)", &state.KeyFile)
+								ui.Row().Style(style.Gap(Space4)).Children(func() { button("Save endpoint", "gateway-endpoint"); button("Restore default", "gateway-default") })
+								field("Custom provider", &state.KeyProvider)
+								button("Use key file for provider", "provider-key-file")
+							}
 							section("Credits")
 							ui.Row().Style(style.Gap(Space4)).Children(func() { button("Refresh credits", "credits") })
 							credits()
@@ -859,6 +868,10 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 							section("Overrides")
 							field("Provider override", &state.ProviderOverride)
 							field("Model override", &state.Model)
+							if state.Supports021 {
+								labelText("Tool placement", p.InkMuted)
+								ui.TextArea(bindFormValue(&state.ToolPlacement)).Placeholder("read_file=always  shell=on_demand").Lines(1, 3).Label("Tool placement").Style(style.Width(style.Fill), style.FontSize(TypeInput)).Disabled(state.Busy)
+							}
 							ui.Column().Style(style.Width(style.Fill), style.Gap(Space2)).Children(func() {
 								labelText("Reasoning effort", p.InkMuted)
 
@@ -1033,9 +1046,23 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 								button("Project schema", "config-schema-project")
 								button("Migrate legacy display settings", "settings-migrate")
 							})
+							if state.Supports021 {
+								section("Tool placement")
+								field("Built-in tool", &state.PlacementTool)
+								ui.Row().Style(style.Gap(Space4)).Children(func() {
+									button("Always", "placement-always")
+									button("On demand", "placement-on_demand")
+									button("Default", "placement-default")
+								})
+							}
 							if state.ThemeSupported {
 								section("fx theme")
-								button("Refresh themes", "theme-refresh")
+								ui.Row().Style(style.Gap(Space4)).Children(func() {
+									button("Refresh themes", "theme-refresh")
+									if state.Supports021 {
+										button("Preview in terminal", "theme-preview")
+									}
+								})
 								if state.ThemeLoaded {
 									ui.Column().Style(style.Width(style.Fill), style.Gap(Space2), style.Padding(Space4, Space5), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
 										mono(ui.Text("Active fx theme")).Style(style.FontSize(TypeLabel), style.TextColor(p.Accent))
@@ -1127,7 +1154,7 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(280)).Children(func() {
 									ui.Column().Style(style.Width(style.Fill), style.Gap(Space3)).Children(func() {
 										for _, skill := range state.Skills {
-											if query != "" && !strings.Contains(strings.ToLower(skill.Name), query) && !strings.Contains(strings.ToLower(skill.Description), query) {
+											if !skillMatches(skill, query) {
 												continue
 											}
 											shown++
@@ -1260,4 +1287,17 @@ func mcpStatusColor(p Palette, status string) style.Color {
 	default:
 		return p.InkMuted
 	}
+}
+
+func skillMatches(skill SkillInfo, query string) bool {
+	if query == "" {
+		return true
+	}
+	haystack := strings.ToLower(skill.Name + " " + skill.Description)
+	for _, word := range strings.Fields(strings.ToLower(query)) {
+		if !strings.Contains(haystack, word) {
+			return false
+		}
+	}
+	return true
 }

@@ -115,6 +115,8 @@ func TestEveryPaletteRowDispatches(t *testing.T) {
 		h.Actions.PasteImage = noop
 		h.Actions.InterruptSession = noop
 		h.Actions.CompactSession = noop
+		h.Actions.RenameSession = noop
+		h.Actions.ForkSession = noop
 		h.Actions.ContinueSession = noop
 		focused := ""
 		h.Actions.FocusSession = func(id string) { focused = id }

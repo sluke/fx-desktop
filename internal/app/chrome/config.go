@@ -237,7 +237,7 @@ func configStrip(state *ConversationState, h ConversationHost, p Palette, shown 
 			label := configButtonLabel(option)
 			button := ui.Button(label).Style(style.FontSize(configLabelSize), style.BorderWidth(0), style.Padding(Space2, configButtonPad), style.Radius(controlRadius)).
 				Tooltip(fmt.Sprintf("%s: %s", configLabel(option), value)).
-				Disabled(!h.Ready || h.ConfigChanging).
+				Disabled(!h.Ready || h.ConfigChanging || h.Busy).
 				OnClick(func() { toggleConfig(state, option.ID) })
 			if open {
 

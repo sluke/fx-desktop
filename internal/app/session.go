@@ -26,6 +26,7 @@ import (
 // generation, so a late result from an older workspace, conversation or
 // history query can never be published as if it were current (§4.4).
 type ProjectWindow struct {
+	drafts      *draftSlot
 	viewRefresh viewRefresh
 	// toolsJob is true while a Workspace tools mutation (an fx command that
 	// changes something) is running. It is read and written on the app loop.
@@ -168,10 +169,11 @@ func (s *ProjectWindow) view() {
 
 func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 	c := s.coord
-	snapshot := s.chat.snapshotForView()
+	chat := s.chat
+	snapshot := chat.snapshotForView()
 	mentionFiles, mentionLoading, mentionProblem, mentionEpoch := c.sessionMentionFiles(s)
 	mentionRecent, mentionRecentEpoch := c.sessionRecentMentionFiles(s)
-	return chrome.ConversationHost{
+	host := chrome.ConversationHost{
 		Project: filepath.Base(s.project), Model: snapshot.Model, Problem: snapshot.Problem, Messages: snapshot.Messages, TranscriptSeq: snapshot.TranscriptSeq, Notices: snapshot.Notices,
 		Ready: snapshot.Ready, Busy: snapshot.Busy, Stopping: snapshot.Stopping, ConfigChanging: snapshot.ConfigChanging, Permission: snapshot.Permission,
 		HasOlderHistory: snapshot.HasOlderHistory, HistoryLoading: snapshot.HistoryLoading,
@@ -199,9 +201,36 @@ func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 		Preparing:       s.preparingSubmit(),
 		Send:            s.sendDraft,
 		DraftEdited:     s.draftEdited,
-		Stop:            s.chat.stopTurn, ChoosePermission: s.chat.choosePermission, SetConfig: s.chat.setConfig,
-		Changed: s.invalidate,
+		Stop:            s.chat.stopTurn, ChoosePermission: s.chat.choosePermission, AnswerForm: s.chat.answerForm, SetConfig: s.chat.setConfig,
+		Changed:   s.invalidate,
+		LastUsage: snapshot.lastUsage, ForkPending: snapshot.forkPending,
 	}
+	if snapshot.login != nil {
+		host.Auth = chrome.AuthNotice{}
+		for _, m := range snapshot.login.methods {
+			host.LoginNames = append(host.LoginNames, m.Name)
+		}
+		host.LoginRunning = snapshot.loginRunning
+		host.Login = func(i int) { s.startLogin(chat, snapshot.login, i) }
+	}
+	if f := snapshot.failed; f != nil {
+		host.EditFailed = func() { s.editFailed(chat, f) }
+		host.RetryFailed = func() { chat.retryFailed(f, false) }
+		if len(f.images) > 0 && f.text != "" {
+			host.RetryText = func() { chat.retryFailed(f, true) }
+		}
+		if _, ok := findConfigOption(snapshot.Configs, "provider"); ok {
+			host.SwitchProvider = func() { s.openConfig("provider") }
+		}
+	}
+	if f := snapshot.fork; f.ID != "" {
+		host.OpenFork = func() {
+			if s.chat == chat {
+				c.sessionManagement(s).Resume(f.ID, f.Workspace)
+			}
+		}
+	}
+	return host
 }
 
 func (s *ProjectWindow) windowHost() chrome.Host {
@@ -756,6 +785,7 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 			// preparation, the history queries, the periodic refresh.
 			s.cancel()
 			s.workspace.cancelFileReads()
+			s.finishDraft()
 			s.abandonSubmit()
 			s.retireImageBatches()
 			close(s.stop)
@@ -774,6 +804,7 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 		}
 	}
 	c.addSession(s)
+	s.openDraft(true, nil)
 	s.startConversation(s.chat)
 
 	s.startGitRefresh(false)
@@ -1086,6 +1117,7 @@ func (s *ProjectWindow) replaceConversationKept(args []string, instructions stri
 	if kept.continueRecovery {
 		next.adoptPaused(kept.paused)
 	}
+	previousDraft := s.swapDraft()
 	s.chat = next
 	s.conversationKey++
 	// A submission prepared against the old conversation must not land in
@@ -1099,6 +1131,9 @@ func (s *ProjectWindow) replaceConversationKept(args []string, instructions stri
 		s.chatUI.Draft = kept.draft
 		s.chatUI.Attachments = kept.attachments
 		s.draftSeen = kept.draft
+	}
+	if previousDraft != nil {
+		s.openDraft(!kept.keep && next.resume != "", previousDraft)
 	}
 	if previous != nil {
 		previous.Close()

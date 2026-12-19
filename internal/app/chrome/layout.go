@@ -17,7 +17,7 @@ import (
 // projectAgentCommands is where the palette's "Project & agent" group ends
 // and its "View" group begins. It is a constant rather than a magic index
 // because the command table is sliced by it.
-const projectAgentCommands = 21
+const projectAgentCommands = 23
 
 // Change is one modified path in the rail's changes section (and, later, the
 // review drawer).
@@ -99,6 +99,7 @@ type ShellState struct {
 	AskMeta             string
 	AskAgents           []DetailFact
 	AskAgentsOpen       bool
+	AskToolDetails      string
 	AskProblem          string
 	AskModel            string
 	AskEffort           string
@@ -278,8 +279,7 @@ type Actions struct {
 	OpenDocs          func()
 	OpenConfig        func()
 	RunDoctor         func()
-	// SignIn opens the fx CLI that signs a provider in. ACP offers no auth
-	// method, so this is the only sign-in the GUI can really perform.
+	// SignIn opens the generic fx login flow outside an ACP challenge.
 	SignIn func()
 	// AttachImage picks image files for the next message; PasteImage takes
 	// one off the clipboard. Both are nil where no session could send one.
@@ -287,7 +287,8 @@ type Actions struct {
 	PasteImage   func()
 	CheckUpdates func()
 	// CompactSession sends /compact when the session has advertised it and is idle.
-	CompactSession func()
+	CompactSession             func()
+	RenameSession, ForkSession func()
 	// ContinueSession reopens an interrupted ACP turn through conversation replacement.
 	ContinueSession func()
 	NewSession      func()
@@ -448,6 +449,8 @@ var Commands = []Command{
 	{ID: "open-config", Label: "fx: Open fx state", Icon: IconFile},
 	{ID: "refresh-status", Label: "fx: Refresh model and usage", Icon: IconClock},
 	{ID: "refresh-git", Label: "Changes: Refresh", Icon: IconChanges},
+	{ID: "session-rename", Label: "Generate session title", Hint: "/rename", Icon: IconClock},
+	{ID: "session-fork", Label: "Fork current session after turn", Hint: "/fork", Icon: IconClock},
 	{ID: "session-compact", Label: "Compact context", Hint: "/compact", Icon: IconClock},
 	{ID: "session-continue", Label: "Continue interrupted turn", Icon: IconClock},
 	// View group. The table is sliced at projectAgentCommands, so everything
@@ -1668,6 +1671,10 @@ func paletteAction(a Actions, id string) func() {
 		return a.ToggleConsole
 	case "session-interrupt":
 		return a.InterruptSession
+	case "session-rename":
+		return a.RenameSession
+	case "session-fork":
+		return a.ForkSession
 	case "session-compact":
 		return a.CompactSession
 	case "session-continue":
@@ -1848,6 +1855,15 @@ func askDialog(h Host, sh *ShellState, p Palette, live func() Host) {
 								})
 							})
 						})
+						ui.Show(func() bool { return watchAsk().AskToolDetails != "" }, func() {
+							open := ui.NewSignal(false)
+							ui.Button("Tool calls").Style(style.FontSize(TypeControl)).OnClick(func() { open.Set(!open.Peek()) })
+							ui.Show(open.Get, func() {
+								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(180)).Children(func() {
+									ui.Text(func() string { return watchAsk().AskToolDetails }).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(p.InkMuted)).Selectable()
+								})
+							})
+						})
 						ui.DynamicOn(func() uint64 {
 							s := watchAsk()
 							return s.AskGeneration<<32 | uint64(len(s.AskAgents))
@@ -1903,6 +1919,7 @@ func askDialog(h Host, sh *ShellState, p Palette, live func() Host) {
 								sh.AskProblem = ""
 								sh.AskOutput = ""
 								sh.AskMeta = ""
+								sh.AskToolDetails = ""
 								sh.AskAgents = nil
 								sh.AskAgentsOpen = false
 								sh.requestRefresh()

@@ -112,6 +112,26 @@ func (s *ProjectWindow) sendDraft(text string, attachments []chrome.Attachment) 
 		// start a second read of the same draft.
 		return false
 	}
+	if len(attachments) == 0 {
+		switch text {
+		case "/fork":
+			return s.chat.requestFork()
+		case "/usage":
+			s.coord.openManagementPage(s, "Details")
+			s.coord.runManagement(s, "details")
+			return true
+		case "/theme":
+			return s.coord.previewTheme(s)
+		}
+		if text == "/rename" || strings.HasPrefix(text, "/rename ") {
+			if problem := promptOversizeProblem(text, nil, nil); problem != "" {
+				s.chatUI.AttachError = problem
+				s.invalidate()
+				return false
+			}
+			return s.chat.submit(text, nil, nil)
+		}
+	}
 	st := s.chat.status()
 	if !st.Ready || st.ConfigChanging {
 		return false
@@ -261,6 +281,7 @@ func (s *ProjectWindow) acceptSubmit(request *submitRequest, mentions []promptMe
 		s.draftSeen = ""
 	}
 	s.chatUI.Attachments = withoutAttachments(s.chatUI.Attachments, request.sentIDs)
+	s.saveDraft(true)
 	s.invalidate()
 }
 

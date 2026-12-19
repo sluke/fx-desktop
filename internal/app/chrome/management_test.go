@@ -56,6 +56,13 @@ func TestWorkspaceToolsPagesAndDispatch(t *testing.T) {
 		{"Sessions", "Convert old sessions", "sessions-convert"},
 		{"Models", "Refresh models", "models"},
 		{"Models", "Clear filter", "models-clear"},
+		{"Account", "Save endpoint", "gateway-endpoint"},
+		{"Account", "Restore default", "gateway-default"},
+		{"Account", "Use key file for provider", "provider-key-file"},
+		{"Rules", "Preview in terminal", "theme-preview"},
+		{"Rules", "Always", "placement-always"},
+		{"Rules", "On demand", "placement-on_demand"},
+		{"Rules", "Default", "placement-default"},
 		{"Launch", "Open fx terminal", "launch-terminal"},
 		{"Launch", "Start new conversation", "launch"},
 		{"Launch", "Start with these options", "launch"},
@@ -80,6 +87,7 @@ func TestWorkspaceToolsPagesAndDispatch(t *testing.T) {
 			h.Actions.ManageWorkspace = noop
 			sh.Tools = ManagementState{Open: true, Page: tc.page, Transport: "stdio", Period: "month", Ultra: "default"}
 			sh.Tools.ThemeSupported = true
+			sh.Tools.Supports021 = true
 			var got string
 			h.Management = ManagementHost{Run: func(action string) { got = action }}
 			ts := ui.NewTester(func() { Frame(h) }, float32(720), float32(560))

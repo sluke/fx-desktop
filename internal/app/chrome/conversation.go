@@ -43,8 +43,9 @@ type DiffLine = workspace.DiffLine
 const historySentinelRowID = ^uint64(0)
 
 type transcriptRow struct {
-	id   uint64
-	role string
+	start, count int
+	id           uint64
+	role         string
 }
 
 type ConversationState struct {
@@ -114,7 +115,14 @@ type ConversationState struct {
 
 }
 type ConversationHost struct {
-	Notices []string
+	LoginNames                                         []string
+	LoginRunning                                       bool
+	Login                                              func(int)
+	RetryFailed, RetryText, EditFailed, SwitchProvider func()
+	LastUsage                                          string
+	ForkPending                                        bool
+	OpenFork                                           func()
+	Notices                                            []string
 	// Auth is fx's sign-in state. A signed-out session says so in place,
 	// with the one way out, rather than only failing when a prompt runs.
 	Auth                                  AuthNotice
@@ -212,6 +220,7 @@ type ConversationHost struct {
 	DraftEdited      func()
 	Stop             func()
 	ChoosePermission func(id, option string)
+	AnswerForm       func(string, map[string]string)
 	// Changed repaints the window; the copy revert fires from a timer
 	// goroutine, which may call it because Invalidate is goroutine-safe.
 	Changed       func()
@@ -296,6 +305,9 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 			state.Draft = ""
 			draft.Set("")
 			state.Attachments = nil
+			if h.DraftEdited != nil {
+				h.DraftEdited()
+			}
 			state.AttachError = ""
 			attachRev.Update(func(v uint64) uint64 { return v + 1 })
 			if state.List != nil {
@@ -331,6 +343,10 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 				}
 				ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space8, Space12, Space0, Space12), style.NoShrink(true)).Children(func() {
 					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth)).Children(func() {
+						if len(h.Permission.Questions) > 0 {
+							questionCard(current, p, h.Permission)
+							return
+						}
 						permissionCard(current, p, h.Permission)
 					})
 				})
@@ -362,7 +378,7 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 				})
 				return
 			}
-			var cachedRows []transcriptRow
+			var cachedRows, display []transcriptRow
 			var lastSeq uint64
 			var lastHeader bool
 			rowsSig := ui.NewSignalFunc([]transcriptRow(nil), nil)
@@ -422,9 +438,11 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						state.List.HoldPlace()
 					}
 				}
+				from := 0
 				if wantHeader == lastHeader && len(msgs) > len(cachedRows)-prevOffset && (len(cachedRows) == prevOffset ||
 					(cachedRows[prevOffset].id == msgs[0].ID && cachedRows[len(cachedRows)-1].id == msgs[len(cachedRows)-prevOffset-1].ID)) {
-					for i := len(cachedRows) - prevOffset; i < len(msgs); i++ {
+					from = len(cachedRows) - prevOffset
+					for i := from; i < len(msgs); i++ {
 						cachedRows = append(cachedRows, transcriptRow{id: msgs[i].ID, role: msgs[i].Role})
 					}
 				} else {
@@ -438,9 +456,21 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 				}
 				lastSeq = h.TranscriptSeq
 				lastHeader = wantHeader
-				rowsSig.Set(cachedRows)
+				if from == 0 {
+					display = make([]transcriptRow, 0, wantLen)
+					if wantHeader {
+						display = append(display, cachedRows[0])
+					}
+				}
+				display = appendToolGroups(display, msgs, from, prevFirstMsgID)
+				rowsSig.Set(display)
 				if wasAtSentinel && prependedAnchorRow >= 0 && state.List != nil && state.List.Valid() {
-					state.List.ScrollTo(prependedAnchorRow, style.Start)
+					for i, row := range display {
+						if row.id == prevFirstMsgID {
+							state.List.ScrollTo(i, style.Start)
+							break
+						}
+					}
 				}
 			}
 			ui.Watch(revision, func(_, _ uint64) {
@@ -453,7 +483,25 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 							conversationHistoryHeaderRow(state, current, p)
 							return
 						}
-						conversationMessageRow(state, current, row, r, p)
+						index := func() transcriptRow {
+							rows := rowsSig.Get()
+							i := r.Index()
+							if i >= 0 && i < len(rows) && rows[i].id == row.id {
+								return rows[i]
+							}
+							return row
+						}
+						if row.role == "tool" {
+							ui.DynamicOn(index, func(group transcriptRow) {
+								if group.count > 1 {
+									toolGroup(state, current, group, p)
+									return
+								}
+								conversationMessageRow(state, current, row, func() int { return group.start }, p)
+							})
+							return
+						}
+						conversationMessageRow(state, current, row, func() int { return index().start }, p)
 					})
 				})
 			}).FollowEnd()
@@ -483,6 +531,19 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 		})
 		ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Padding(Space4, Space12, Space4, Space12), style.Gap(Space4), style.NoShrink(true)).Children(func() {
 			ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Gap(Space4)).Children(func() {
+				ui.Show(func() bool { h := current(); return h.ForkPending || h.OpenFork != nil || h.LastUsage != "" }, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
+						ui.Text(func() string { return current().LastUsage }).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+						ui.Show(func() bool { return current().ForkPending }, func() { ui.Text("Fork pending").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted)) })
+						ui.Show(func() bool { return current().OpenFork != nil }, func() {
+							ui.Button("Open fork").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).OnClick(func() {
+								if fn := current().OpenFork; fn != nil {
+									fn()
+								}
+							})
+						})
+					})
+				})
 				ui.Show(func() bool {
 					revision()
 					return len(current().Notices) > 0
@@ -530,7 +591,8 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 				}, func() {
 					ui.DynamicOn(func() string {
 						revision()
-						return current().Problem
+						h := current()
+						return fmt.Sprintf("%s:%v:%t:%t:%t", h.Problem, h.LoginNames, h.LoginRunning, h.RetryFailed != nil, h.RetryText != nil)
 					}, func(string) {
 						h := current()
 						ui.Column().Style(style.Width(style.Fill), style.Padding(Space5, Space7), style.Gap(Space2), style.Radius(RadiusSheet), style.Background(p.Surface)).Children(func() {
@@ -538,6 +600,30 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 							ui.Text("fx needs attention").Style(style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.Danger))
 
 							ui.Text(h.Problem).Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted)).Selectable()
+							for i, name := range h.LoginNames {
+								ui.Button(name).Style(style.FontSize(TypeControl)).Disabled(h.LoginRunning).OnClick(func() {
+									if fn := current().Login; fn != nil {
+										fn(i)
+									}
+								})
+							}
+							if h.RetryFailed != nil {
+								disabled := func() bool { v := current(); return v.Busy || v.ConfigChanging || !v.Ready || v.Preparing }
+								ui.Row().Style(style.Width(style.Fill), style.Gap(Space3)).Children(func() {
+									for _, action := range []struct {
+										label string
+										fn    func()
+									}{{"Edit", h.EditFailed}, {"Retry", h.RetryFailed}, {"Text only", h.RetryText}, {"Provider", h.SwitchProvider}} {
+										if action.fn != nil {
+											ui.Button(action.label).Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(disabled).OnClick(func() {
+												if !disabled() {
+													action.fn()
+												}
+											})
+										}
+									}
+								})
+							}
 						})
 					})
 				})
@@ -996,6 +1082,8 @@ func composerStatus(h ConversationHost, state *ConversationState) string {
 		return "Thinking…"
 	case h.Preparing:
 		return "Preparing… · reading mentioned files"
+	case h.Permission != nil && len(h.Permission.Questions) > 0:
+		return "Waiting for answers"
 	case h.Permission != nil:
 		return "Waiting for approval"
 	case h.Busy && h.Queued == 1:
@@ -1478,7 +1566,7 @@ func userMessageStatus(status string, p Palette) (string, style.Color) {
 // the turn is running, and the latest transcript entry is not already an
 // in-flight reply or tool call that shows its own progress.
 func thinkingPending(h ConversationHost) bool {
-	if !h.Busy {
+	if !h.Busy || h.Permission != nil {
 		return false
 	}
 	if n := len(h.Messages); n > 0 {
@@ -1618,10 +1706,10 @@ type messageRowVersionKey struct {
 	fallback string
 }
 
-func conversationMessageRow(state *ConversationState, current func() ConversationHost, row transcriptRow, r ui.ListRow, p Palette) {
+func conversationMessageRow(state *ConversationState, current func() ConversationHost, row transcriptRow, hint func() int, p Palette) {
 	if row.role == "user" || row.role == "tool" || row.role == "notice" {
 		ui.DynamicOn(func() messageRowVersionKey {
-			m, ok := findChatMessage(current().Messages, row.id, r.Index())
+			m, ok := findChatMessage(current().Messages, row.id, hint())
 			if !ok {
 				return messageRowVersionKey{}
 			}
@@ -1630,7 +1718,7 @@ func conversationMessageRow(state *ConversationState, current func() Conversatio
 			}
 			return messageRowVersionKey{fallback: chatMessageRowKey(m)}
 		}, func(messageRowVersionKey) {
-			if m, ok := findChatMessage(current().Messages, row.id, r.Index()); ok {
+			if m, ok := findChatMessage(current().Messages, row.id, hint()); ok {
 				conversationMessage(state, m, p)
 			}
 		})
@@ -1638,13 +1726,13 @@ func conversationMessageRow(state *ConversationState, current func() Conversatio
 	}
 	c := ui.Current()
 	text := ui.NewMemo(func() string {
-		if m, ok := findChatMessage(current().Messages, row.id, r.Index()); ok {
+		if m, ok := findChatMessage(current().Messages, row.id, hint()); ok {
 			return m.Text
 		}
 		return ""
 	})
 	done := ui.NewMemo(func() bool {
-		if m, ok := findChatMessage(current().Messages, row.id, r.Index()); ok {
+		if m, ok := findChatMessage(current().Messages, row.id, hint()); ok {
 			return m.Done
 		}
 		return true

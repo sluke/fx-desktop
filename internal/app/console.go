@@ -36,7 +36,8 @@ type consoleRun struct {
 	// done runs on the app loop when the process ends. A run that changes
 	// fx's own state — fx login — uses it to re-read that state, so the
 	// sign-in notice clears without the user doing anything.
-	done func(code int)
+	done      func(code int)
+	onAbandon func()
 }
 
 // consoleController owns one window's console drawer: the runs it holds, in
@@ -93,6 +94,9 @@ func (ctl *consoleController) removeRun(i int) {
 }
 
 func (run *consoleRun) close() {
+	if !run.removed && !run.exited && run.onAbandon != nil {
+		run.onAbandon()
+	}
 	run.removed = true
 	if run.term != nil {
 		run.term.Close()

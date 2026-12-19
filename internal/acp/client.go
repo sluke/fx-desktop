@@ -446,17 +446,23 @@ func (c *Client) Call(ctx context.Context, method string, params any, result any
 // reports the assigned request ID after registering the pending slot and
 // before writing the frame to the peer.
 func (c *Client) CallWithID(ctx context.Context, method string, params any, result any, onID func(string)) error {
-	return c.call(ctx, method, params, result, onID, false)
+	return c.call(ctx, method, params, result, onID, false, nil)
 }
 
 // CallCancelable finishes the frame before sending $/cancel_request. Interrupting
 // a partial write would tear down the entire ACP connection. Use this only for
 // methods supporting request cancellation, never for session/prompt.
 func (c *Client) CallCancelable(ctx context.Context, method string, params, result any) error {
-	return c.call(ctx, method, params, result, nil, true)
+	return c.call(ctx, method, params, result, nil, true, nil)
 }
 
-func (c *Client) call(ctx context.Context, method string, params any, result any, onID func(string), cancelRPC bool) error {
+// CallThenRespond writes a steering request before releasing the pending
+// elicitation. Waiting for the steering result first would deadlock the tool.
+func (c *Client) CallThenRespond(ctx context.Context, method string, params any, id json.RawMessage, response any) error {
+	return c.call(ctx, method, params, nil, nil, false, func() error { return c.Respond(id, response) })
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, result any, onID func(string), cancelRPC bool, afterWrite func() error) error {
 	c.mu.Lock()
 	c.next++
 	key := strconv.FormatUint(c.next, 10)
@@ -483,6 +489,9 @@ func (c *Client) call(ctx context.Context, method string, params any, result any
 	writeCtx, cancelWrite := context.WithTimeout(writeParent, writeTimeout)
 	err = c.enqueueWrite(writeCtx, payload, nil)
 	cancelWrite()
+	if err == nil && afterWrite != nil {
+		err = afterWrite()
+	}
 	if err == nil {
 		select {
 		case p := <-ch:

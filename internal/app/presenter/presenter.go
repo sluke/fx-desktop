@@ -117,22 +117,27 @@ func Details(status *fxcli.Status, permissions *fxcli.Permissions, usage *fxcli.
 		if usage.Reason != "" {
 			status += " (" + usage.Reason + ")"
 		}
-		sections = append(sections, chrome.DetailSection{
-			Title: "Usage · " + valueOr(usage.Period, "month"),
-			Facts: []chrome.DetailFact{
-				fact("Source", usage.Source),
-				fact("Status", status),
-				fact("Fetched", unixMSLabel(usage.FetchedAtMS)),
-				fact("Total tokens", CompactCount(usage.Totals.TotalTokens)),
-				fact("Input", CompactCount(usage.Totals.InputTokens)),
-				fact("Output", CompactCount(usage.Totals.OutputTokens)),
-				fact("Reasoning", CompactCount(usage.Totals.ReasoningTokens)),
-				fact("Cache read", CompactCount(usage.Totals.CacheReadTokens)),
-				fact("Cache write", CompactCount(usage.Totals.CacheWriteTokens)),
-				fact("Requests", fmt.Sprintf("%d", usage.Totals.RequestCount)),
-				fact("Spend", fmt.Sprintf("$%.2f", usage.Totals.Spend)),
-			},
-		})
+		if usage.Source == "google" {
+			plan := googleAllowance(usage, status)
+			sections = append(sections, plan)
+		} else {
+			sections = append(sections, chrome.DetailSection{
+				Title: "Usage · " + valueOr(usage.Period, "month"),
+				Facts: []chrome.DetailFact{
+					fact("Source", usage.Source),
+					fact("Status", status),
+					fact("Fetched", unixMSLabel(usage.FetchedAtMS)),
+					fact("Total tokens", CompactCount(usage.Totals.TotalTokens)),
+					fact("Input", CompactCount(usage.Totals.InputTokens)),
+					fact("Output", CompactCount(usage.Totals.OutputTokens)),
+					fact("Reasoning", CompactCount(usage.Totals.ReasoningTokens)),
+					fact("Cache read", CompactCount(usage.Totals.CacheReadTokens)),
+					fact("Cache write", CompactCount(usage.Totals.CacheWriteTokens)),
+					fact("Requests", fmt.Sprintf("%d", usage.Totals.RequestCount)),
+					fact("Spend", fmt.Sprintf("$%.2f", usage.Totals.Spend)),
+				},
+			})
+		}
 		var detail []string
 		if RawPresent(usage.Budget) {
 			detail = append(detail, "Budget: "+APIText(usage.Budget))
@@ -336,4 +341,63 @@ func pad2(n int) string {
 	b[0] = byte('0' + (n/10)%10)
 	b[1] = byte('0' + n%10)
 	return string(b[:])
+}
+
+func googleAllowance(usage *fxcli.Usage, status string) chrome.DetailSection {
+	plan := chrome.DetailSection{Title: "Google AI Ultra · Monthly allowance", Facts: []chrome.DetailFact{fact("Status", status), fact("Fetched", unixMSLabel(usage.FetchedAtMS))}}
+	// A failed report may include placeholders. In particular, zero is
+	// meaningful only when fx actually returned a successful reading.
+	switch usage.Status {
+	case "ok", "available", "complete":
+	default:
+		return plan
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(usage.Google, &fields) != nil {
+		return plan
+	}
+	for _, item := range []struct{ key, label string }{{"remaining_percent", "Remaining"}, {"used_percent", "Used"}} {
+		var n float64
+		if RawPresent(fields[item.key]) && json.Unmarshal(fields[item.key], &n) == nil {
+			plan.Facts = append(plan.Facts, fact(item.label, fmt.Sprintf("%g%%", n)))
+			delete(fields, item.key)
+		}
+	}
+	var reset string
+	if json.Unmarshal(fields["reset_time"], &reset) == nil && reset != "" {
+		if at, err := time.Parse(time.RFC3339, reset); err == nil {
+			reset = at.Local().Format("2006-01-02 15:04 MST")
+		}
+		plan.Facts = append(plan.Facts, fact("Resets", reset))
+		delete(fields, "reset_time")
+	}
+	var models []struct {
+		Model string
+		ID    string   `json:"model_id"`
+		Share *float64 `json:"share_percent"`
+		Used  *float64 `json:"used_percent"`
+	}
+	if json.Unmarshal(fields["models"], &models) == nil {
+		var shares []chrome.DetailFact
+		for _, m := range models {
+			name := valueOr(m.Model, m.ID)
+			if name == "" {
+				break
+			}
+			if m.Share != nil {
+				shares = append(shares, fact(name+" · share", fmt.Sprintf("%g%%", *m.Share)))
+			} else if m.Used != nil {
+				shares = append(shares, fact(name+" · used", fmt.Sprintf("%g%%", *m.Used)))
+			}
+		}
+		if len(shares) == len(models) {
+			delete(fields, "models")
+			plan.Facts = append(plan.Facts, shares...)
+		}
+	}
+	if len(fields) > 0 {
+		rest, _ := json.Marshal(fields)
+		plan.Text = APIText(rest)
+	}
+	return plan
 }

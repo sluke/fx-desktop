@@ -276,6 +276,9 @@ func (c *Coordinator) stopStatsProducers() statsDrain {
 		if s == nil {
 			continue
 		}
+		if done := s.finishDraft(); done != nil {
+			drain.wait = append(drain.wait, done)
+		}
 		candidates := s.conversationCandidates()
 		s.swap.cancelPending()
 		for _, chat := range candidates {
@@ -845,6 +848,14 @@ func (t fxTarget) supports020() bool {
 		return true
 	}
 	return t.identity.AtLeast(0, 0, 20)
+}
+
+func (t fxTarget) supports021() bool {
+	id := t.identity
+	if id.Raw == "" && id.Label == "" {
+		id = fxbin.ParseIdentity(t.version)
+	}
+	return id.Exact && id.AtLeast(0, 0, 21)
 }
 
 func (t fxTarget) configRelease() string {

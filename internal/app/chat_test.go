@@ -52,6 +52,7 @@ func TestChatACPProcess(t *testing.T) {
 	// this fx takes a file's content in the prompt. Both are read from what
 	// the client sent, so a block the GUI shaped wrongly fails here.
 	workspace := ""
+	challenge := os.Getenv("FX_DESKTOP_ACP_TEST_LOGIN") == "1"
 	paged := os.Getenv("FX_DESKTOP_ACP_TEST_HISTORY_PAGES") == "1"
 	embedded := os.Getenv("FX_DESKTOP_ACP_TEST_NO_EMBEDDED_CONTEXT") != "1"
 	configOptions := func() []map[string]any {
@@ -99,11 +100,20 @@ func TestChatACPProcess(t *testing.T) {
 			if os.Getenv("FX_DESKTOP_ACP_TEST_PROTOCOL") == "2" {
 				protocol = 2
 			}
-			out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"protocolVersion": protocol, "agentCapabilities": map[string]any{
+			var auth []terminalMethod
+			if challenge {
+				auth = []terminalMethod{{Type: "terminal", ID: "gateway", Name: "Sign in", Args: []string{"login"}}}
+			}
+			out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "result": map[string]any{"protocolVersion": protocol, "authMethods": auth, "agentCapabilities": map[string]any{
 				"promptCapabilities": map[string]bool{"image": true, "audio": false, "embeddedContext": embedded},
 				"_meta":              map[string]any{"fx": map[string]bool{"steering": steering, "historyPages": paged}},
 			}}})
 		case "session/new", "session/load":
+			if challenge {
+				challenge = false
+				out.Encode(map[string]any{"jsonrpc": "2.0", "id": p.ID, "error": acp.Error{Code: -32000, Message: "Sign in required"}})
+				continue
+			}
 			// fx only inherits ~/.fx/mcp.json when the client asks. Make the
 			// opt-in a hard contract here: if the client stops sending it,
 			// the servers the user configured for fx would silently vanish

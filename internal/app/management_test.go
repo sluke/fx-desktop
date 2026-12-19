@@ -377,7 +377,7 @@ func TestAskResultMetaSummarizesMachineFields(t *testing.T) {
 		ResolvedProvider: "gateway",
 		SessionID:        "thread-1",
 		Steps:            2,
-		ToolCalls:        []askToolCallCount{{}},
+		ToolCalls:        []askToolCall{{}},
 		Usage:            &fxAskUsage{InputTokens: &in, OutputTokens: &out, CacheReadTokens: &read, CacheWriteTokens: &write},
 	}
 	want := "model gateway/gpt · provider gateway · 2 step(s) · 1 tool call(s) · in 1.2k, out 34, cache read 5.4k, cache write 0 · session thread-1"

@@ -21,6 +21,8 @@ import (
 // own state embeds it, so the fields the user edits and the fields that are
 // validated are the same ones, named once.
 type Form struct {
+	ToolPlacement                                                   string
+	GatewayURL, KeyFile, KeyProvider, PlacementTool                 string
 	Provider, Name, Transport, Command, Arguments, URL, Directory   string
 	Period, SessionID, Model, Ultra, LogPath, Channel, Effort, Fast string
 	ContextLimits, AddDirs, ProviderOverride                        string
@@ -355,6 +357,16 @@ func command(action string, form Form, checkFS bool) ([]string, bool, error) {
 			return nil, false, err
 		}
 		args = append(args, globals...)
+		for _, spec := range strings.Fields(form.ToolPlacement) {
+			tool, placement, ok := strings.Cut(spec, "=")
+			if !ok || tool == "" {
+				return nil, false, fmt.Errorf("Use tool=always or tool=on_demand")
+			}
+			if _, err := fxconfig.SetArgs("tool_placement."+tool, placement); err != nil {
+				return nil, false, err
+			}
+			args = append(args, "--tool-placement", spec)
+		}
 		if strings.TrimSpace(form.ProviderOverride) != "" {
 			provider, err := value(form.ProviderOverride, "provider name")
 			if err != nil {

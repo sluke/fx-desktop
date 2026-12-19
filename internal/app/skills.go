@@ -41,7 +41,7 @@ type skillRoot struct{ path, source string }
 func skillRoots(workspace, stateRoot, home string) []skillRoot {
 	var roots []skillRoot
 	if workspace != "" {
-		for _, name := range []string{filepath.Join(".fx", "skills"), "skills", filepath.Join(".opencode", "skills"), filepath.Join(".codex", "skills"), filepath.Join(".claude", "skills"), filepath.Join(".agents", "skills"), filepath.Join(".claw", "skills")} {
+		for _, name := range []string{filepath.Join(".fx", "skills"), filepath.Join(".agents", "skills")} {
 			roots = append(roots, skillRoot{filepath.Join(workspace, name), "workspace " + name})
 		}
 	}
@@ -49,9 +49,7 @@ func skillRoots(workspace, stateRoot, home string) []skillRoot {
 		roots = append(roots, skillRoot{filepath.Join(stateRoot, "skills"), "global .fx/skills"})
 	}
 	if home != "" {
-		for _, name := range []string{filepath.Join(".config", "opencode", "skills"), filepath.Join(".codex", "skills"), filepath.Join(".claude", "skills"), filepath.Join(".agents", "skills"), filepath.Join(".claw", "skills")} {
-			roots = append(roots, skillRoot{filepath.Join(home, name), "global " + name})
-		}
+		roots = append(roots, skillRoot{filepath.Join(home, ".agents", "skills"), "global .agents/skills"})
 	}
 	return roots
 }

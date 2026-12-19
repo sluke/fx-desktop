@@ -16,6 +16,7 @@ type Message struct {
 	ID                        uint64
 	Version                   uint64
 	Role, Text, Title, Status string
+	ToolName                  string
 	Done                      bool
 	// Started and Ended time a tool call. The transcript shows how long the
 	// call took: a row that says only "Running" next to a word like
@@ -64,11 +65,18 @@ type PermissionOption struct {
 	Kind string `json:"kind"`
 }
 
+type Question struct {
+	Key, Title string
+	Choices    []string
+	Custom     string
+}
+
 // Permission is the approval a running turn is waiting for. It must be chosen
 // explicitly; an expired request is never answered.
 type Permission struct {
 	ID, Title, Detail string
 	Options           []PermissionOption
+	Questions         []Question
 }
 
 // ConfigOption is one session-level setting fx published when the session
