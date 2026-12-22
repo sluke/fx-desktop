@@ -279,8 +279,13 @@ func (s *ProjectWindow) acceptSubmit(request *submitRequest, mentions []promptMe
 	if s.draftRevision == request.draftRevision {
 		s.chatUI.Draft = ""
 		s.draftSeen = ""
+		s.draftEditGen++
 	}
+	before := len(s.chatUI.Attachments)
 	s.chatUI.Attachments = withoutAttachments(s.chatUI.Attachments, request.sentIDs)
+	if len(s.chatUI.Attachments) != before {
+		s.draftEditGen++
+	}
 	s.saveDraft(true)
 	s.invalidate()
 }

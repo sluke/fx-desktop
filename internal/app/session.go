@@ -71,9 +71,14 @@ type ProjectWindow struct {
 	// draftVersion names submissions; draftRevision counts composer edits and
 	// draftSeen is the text the last count was taken at (§B5). App loop only,
 	// like chatUI.
-	draftVersion    uint64
-	draftRevision   uint64
-	draftSeen       string
+	draftVersion  uint64
+	draftRevision uint64
+	draftSeen     string
+	// draftEditGen counts every actual composer change — text or
+	// attachments — and invalidates a draft restore queued before it. It is
+	// deliberately separate from draftRevision, which tracks text ownership
+	// for submissions: adding an image must not keep sent text in the field.
+	draftEditGen    uint64
 	preparing       *submitRequest
 	conversationKey uint64
 	// chatRevision follows chat and shell view publishes for conversation projections.
@@ -1126,6 +1131,7 @@ func (s *ProjectWindow) replaceConversationKept(args []string, instructions stri
 	s.abandonSubmit()
 	s.retireImageBatches()
 	s.chatUI = chrome.ConversationState{}
+	s.draftEditGen++
 	s.draftSeen = ""
 	if kept.keep {
 		s.chatUI.Draft = kept.draft

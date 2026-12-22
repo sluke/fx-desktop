@@ -261,6 +261,7 @@ func (sw *conversationSwap) lifetime() context.Context {
 // tell it from the old one.
 func (s *ProjectWindow) draftEdited() {
 	s.draftRevision++
+	s.draftEditGen++
 	s.saveDraft(s.chatUI.Draft == "" && len(s.chatUI.Attachments) == 0)
 	s.draftSeen = s.chatUI.Draft
 }
@@ -277,5 +278,6 @@ func (s *ProjectWindow) observeDraft() {
 	}
 	s.draftSeen = s.chatUI.Draft
 	s.draftRevision++
+	s.draftEditGen++
 	s.saveDraft(false)
 }

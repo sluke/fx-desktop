@@ -2766,7 +2766,7 @@ func (c *chatSession) send(text string, images []promptImage, mentions []promptM
 			c.mu.Unlock()
 			return false
 		}
-		if c.steering {
+		if c.steering && !c.compacting {
 			if c.client == nil {
 				c.mu.Unlock()
 				return false
@@ -2921,8 +2921,43 @@ func (c *chatSession) finishTurnLocked(turnGen int, usage *promptUsage) bool {
 	return true
 }
 
+// turnOutcome classifies how an ACP session/prompt call ended so normal turns
+// and command turns (/compact, /rename) share one queue disposition rule.
+type turnOutcome int
+
+const (
+	turnSucceeded turnOutcome = iota
+	turnCancelled
+	turnFailed
+)
+
+func classifyTurnOutcome(err error, wasStopping bool, stopReason string) turnOutcome {
+	if wasStopping || strings.EqualFold(stopReason, "cancelled") {
+		return turnCancelled
+	}
+	if err != nil || strings.EqualFold(stopReason, "failed") || strings.EqualFold(stopReason, "refusal") {
+		return turnFailed
+	}
+	return turnSucceeded
+}
+
+// settleQueuedAfterTurnLocked decides the queue disposition under c.mu once a
+// turn or command turn finishes: closed sessions clear everything, successful
+// turns reserve the oldest queued message in FIFO order, and cancelled or
+// failed turns pause the queue for explicit resume or discard.
+func (c *chatSession) settleQueuedAfterTurnLocked(outcome turnOutcome) (activeTurn, bool) {
+	if c.closed {
+		c.clearAllQueuedLocked()
+		return activeTurn{}, false
+	}
+	if outcome == turnSucceeded {
+		return c.nextQueuedLocked()
+	}
+	c.pauseQueuedLocked()
+	return activeTurn{}, false
+}
+
 func (c *chatSession) runCommandTurn(client *acp.Client, sid string, turnGen int, text string) {
-	defer c.producers.exit()
 	var result promptResult
 	err := client.Call(c.ctx, "session/prompt", map[string]any{
 		"sessionId": sid,
@@ -2934,22 +2969,41 @@ func (c *chatSession) runCommandTurn(client *acp.Client, sid string, turnGen int
 	if err == nil {
 		usage = result.Usage
 	}
+	var next activeTurn
+	var hasNext bool
 	if c.finishTurnLocked(turnGen, usage) {
-		switch {
-		case err != nil && !c.closed:
-			c.problem = err.Error()
-		case wasStopping || strings.EqualFold(result.StopReason, "cancelled"):
-			c.problem = "Compact was cancelled."
+		outcome := classifyTurnOutcome(err, wasStopping, result.StopReason)
+		if !c.closed {
+			label := "Compact"
 			if text != "/compact" {
-				c.problem = "Rename was cancelled."
+				label = "Rename"
+			}
+			switch {
+			case err != nil:
+				c.problem = err.Error()
+			case outcome == turnCancelled:
+				c.problem = label + " was cancelled."
+			case outcome == turnFailed:
+				c.problem = label + " stopped · " + result.StopReason
 			}
 		}
+		// A message typed while the command ran was queued behind it. Share the
+		// exact terminal classification with runTurn so failed, refused,
+		// cancelled, or RPC-errored commands pause the queue while successful
+		// commands advance it in FIFO order under this same lock.
+		next, hasNext = c.settleQueuedAfterTurnLocked(outcome)
 	}
 	c.mu.Unlock()
 	if usage != nil {
 		c.saveStats()
 	}
 	c.invalidate()
+	if hasNext {
+		// The producer slot travels with the chain, as in runTurn.
+		go c.runTurn(next.client, next.sid, next.turnGen, next.prompt.text, nil, next.prompt.mentions)
+		return
+	}
+	c.producers.exit()
 }
 
 // continueLoadedTurn resumes an interrupted turn after session/load. The
@@ -3079,22 +3133,19 @@ func (c *chatSession) runTurn(client *acp.Client, sid string, turnGen int, text 
 		}
 	}
 	if c.finishTurnLocked(turnGen, usage) {
-		if !c.closed && !wasStopping && (err != nil || result.StopReason == "refusal" || result.StopReason == "failed") {
-			c.failed = &failedPrompt{text, images, mentions}
-			if err == nil {
-				c.problem = "Request stopped · " + result.StopReason
+		outcome := classifyTurnOutcome(err, wasStopping, result.StopReason)
+		if !c.closed {
+			if outcome == turnFailed {
+				c.failed = &failedPrompt{text, images, mentions}
+				if err == nil {
+					c.problem = "Request stopped · " + result.StopReason
+				}
+			}
+			if err != nil {
+				c.problem = err.Error()
 			}
 		}
-		if err != nil && !c.closed {
-			c.problem = err.Error()
-		}
-		if c.closed {
-			c.clearAllQueuedLocked()
-		} else if err == nil && c.failed == nil && !wasStopping && result.StopReason != "cancelled" {
-			next, hasNext = c.nextQueuedLocked()
-		} else {
-			c.pauseQueuedLocked()
-		}
+		next, hasNext = c.settleQueuedAfterTurnLocked(outcome)
 	}
 	c.mu.Unlock()
 	if usage != nil {

@@ -24,6 +24,9 @@ func questionCard(host func() ConversationHost, p Palette, r *ChatPermission) {
 			if strings.TrimSpace(v) == "" {
 				return nil
 			}
+			if _, dup := answers[q.Key]; dup {
+				return nil
+			}
 			answers[q.Key] = v
 		}
 		return answers

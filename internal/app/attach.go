@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -32,6 +33,43 @@ type pendingImage struct {
 	data []byte
 }
 
+// decodeImageAttachment decodes and thumbnails one validated image. It is a
+// variable so tests can count decodes without changing production behavior.
+var decodeImageAttachment = chrome.NewImageAttachmentWithin
+
+func draftImageLimitMessage() string {
+	return fmt.Sprintf("a message carries at most %d images; remove one first", maxDraftImages)
+}
+
+func maxRawForEncoded(encoded int) int {
+	if encoded <= 0 {
+		return 0
+	}
+	raw := encoded / 4 * 3
+	if raw > imageBatchBytes {
+		return imageBatchBytes
+	}
+	return raw
+}
+
+// composerImageRoom snapshots the composer's remaining image count and encoded
+// byte budget on the UI thread so background workers never read mutable chatUI.
+func composerImageRoom(s *ProjectWindow) (slots, remEncoded int) {
+	slots = maxDraftImages - len(s.chatUI.Attachments)
+	if slots < 0 {
+		slots = 0
+	}
+	usedEncoded := len(s.chatUI.Draft)
+	for _, a := range s.chatUI.Attachments {
+		usedEncoded += encodedSize(len(a.Data))
+	}
+	remEncoded = chrome.MaxPromptBytes - usedEncoded
+	if remEncoded < 0 {
+		remEncoded = 0
+	}
+	return slots, remEncoded
+}
+
 // imageBatch is one attachment request: the files it will read, and the
 // identity it must still have when the result is ready to publish.
 //
@@ -56,8 +94,14 @@ type imageBatch struct {
 	// runs. A batch started from paths takes its own reservation in the
 	// worker (S5).
 	pending func()
-	ctx     context.Context
-	cancel  context.CancelFunc
+	// budgetSet marks that maxCount and maxEncoded were captured on the UI
+	// thread when the batch was queued. Direct callers leave it false and get
+	// one full draft's limits.
+	budgetSet  bool
+	maxCount   int
+	maxEncoded int
+	ctx        context.Context
+	cancel     context.CancelFunc
 }
 
 // attachImageFiles turns dropped or chosen files into images on the next
@@ -86,9 +130,13 @@ func (c *Coordinator) attachImageFilesFor(s *ProjectWindow, paths []string, conv
 	if s.swap.generation() != conversation {
 		return
 	}
+	slots, remEncoded := composerImageRoom(s)
 	c.enqueueImageBatch(s, &imageBatch{
 		conversation: conversation,
 		paths:        append([]string(nil), paths...),
+		budgetSet:    true,
+		maxCount:     slots,
+		maxEncoded:   remEncoded,
 	})
 }
 
@@ -114,6 +162,37 @@ func (c *Coordinator) enqueueImageBatch(s *ProjectWindow, batch *imageBatch) {
 // holds at a time, however many drops arrive at once (S5).
 func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 	defer batch.cancel()
+	maxCount := maxDraftImages
+	remEncoded := chrome.MaxPromptBytes
+	if batch.budgetSet {
+		maxCount = batch.maxCount
+		remEncoded = batch.maxEncoded
+	}
+	hasWork := len(batch.pasted) > 0 || len(batch.paths) > 0
+	if hasWork && maxCount <= 0 {
+		if batch.pending != nil {
+			batch.pending()
+		}
+		if batch.ctx.Err() != nil {
+			return
+		}
+		s.dispatch(func() { c.adoptImages(s, batch, nil, []string{draftImageLimitMessage()}) })
+		return
+	}
+	byteCap := maxRawForEncoded(remEncoded)
+	if hasWork && byteCap <= 0 {
+		if batch.pending != nil {
+			batch.pending()
+		}
+		if batch.ctx.Err() != nil {
+			return
+		}
+		s.dispatch(func() {
+			c.adoptImages(s, batch, nil, []string{fmt.Sprintf("the drop is over %s in total; add the rest in another message",
+				chrome.HumanSize(imageBatchBytes))})
+		})
+		return
+	}
 	if batch.pending != nil {
 		defer batch.pending()
 	} else {
@@ -121,7 +200,7 @@ func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 		// whole batch before anything is read and given back when this worker
 		// ends (S5). Reserving everything at once is what makes the wait
 		// deadlock-free: a batch that waits holds nothing while it waits.
-		need := batchBytes(batch)
+		need := batchBytes(batch, byteCap)
 		release, err := s.imagePending.reserve(batch.ctx, need)
 		if err != nil {
 			if batch.ctx.Err() != nil {
@@ -134,9 +213,12 @@ func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 		}
 		defer release()
 	}
-	var loaded []chrome.Attachment
+	candidates := len(batch.paths)
+	if len(batch.pasted) > 0 {
+		candidates++
+	}
+	loaded := make([]chrome.Attachment, 0, min(candidates, maxCount))
 	var refused []string
-	total := 0
 	if len(batch.pasted) > 0 {
 		// Clipboard bytes were already in memory when the paste was admitted,
 		// so this batch holds them from the start rather than reading them.
@@ -147,6 +229,7 @@ func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 		if err != nil {
 			refused = append(refused, err.Error())
 		} else {
+			remEncoded -= encodedSize(len(batch.pasted))
 			loaded = append(loaded, attachment)
 		}
 	}
@@ -156,7 +239,11 @@ func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 			// is gone. Publish nothing at all.
 			return
 		}
-		allowance := imageBatchBytes - total
+		if len(loaded) >= maxCount {
+			refused = append(refused, draftImageLimitMessage())
+			break
+		}
+		allowance := maxRawForEncoded(remEncoded)
 		if allowance <= 0 {
 			refused = append(refused, fmt.Sprintf("the drop is over %s in total; add the rest in another message",
 				chrome.HumanSize(imageBatchBytes)))
@@ -177,7 +264,7 @@ func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 			refused = append(refused, err.Error())
 			continue
 		}
-		total += len(image.data)
+		remEncoded -= encodedSize(len(image.data))
 		loaded = append(loaded, attachment)
 	}
 	if batch.ctx.Err() != nil {
@@ -215,7 +302,7 @@ func (c *Coordinator) prepareImage(s *ProjectWindow, ctx context.Context, name s
 	if err := ctx.Err(); err != nil {
 		return chrome.Attachment{}, err
 	}
-	return chrome.NewImageAttachmentWithin(name, data, limit)
+	return decodeImageAttachment(name, data, limit)
 }
 
 // readImageFile bounds one image's read and reports what went wrong in words a
@@ -280,17 +367,23 @@ func imageTooLarge(name string, size int64, limit int) error {
 // plus each file's size, capped at the batch's own read limit. A path that
 // cannot be stat'ed adds nothing here — it is refused with its own message and
 // never read, so it never holds bytes.
-func batchBytes(batch *imageBatch) int {
+func batchBytes(batch *imageBatch, capBytes int) int {
+	if capBytes <= 0 || capBytes > imageBatchBytes {
+		capBytes = imageBatchBytes
+	}
 	need := int64(len(batch.pasted))
+	if need >= int64(capBytes) {
+		return capBytes
+	}
 	for _, path := range batch.paths {
 		info, err := os.Lstat(path)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		need += min(info.Size(), int64(chrome.MaxImageBytes))
-	}
-	if need > int64(imageBatchBytes) {
-		need = int64(imageBatchBytes)
+		if need >= int64(capBytes) {
+			return capBytes
+		}
 	}
 	return int(need)
 }
@@ -317,11 +410,7 @@ func (c *Coordinator) adoptImages(s *ProjectWindow, batch *imageBatch, loaded []
 		// retired while it read: the result belongs to a draft that is gone.
 		return
 	}
-	for _, attachment := range loaded {
-		if err := c.adoptAttachment(s, attachment); err != nil {
-			refused = append(refused, err.Error())
-		}
-	}
+	refused = append(refused, c.adoptAttachments(s, loaded)...)
 	// One sentence the user can act on beats a paragraph about every file in
 	// the drop.
 	if len(refused) > 0 {
@@ -372,18 +461,74 @@ func (c *Coordinator) attachImage(s *ProjectWindow, name string, data []byte) er
 // so "adding an image" and "sending the message" cannot disagree about the
 // limit; the latter also re-checks text and @ blocks added afterwards (N6).
 func (c *Coordinator) adoptAttachment(s *ProjectWindow, attachment chrome.Attachment) error {
-	withNew := append(append([]chrome.Attachment(nil), s.chatUI.Attachments...), attachment)
-	if promptSizeBytes(s.chatUI.Draft, toPromptImages(withNew), nil) > chrome.MaxPromptBytes {
-		return fmt.Errorf("that would make the message over %s, which is all fx reads; remove an image first",
-			chrome.HumanSize(chrome.MaxPromptBytes))
+	one := [1]chrome.Attachment{attachment}
+	if refused := c.adoptAttachments(s, one[:]); len(refused) > 0 {
+		return errors.New(refused[0])
 	}
-	s.attachmentSeq++
-	attachment.ID = s.attachmentSeq
-	s.chatUI.Attachments = append(s.chatUI.Attachments, attachment)
+	return nil
+}
+
+// adoptAttachments puts every already-validated image it can into the
+// composer in one pass: the existing size is counted once, each incoming
+// image is accumulated in input order (an image that does not fit is refused
+// and later, smaller ones are still considered), and the accepted set is
+// published with one new slice, one draft save and one invalidation. The
+// count limit is the same maxDraftImages a saved draft can restore, so
+// admission and round-trip cannot disagree. It returns one refusal message
+// per refused image (the count message only once).
+func (c *Coordinator) adoptAttachments(s *ProjectWindow, incoming []chrome.Attachment) []string {
+	if len(incoming) == 0 {
+		return nil
+	}
+	existing := len(s.chatUI.Attachments)
+	if existing >= maxDraftImages {
+		return []string{draftImageLimitMessage()}
+	}
+	size := len(s.chatUI.Draft)
+	for _, a := range s.chatUI.Attachments {
+		size += encodedSize(len(a.Data))
+	}
+	count := existing
+	capacity := existing + min(len(incoming), maxDraftImages-existing)
+	var next []chrome.Attachment
+	var refused []string
+	sizeMessage := ""
+	for _, attachment := range incoming {
+		if count >= maxDraftImages {
+			refused = append(refused, draftImageLimitMessage())
+			break
+		}
+		need := encodedSize(len(attachment.Data))
+		if size+need > chrome.MaxPromptBytes {
+			if sizeMessage == "" {
+				sizeMessage = fmt.Sprintf("that would make the message over %s, which is all fx reads; remove an image first",
+					chrome.HumanSize(chrome.MaxPromptBytes))
+			}
+			refused = append(refused, sizeMessage)
+			continue
+		}
+		if next == nil {
+			// Publish into a fresh slice sized only to the admissible upper
+			// bound: an in-flight submission may still hold the old array, and
+			// excess rejected items must not pin a giant backing array.
+			next = make([]chrome.Attachment, existing, capacity)
+			copy(next, s.chatUI.Attachments)
+		}
+		s.attachmentSeq++
+		attachment.ID = s.attachmentSeq
+		next = append(next, attachment)
+		size += need
+		count++
+	}
+	if next == nil {
+		return refused
+	}
+	s.chatUI.Attachments = next
+	s.draftEditGen++
 	s.saveDraft(false)
 	s.chatUI.AttachError = ""
 	s.invalidate()
-	return nil
+	return refused
 }
 
 // removeAttachment takes one image back out of the composer. It builds a new
@@ -394,13 +539,24 @@ func (c *Coordinator) removeAttachment(s *ProjectWindow, id uint64) {
 	if s == nil {
 		return
 	}
-	kept := make([]chrome.Attachment, 0, len(s.chatUI.Attachments))
+	found := false
+	for _, a := range s.chatUI.Attachments {
+		if a.ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return
+	}
+	kept := make([]chrome.Attachment, 0, len(s.chatUI.Attachments)-1)
 	for _, a := range s.chatUI.Attachments {
 		if a.ID != id {
 			kept = append(kept, a)
 		}
 	}
 	s.chatUI.Attachments = kept
+	s.draftEditGen++
 	s.saveDraft(false)
 	s.chatUI.AttachError = ""
 	s.invalidate()
@@ -463,6 +619,10 @@ func (c *Coordinator) admitPastedImage(s *ProjectWindow, conversation uint64, pn
 	if s == nil || s.chat == nil {
 		return false
 	}
+	if len(s.chatUI.Attachments) >= maxDraftImages {
+		c.setAttachError(s, draftImageLimitMessage())
+		return false
+	}
 	if len(png) > chrome.MaxImageBytes {
 		c.setAttachError(s, fmt.Sprintf("Pasted image.png is %s; fx takes up to %s per image",
 			chrome.HumanSize(len(png)), chrome.HumanSize(chrome.MaxImageBytes)))
@@ -473,7 +633,16 @@ func (c *Coordinator) admitPastedImage(s *ProjectWindow, conversation uint64, pn
 		c.setAttachError(s, "Another image is still being added; paste this one again in a moment.")
 		return false
 	}
-	c.enqueueImageBatch(s, &imageBatch{conversation: conversation, pasted: png, pastedName: "Pasted image.png", pending: release})
+	slots, remEncoded := composerImageRoom(s)
+	c.enqueueImageBatch(s, &imageBatch{
+		conversation: conversation,
+		pasted:       png,
+		pastedName:   "Pasted image.png",
+		pending:      release,
+		budgetSet:    true,
+		maxCount:     slots,
+		maxEncoded:   remEncoded,
+	})
 	return true
 }
 

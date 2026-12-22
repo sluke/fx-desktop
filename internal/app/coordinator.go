@@ -105,6 +105,23 @@ type Coordinator struct {
 	badge     int
 
 	quitPhase quitPhase
+	// pendingDrafts holds draft-flush completions taken over from windows
+	// that finishDraft has detached — a closed window's last write must
+	// still be waited for at quit, even though the window is unregistered.
+	// Guarded by mu; an entry is removed when its flush completes or when
+	// the quit drain takes the set over.
+	pendingDrafts map[<-chan struct{}]struct{}
+	// draftTails serializes cross-window and move draft I/O per draft path so
+	// an older closing window cannot overwrite a newer window's edits or clear
+	// them, and a move depends on both source and target without cycles.
+	draftTails map[string]<-chan struct{}
+	// draftHandoffs stores recent handoff outcomes (bounded), lastDraftHandoffs
+	// keeps the latest outcome per source path, and protectedDrafts guards
+	// unmoved files that hold the only persisted copy after a failed move.
+	draftHandoffs     map[<-chan struct{}]draftHandoff
+	draftHandoffOrder []<-chan struct{}
+	lastDraftHandoffs map[string]draftHandoff
+	protectedDrafts   map[string]draftHandoff
 	// quitBudget overrides quitFlushBudget for a test that must not wait the
 	// production two seconds. Zero means the default.
 	quitBudget time.Duration
@@ -221,18 +238,31 @@ func (c *Coordinator) beginQuit(e interface{ PreventDefault() }, quit func()) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), c.flushBudget())
 		defer cancel()
-		for _, done := range drain.wait {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				// The budget is an explicit degradation boundary: a stuck
-				// disk or process must not trap the app, and the final
-				// snapshot is best-effort at this point.
-				log.Println("session stats: producer still stopping at quit budget")
-				goto snapshot
+		waits := drain.wait
+		timedOut := false
+		for len(waits) > 0 && !timedOut {
+			for _, done := range waits {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					// The budget is an explicit degradation boundary: a stuck
+					// disk or process must not trap the app, and the final
+					// snapshot is best-effort at this point.
+					log.Println("session stats: producer still stopping at quit budget")
+					timedOut = true
+				}
+				if timedOut {
+					break
+				}
 			}
+			if timedOut {
+				break
+			}
+			// A window closed during the drain may have registered a last
+			// draft flush after the initial snapshot; wait for those too,
+			// within the same budget.
+			waits = c.takePendingDraftWaits()
 		}
-	snapshot:
 		// Only after every producer is gone are the counters final. Close
 		// Store afterwards, so the last accepted stats are actually written.
 		for _, chat := range drain.chats {
@@ -246,6 +276,204 @@ func (c *Coordinator) beginQuit(e interface{ PreventDefault() }, quit func()) {
 		c.mu.Unlock()
 		quit()
 	}()
+}
+
+// maxRecordedDraftHandoffs bounds how many completed handoff records are kept
+// keyed by completion channel.
+const maxRecordedDraftHandoffs = 64
+
+// draftTail returns the latest in-flight draft operation touching path, if any.
+func (c *Coordinator) draftTail(path string) <-chan struct{} {
+	if c == nil || path == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.draftTails[path]
+}
+
+// registerDraftOp records a detached draft flush/move on every path it touches
+// and returns the unique predecessor channels it must wait for before touching
+// disk. Paths are updated atomically under c.mu, forming a strict DAG so moves
+// involving source and target can never deadlock.
+func (c *Coordinator) registerDraftOp(done <-chan struct{}, paths ...string) []<-chan struct{} {
+	if c == nil || done == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pendingDrafts == nil {
+		c.pendingDrafts = map[<-chan struct{}]struct{}{}
+	}
+	c.pendingDrafts[done] = struct{}{}
+	if c.draftTails == nil {
+		c.draftTails = map[string]<-chan struct{}{}
+	}
+	var deps []<-chan struct{}
+	seenPaths := make(map[string]struct{}, len(paths))
+	seenDeps := make(map[<-chan struct{}]struct{}, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if _, dup := seenPaths[p]; dup {
+			continue
+		}
+		seenPaths[p] = struct{}{}
+		if prev := c.draftTails[p]; prev != nil && prev != done {
+			if _, dup := seenDeps[prev]; !dup {
+				seenDeps[prev] = struct{}{}
+				deps = append(deps, prev)
+			}
+		}
+		c.draftTails[p] = done
+	}
+	return deps
+}
+
+// completeDraftOp publishes the handoff outcome, marks any unmoved fallback
+// file as protected, and unregisters done only for paths where done is still
+// the tail.
+func (c *Coordinator) completeDraftOp(done <-chan struct{}, handoff draftHandoff, paths ...string) {
+	if c == nil || done == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.pendingDrafts, done)
+	if c.draftHandoffs == nil {
+		c.draftHandoffs = map[<-chan struct{}]draftHandoff{}
+	}
+	c.draftHandoffs[done] = handoff
+	c.draftHandoffOrder = append(c.draftHandoffOrder, done)
+	if len(c.draftHandoffOrder) > maxRecordedDraftHandoffs {
+		evict := c.draftHandoffOrder[0]
+		c.draftHandoffOrder = c.draftHandoffOrder[1:]
+		delete(c.draftHandoffs, evict)
+	}
+	if handoff.sourcePath != "" {
+		if c.lastDraftHandoffs == nil {
+			c.lastDraftHandoffs = map[string]draftHandoff{}
+		}
+		c.lastDraftHandoffs[handoff.sourcePath] = handoff
+	}
+	if !handoff.ok && handoff.recoveryPath != "" && handoff.recoveryPath == handoff.sourcePath {
+		if c.protectedDrafts == nil {
+			c.protectedDrafts = map[string]draftHandoff{}
+		}
+		c.protectedDrafts[handoff.sourcePath] = handoff
+	}
+	for _, p := range paths {
+		if p != "" && c.draftTails[p] == done {
+			delete(c.draftTails, p)
+		}
+	}
+}
+
+func (c *Coordinator) isDraftProtected(path string) (draftHandoff, bool) {
+	if c == nil || path == "" {
+		return draftHandoff{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, ok := c.protectedDrafts[path]
+	return h, ok
+}
+
+func (c *Coordinator) clearDraftProtection(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.protectedDrafts, path)
+}
+
+func (c *Coordinator) updateProtectedRecovery(sourcePath, backupPath string) {
+	if c == nil || sourcePath == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, ok := c.protectedDrafts[sourcePath]
+	if !ok {
+		return
+	}
+	delete(c.protectedDrafts, sourcePath)
+	if backupPath == "" {
+		return
+	}
+	h.recoveryPath = backupPath
+	if c.lastDraftHandoffs == nil {
+		c.lastDraftHandoffs = map[string]draftHandoff{}
+	}
+	c.lastDraftHandoffs[sourcePath] = h
+	for done, rec := range c.draftHandoffs {
+		if !rec.ok && rec.sourcePath == sourcePath && rec.recoveryPath == sourcePath {
+			rec.recoveryPath = backupPath
+			c.draftHandoffs[done] = rec
+		}
+	}
+}
+
+func (c *Coordinator) draftHandoffFor(done <-chan struct{}) (draftHandoff, bool) {
+	if c == nil || done == nil {
+		return draftHandoff{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, ok := c.draftHandoffs[done]
+	return h, ok
+}
+
+func (c *Coordinator) lastDraftHandoff(path string) (draftHandoff, bool) {
+	if c == nil || path == "" {
+		return draftHandoff{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, ok := c.lastDraftHandoffs[path]
+	return h, ok
+}
+
+// trackDraftFlush takes over a detached draft flush so a later quit waits
+// for it even if its window has already been removed. The watcher only
+// deregisters the channel on completion, so a finished flush is never held.
+func (c *Coordinator) trackDraftFlush(done <-chan struct{}) {
+	if c == nil || done == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.pendingDrafts == nil {
+		c.pendingDrafts = map[<-chan struct{}]struct{}{}
+	}
+	c.pendingDrafts[done] = struct{}{}
+	c.mu.Unlock()
+	go func() {
+		<-done
+		c.mu.Lock()
+		delete(c.pendingDrafts, done)
+		c.mu.Unlock()
+	}()
+}
+
+// takePendingDraftWaits removes every tracked draft flush and returns their
+// completion channels for the quit drain to wait on.
+func (c *Coordinator) takePendingDraftWaits() []<-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.pendingDrafts) == 0 {
+		return nil
+	}
+	waits := make([]<-chan struct{}, 0, len(c.pendingDrafts))
+	for done := range c.pendingDrafts {
+		waits = append(waits, done)
+	}
+	c.pendingDrafts = nil
+	return waits
 }
 
 // flushBudget is how long the drain may take: stopping producers, waiting for
@@ -292,6 +520,8 @@ func (c *Coordinator) stopStatsProducers() statsDrain {
 			drain.wait = append(drain.wait, chat.producers.stop())
 		}
 	}
+	// Draft flushes detached from already-closed windows are waited for too.
+	drain.wait = append(drain.wait, c.takePendingDraftWaits()...)
 	return drain
 }
 
