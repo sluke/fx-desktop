@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fx-desktop/internal/workspace"
@@ -24,6 +25,7 @@ type GitInfo struct {
 	// Recreated names paths that are deleted in the index and exist again
 	// in the work tree. Those paths need a diff against their base entry.
 	Recreated   map[string]bool
+	Untracked   map[string]bool
 	RenamedFrom map[string]string
 	// Modified is each changed path's last write time, and LastCommit is when
 	// git last recorded a commit. Together they are the reviewed watermark
@@ -146,6 +148,36 @@ func gitDiffBase(ctx context.Context, root string) (string, error) {
 	return line, nil
 }
 
+// gitDiffBaseAndCommit reads HEAD's commit object id and commit timestamp in
+// one git call, falling back to gitDiffBase (empty tree) when HEAD is unborn.
+func gitDiffBaseAndCommit(ctx context.Context, root string) (string, time.Time, error) {
+	if err := ctx.Err(); err != nil {
+		return "", time.Time{}, err
+	}
+	cmd := exec.CommandContext(ctx, "git", "log", "-1", "--format=%H%n%ct", "HEAD")
+	cmd.Dir = root
+	if out, err := finishGit(ctx, cmd); err == nil {
+		s := strings.TrimSpace(string(out))
+		if hash, ts, ok := strings.Cut(s, "\n"); ok {
+			hash = strings.TrimSpace(hash)
+			if hash != "" {
+				var commitTime time.Time
+				if secs, err := strconv.ParseInt(strings.TrimSpace(ts), 10, 64); err == nil && secs > 0 {
+					commitTime = time.Unix(secs, 0)
+				}
+				return hash, commitTime, nil
+			}
+		}
+	} else if ctx.Err() != nil {
+		return "", time.Time{}, ctx.Err()
+	}
+	base, err := gitDiffBase(ctx, root)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return base, time.Time{}, nil
+}
+
 // gitInfo runs git status and git diff in dir. The error is errNoRepo when
 // dir is not inside a work tree — a fact about the workspace, not a failure —
 // and the underlying failure when git exists but the tree could not be read.
@@ -167,16 +199,30 @@ func gitInfoWithin(ctx context.Context, dir string, statusBudget, countsBudget i
 		return nil, rootErr
 	}
 
-	base, err := gitDiffBase(ctx, root)
+	base, lastCommit, err := gitDiffBaseAndCommit(ctx, root)
 	if err != nil {
 		return nil, err
 	}
-	info := &GitInfo{Base: base, RepoRoot: root, totals: &workspace.ChangeTotals{}}
+	info := &GitInfo{Base: base, RepoRoot: root, LastCommit: lastCommit, totals: &workspace.ChangeTotals{}}
 	// -z makes git emit each path as bytes instead of C-quoting it, and
 	// separates the two paths of a rename with its own NUL. Quoted output
 	// would name a file that does not exist (" leading", "quote\"x") and a
 	// rename would read as one string with " -> " in the middle.
-	status := gitCommandOutput(ctx, root, statusBudget, "status", "--porcelain=v1", "-z", "-b", "--untracked-files=all")
+	var (
+		status     gitCommandResult
+		numstatRes gitCommandResult
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		status = gitCommandOutput(ctx, root, statusBudget, "status", "--porcelain=v1", "-z", "-b", "--untracked-files=all")
+	}()
+	go func() {
+		defer wg.Done()
+		numstatRes = gitCommandOutput(ctx, root, countsBudget, "diff", "--numstat", "-z", base)
+	}()
+	wg.Wait()
 	if status.err != nil {
 		if !inGitTree(dir) {
 			return nil, errNoRepo
@@ -184,14 +230,13 @@ func gitInfoWithin(ctx context.Context, dir string, statusBudget, countsBudget i
 		return nil, status.err
 	}
 	out := completeNULRecords(status.data, status.truncated)
-	adds, dels, numstatRenames, countsCut, countsErr := parseGitNumstatDetailed(gitCommandOutput(ctx, root, countsBudget, "diff", "--numstat", "-z", base))
+	adds, dels, numstatRenames, countsCut, countsErr := parseGitNumstatDetailed(numstatRes)
 	// The recreated-paths reread below reuses countsCut/countsErr for its own
 	// diff, so capture this numstat read's reliability before it is replaced.
 	numstatUnreliable := countsCut || countsErr != nil
 	info.ListTruncated = status.truncated
 	info.CountsTruncated = countsCut
 	info.CountsUnknown = countsErr != nil
-	info.LastCommit = gitLastCommit(ctx, root, base)
 	info.Modified = map[string]time.Time{}
 
 	type pathStatus struct {
@@ -286,6 +331,10 @@ func gitInfoWithin(ctx context.Context, dir string, statusBudget, countsBudget i
 			change.Kind, change.Adds, change.Dels = "M", recreatedAdds[path], recreatedDels[path]
 		case state.xy == "" && state.untracked:
 			change.Kind, change.Adds, change.Dels = "A", 0, 0
+			if info.Untracked == nil {
+				info.Untracked = map[string]bool{}
+			}
+			info.Untracked[path] = true
 		}
 		info.Changes = append(info.Changes, change)
 		info.totals.Adds += change.Adds
@@ -372,9 +421,13 @@ func gitFileDiffFrom(ctx context.Context, dir, path string, target changeStamp) 
 
 	var untracked bool
 	if !target.recreated {
-		untracked, err = gitIsUntracked(ctx, root, path)
-		if err != nil {
-			return nil, 0, false, err
+		if target.listed {
+			untracked = target.untracked
+		} else {
+			untracked, err = gitIsUntracked(ctx, root, path)
+			if err != nil {
+				return nil, 0, false, err
+			}
 		}
 	}
 	if target.recreated || (untracked && !target.listed) {

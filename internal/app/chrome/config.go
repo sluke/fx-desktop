@@ -140,6 +140,56 @@ func configPanelDynamicKey(h ConversationHost, state *ConversationState) string 
 	return b.String()
 }
 
+// configPanelFingerprint is the zero-allocation fingerprint used by DynamicOn
+// for configuration overlays, covering the same fields as configPanelDynamicKey.
+func configPanelFingerprint(h ConversationHost, state *ConversationState) uint64 {
+	if state == nil || (!state.AdvancedOpen && !state.ConfigListOpen && state.ConfigOpen == "") {
+		return 0
+	}
+	hash := fnvInit()
+	hash = fnvBool(hash, state.AdvancedOpen)
+	hash = fnvBool(hash, state.ConfigListOpen)
+	hash = fnvStr(hash, state.ConfigOpen)
+	if state.AdvancedOpen {
+		hash = fnvBool(hash, h.Ready)
+		hash = fnvBool(hash, h.ConfigChanging)
+		hash = fnvStr(hash, h.AdvancedProblem)
+		hash = fnvStr(hash, h.Effort)
+		hash = fnvBool(hash, h.Fast)
+		hash = fnvBool(hash, h.Ultra)
+		hash = fnvBool(hash, h.SetAdvanced != nil)
+		return hash
+	}
+	if !state.ConfigListOpen {
+		if option, ok := findConfig(h.Configs, state.ConfigOpen); ok {
+			hash = fnvConfigOption(hash, option)
+		} else {
+			for _, o := range h.Configs {
+				hash = fnvConfigOption(hash, o)
+			}
+		}
+	} else {
+		for _, o := range h.Configs {
+			hash = fnvConfigOption(hash, o)
+		}
+	}
+	hash = fnvBool(hash, h.Ready)
+	hash = fnvBool(hash, h.ConfigChanging)
+	return hash
+}
+
+func fnvConfigOption(hash uint64, o ConfigOption) uint64 {
+	hash = fnvStr(hash, o.ID)
+	hash = fnvStr(hash, o.Name)
+	hash = fnvStr(hash, o.CurrentValue)
+	hash = fnvInt(hash, len(o.Options))
+	for _, choice := range o.Options {
+		hash = fnvStr(hash, choice.Value)
+		hash = fnvStr(hash, choice.Name)
+	}
+	return hash
+}
+
 func configOpenKey(state *ConversationState) string {
 	switch {
 	case state.AdvancedOpen:
@@ -404,62 +454,70 @@ func configDropdown(state *ConversationState, host func() ConversationHost, p Pa
 					ui.TextInput(query).Placeholder("Filter…").Style(style.FontSize(TypeInput), style.BorderWidth(0), style.Background(p.Surface), style.Width(style.Fill))
 				})
 			})
-			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(200)).Children(func() {
-				ui.DynamicOn(func() string {
-					if _, ok := findConfig(host().Configs, state.ConfigOpen); !ok {
-						return query.Get()
+			type configDropdownKey struct {
+				fp    uint64
+				query string
+			}
+			ui.DynamicOn(func() configDropdownKey {
+				h := host()
+				if _, ok := findConfig(h.Configs, state.ConfigOpen); !ok {
+					return configDropdownKey{query: query.Get()}
+				}
+				return configDropdownKey{fp: configPanelFingerprint(h, state), query: query.Get()}
+			}, func(configDropdownKey) {
+				option, ok := findConfig(host().Configs, state.ConfigOpen)
+				if !ok {
+					return
+				}
+				h := host()
+				q := strings.ToLower(strings.TrimSpace(query.Peek()))
+				optLabel := configLabel(option)
+				type dropdownChoice struct {
+					idx    int
+					choice ConfigChoice
+					text   string
+				}
+				matched := make([]dropdownChoice, 0, len(option.Options))
+				for i, choice := range option.Options {
+					text := choice.Value
+					if strings.TrimSpace(choice.Name) != "" {
+						text = choice.Name
 					}
-					return configPanelDynamicKey(host(), state) + "\x1e" + query.Get()
-				}, func(string) {
-					option, ok := findConfig(host().Configs, state.ConfigOpen)
-					if !ok {
-						return
+					if q != "" && !strings.Contains(strings.ToLower(text), q) && !strings.Contains(strings.ToLower(choice.Value), q) {
+						continue
 					}
-					h := host()
-					q := strings.ToLower(strings.TrimSpace(query.Peek()))
-					shown := 0
-					optLabel := configLabel(option)
-
-					for _, choice := range option.Options {
-						choice := choice
-						text := choice.Value
-						if strings.TrimSpace(choice.Name) != "" {
-							text = choice.Name
-						}
-						if q != "" && !strings.Contains(strings.ToLower(text+" "+choice.Value), q) {
-							continue
-						}
-						shown++
-						active := choice.Value == option.CurrentValue
-						ui.ButtonBase().Label(fmt.Sprintf("Select %s: %s", optLabel, text)).
-							Style(style.Width(style.Fill), style.Padding(Space3, Space5), style.Align(style.Center), style.Gap(Space4)).
-							Disabled(!h.Ready || h.ConfigChanging || h.SetConfig == nil).
-							OnClick(func() {
-								closeConfig(state)
-								latest := host()
-								if !active && latest.SetConfig != nil {
-									latest.SetConfig(option.ID, choice.Value)
-								}
-							}).
-							Children(func() {
-
-								ui.Text(text).Style(style.FontSize(TypeInput), style.TextColor(p.Ink), style.SingleLine(true))
-								if choice.Name != choice.Value && choice.Name != "" {
-
-									ui.Text(choice.Value).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
-								}
-								ui.Box().Style(style.Grow(1))
-								if active {
-
-									mono(ui.Text("current")).Style(style.FontSize(TypeBadge), style.TextColor(p.Accent))
-								}
-							})
-					}
-					if shown == 0 {
-
-						ui.Text("No matching value").Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted), style.Padding(Space6, Space5))
-					}
-				})
+					matched = append(matched, dropdownChoice{idx: i, choice: choice, text: text})
+				}
+				if len(matched) == 0 {
+					ui.Text("No matching value").Style(style.FontSize(TypeInput), style.TextColor(p.InkMuted), style.Padding(Space6, Space5))
+					return
+				}
+				disabled := !h.Ready || h.ConfigChanging || h.SetConfig == nil
+				ui.List(func() []dropdownChoice { return matched }, func(dc dropdownChoice) int { return dc.idx }, func(dc dropdownChoice, _ ui.ListRow) {
+					choice := dc.choice
+					text := dc.text
+					active := choice.Value == option.CurrentValue
+					ui.ButtonBase().Label(fmt.Sprintf("Select %s: %s", optLabel, text)).
+						Style(style.Width(style.Fill), style.Padding(Space3, Space5), style.Align(style.Center), style.Gap(Space4)).
+						Disabled(disabled).
+						OnClick(func() {
+							closeConfig(state)
+							latest := host()
+							if !active && latest.SetConfig != nil {
+								latest.SetConfig(option.ID, choice.Value)
+							}
+						}).
+						Children(func() {
+							ui.Text(text).Style(style.FontSize(TypeInput), style.TextColor(p.Ink), style.SingleLine(true))
+							if choice.Name != choice.Value && choice.Name != "" {
+								ui.Text(choice.Value).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+							}
+							ui.Box().Style(style.Grow(1))
+							if active {
+								mono(ui.Text("current")).Style(style.FontSize(TypeBadge), style.TextColor(p.Accent))
+							}
+						})
+				}).Style(style.Width(style.Fill), style.MaxHeight(200)).Label(optLabel + " options")
 			})
 		})
 }

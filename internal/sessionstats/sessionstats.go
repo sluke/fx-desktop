@@ -23,6 +23,11 @@ var ErrClosed = errors.New("session stats store closed")
 // would otherwise grow with every conversation ever opened.
 const maxEntries = 200
 
+// persistDebounce coalesces rapid bursts of usage updates (for example,
+// usage_update followed immediately by turn completion) into one atomic
+// disk write. Flush and Close bypass the wait immediately.
+const persistDebounce = 150 * time.Millisecond
+
 // Stats is the last known usage of one conversation. Counts are stored as
 // reported; a missing value stays zero so it can never be mistaken for a
 // measurement the provider did not make.
@@ -64,6 +69,7 @@ type Store struct {
 	persistGen   uint64
 	committedGen uint64
 	failedGen    uint64
+	flushWanted  uint64
 	lastErr      error
 	// persist overrides the disk write in tests.
 	persist func(path string, data map[string]Stats) error
@@ -144,6 +150,13 @@ func (s *Store) Put(id string, st Stats) error {
 	if s.closed {
 		return ErrClosed
 	}
+	if prev, ok := s.data[id]; ok &&
+		prev.ContextUsed == st.ContextUsed &&
+		prev.ContextTotal == st.ContextTotal &&
+		prev.InputTokens == st.InputTokens &&
+		prev.OutputTokens == st.OutputTokens {
+		return nil
+	}
 	st.UpdatedMS = time.Now().UnixMilli()
 	s.data[id] = st
 	s.pruneLocked()
@@ -215,21 +228,48 @@ func (s *Store) persistLoop() {
 			return
 		}
 		need := target > s.committedGen && s.failedGen < target
-		var snap map[string]Stats
-		var path string
-		write := s.persist
-		if need {
-			snap = make(map[string]Stats, len(s.data))
-			for id, st := range s.data {
-				snap[id] = st
-			}
-			path = s.path
-		}
-		s.mu.Unlock()
 		if !need {
+			s.mu.Unlock()
 			<-s.wake
 			continue
 		}
+		if s.flushWanted < target && !s.closed && !s.stop {
+			s.mu.Unlock()
+			timer := time.NewTimer(persistDebounce)
+		waitLoop:
+			for {
+				select {
+				case <-timer.C:
+					break waitLoop
+				case <-s.wake:
+					s.mu.Lock()
+					urgent := s.flushWanted >= s.persistGen || s.closed || s.stop
+					s.mu.Unlock()
+					if urgent {
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						break waitLoop
+					}
+				}
+			}
+			s.mu.Lock()
+			target = s.persistGen
+			if target <= s.committedGen || s.failedGen >= target {
+				s.mu.Unlock()
+				continue
+			}
+		}
+		snap := make(map[string]Stats, len(s.data))
+		for id, st := range s.data {
+			snap[id] = st
+		}
+		path := s.path
+		write := s.persist
+		s.mu.Unlock()
 		if write == nil {
 			write = saveSnapshot
 		}
@@ -274,6 +314,9 @@ func (s *Store) FlushContext(ctx context.Context) error {
 	}
 	s.ensureWorkerLocked()
 	target := s.persistGen
+	if target > s.flushWanted {
+		s.flushWanted = target
+	}
 	s.signalLocked()
 	s.mu.Unlock()
 	return s.waitGen(ctx, target)
@@ -395,6 +438,22 @@ func (s *Store) Len() int {
 
 func (s *Store) pruneLocked() {
 	if len(s.data) <= maxEntries {
+		return
+	}
+	if len(s.data) == maxEntries+1 {
+		var oldestID string
+		var oldestMS int64
+		first := true
+		for id, st := range s.data {
+			if first || st.UpdatedMS < oldestMS || (st.UpdatedMS == oldestMS && id < oldestID) {
+				oldestID = id
+				oldestMS = st.UpdatedMS
+				first = false
+			}
+		}
+		if !first {
+			delete(s.data, oldestID)
+		}
 		return
 	}
 	type entry struct {

@@ -1,9 +1,6 @@
 package chrome
 
 import (
-	"fmt"
-	"strings"
-
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -78,9 +75,9 @@ func consoleDrawerFrom(read func() Host, colors func() Palette, sh *ShellState) 
 			return s.Of(s.NoShrink(true), s.Height(consoleHeight))
 		}),
 	).Children(func() {
-		ui.DynamicOn(func() string {
+		ui.DynamicOn(func() consoleTabsKey {
 			return consoleTabsDynamicKey(read(), sh, colors())
-		}, func(string) {
+		}, func(consoleTabsKey) {
 			consoleTabs(read(), sh, colors())
 		})
 		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Background(func() s.Color { return colors().TermBG })).Children(func() {
@@ -105,17 +102,40 @@ func consoleDrawerFrom(read func() Host, colors func() Palette, sh *ShellState) 
 	})
 }
 
-func consoleTabsDynamicKey(h Host, sh *ShellState, p Palette) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%d:%t:%t:%t:%t:%t:%d:%d:%d|",
-		sh.ConsoleRun, sh.ConsoleExpanded,
-		h.Actions.OpenConsoleShell != nil, h.Actions.ToggleConsole != nil,
-		h.Actions.SelectConsole != nil, h.Actions.CloseConsoleRun != nil,
-		p.Surface.R, p.Surface.G, p.Surface.B)
+type consoleTabsKey struct {
+	run          uint64
+	expanded     bool
+	openShell    bool
+	toggle       bool
+	selectRun    bool
+	closeRun     bool
+	surfaceR     uint8
+	surfaceG     uint8
+	surfaceB     uint8
+	runsHash     uint64
+}
+
+func consoleTabsDynamicKey(h Host, sh *ShellState, p Palette) consoleTabsKey {
+	hash := fnvInit()
 	for _, run := range h.Console.Runs {
-		fmt.Fprintf(&b, "%d\x1e%s\x1e%s\x1e%t\x1e%d\x1f", run.ID, run.Title, run.Command, run.Exited, run.Exit)
+		hash = fnvUint64(hash, run.ID)
+		hash = fnvStr(hash, run.Title)
+		hash = fnvStr(hash, run.Command)
+		hash = fnvBool(hash, run.Exited)
+		hash = fnvInt(hash, run.Exit)
 	}
-	return b.String()
+	return consoleTabsKey{
+		run:       sh.ConsoleRun,
+		expanded:  sh.ConsoleExpanded,
+		openShell: h.Actions.OpenConsoleShell != nil,
+		toggle:    h.Actions.ToggleConsole != nil,
+		selectRun: h.Actions.SelectConsole != nil,
+		closeRun:  h.Actions.CloseConsoleRun != nil,
+		surfaceR:  p.Surface.R,
+		surfaceG:  p.Surface.G,
+		surfaceB:  p.Surface.B,
+		runsHash:  hash,
+	}
 }
 
 func consoleTabs(h Host, sh *ShellState, p Palette) {

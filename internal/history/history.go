@@ -60,8 +60,13 @@ type Result struct {
 	cursors map[string]bool
 }
 
-// pageSize is how many source rows one request asks for.
+// pageSize is how many source rows one unfiltered request asks for.
 const pageSize = 20
+
+// searchPageSize is how many source rows one filtered search request asks for.
+// Asking for larger pages reduces the number of sequential fx subprocess spawns
+// needed to find matching sessions.
+const searchPageSize = 100
 
 // maxEntries is how many matches one batch returns.
 const maxEntries = 20
@@ -71,17 +76,19 @@ const maxEntries = 20
 // retry continues instead of starting over.
 func ReadBatch(ctx context.Context, read Reader, request Request) Result {
 	r := Result{Request: request}
-	r.seen = make(map[string]bool, pageSize)
-	r.cursors = make(map[string]bool)
-	queue := slices.Clone(request.Pending)
-	r.Pending = nil
+	limit := pageSize
 	budget := 1
 	query := strings.ToLower(request.Query)
 	if query != "" {
 		budget = 10
+		limit = searchPageSize
 	}
+	r.seen = make(map[string]bool, limit)
+	r.cursors = make(map[string]bool)
+	queue := slices.Clone(request.Pending)
+	r.Pending = nil
 	for n := 0; n < budget && len(queue) < maxEntries && !r.Exhausted; n++ {
-		page, err := read(ctx, request.All, pageSize, r.Cursor)
+		page, err := read(ctx, request.All, limit, r.Cursor)
 		if err != nil {
 			r.Problem = err.Error()
 			break

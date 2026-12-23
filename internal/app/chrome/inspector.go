@@ -16,7 +16,7 @@ func inspectorPanel(host func() Host, sh *ShellState, p Palette) {
 				fileBrowserPanel(host, p)
 			})
 		})
-		ui.DynamicOn(func() string { return agentContextDynamicKey(host().Agent) }, func(string) {
+		ui.DynamicOn(func() agentContextKey { return agentContextDynamicKey(host().Agent) }, func(agentContextKey) {
 			contextSection(host(), p)
 		})
 	})

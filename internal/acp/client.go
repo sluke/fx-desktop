@@ -287,17 +287,73 @@ func StartWithGlobals(ctx context.Context, executable, dir string, globals, args
 // still read. It is the inherited-pipe bound WaitDelay used to promise.
 const outputDrain = 100 * time.Millisecond
 
+const maxACPFrameBytes = 8 * 1024 * 1024
+
+// readLine reads one newline-delimited ACP frame capped at maxACPFrameBytes.
+// Unlike bufio.Scanner with an 8 MiB max token size, an occasional large frame
+// allocates a temporary buffer that is immediately eligible for GC rather than
+// pinning an 8 MiB buffer for the lifetime of the connection.
+func readACPLine(br *bufio.Reader) ([]byte, error) {
+	frag, err := br.ReadSlice('\n')
+	if err == nil {
+		if len(frag) > 0 && frag[len(frag)-1] == '\n' {
+			frag = frag[:len(frag)-1]
+		}
+		if len(frag) > 0 && frag[len(frag)-1] == '\r' {
+			frag = frag[:len(frag)-1]
+		}
+		return frag, nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if errors.Is(err, io.EOF) && len(frag) > 0 {
+			if frag[len(frag)-1] == '\r' {
+				frag = frag[:len(frag)-1]
+			}
+			return frag, nil
+		}
+		return nil, err
+	}
+	buf := make([]byte, 0, len(frag)*2)
+	buf = append(buf, frag...)
+	for errors.Is(err, bufio.ErrBufferFull) {
+		frag, err = br.ReadSlice('\n')
+		if len(buf)+len(frag) > maxACPFrameBytes+2 {
+			return nil, bufio.ErrTooLong
+		}
+		buf = append(buf, frag...)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(buf) > 0 && buf[len(buf)-1] == '\n' {
+		buf = buf[:len(buf)-1]
+	}
+	if len(buf) > 0 && buf[len(buf)-1] == '\r' {
+		buf = buf[:len(buf)-1]
+	}
+	if len(buf) > maxACPFrameBytes {
+		return nil, bufio.ErrTooLong
+	}
+	return buf, nil
+}
+
 // read decodes frames until the stream ends. It reports why it stopped; the
 // caller decides what that means for the connection.
 func (c *Client) read(r io.Reader) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 8192), 8*1024*1024)
-	for scanner.Scan() {
-		if len(scanner.Bytes()) == 0 {
+	br := bufio.NewReaderSize(r, 8192)
+	for {
+		line, err := readACPLine(br)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if len(line) == 0 {
 			continue
 		}
 		var p Packet
-		if err := json.Unmarshal(scanner.Bytes(), &p); err != nil || p.JSONRPC != "2.0" {
+		if err := json.Unmarshal(line, &p); err != nil || p.JSONRPC != "2.0" {
 			return errors.New("fx sent an invalid ACP frame")
 		}
 		if p.Method != "" {
@@ -328,7 +384,6 @@ func (c *Client) read(r io.Reader) error {
 		}
 		c.mu.Unlock()
 	}
-	return scanner.Err()
 }
 
 // finish marks the protocol connection closed. It is idempotent and never

@@ -476,9 +476,29 @@ func readOpenedRegular(f *os.File, name string, limit, maxFileSize int64) (data 
 	if maxFileSize > 0 && opened.Size() > maxFileSize {
 		return nil, true, false, name + " is larger than fx accepts"
 	}
-	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, true, false, "could not read " + name
+	wantCap := int(limit) + 1
+	if sz := int(opened.Size()); sz >= 0 && sz+1 < wantCap {
+		wantCap = sz + 1
+	}
+	buf := make([]byte, 0, wantCap)
+	r := io.LimitReader(f, limit+1)
+	for {
+		if len(buf) == cap(buf) {
+			if int64(len(buf)) > limit {
+				break
+			}
+			grown := make([]byte, len(buf), min(cap(buf)*2+64, int(limit)+1))
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, true, false, "could not read " + name
+		}
 	}
 	if int64(len(buf)) > limit {
 		return buf[:limit], true, true, ""

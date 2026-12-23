@@ -833,34 +833,28 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 							}
 							ui.DynamicOn(filter.Get, func(value string) {
 								query := strings.ToLower(strings.TrimSpace(value))
-								shown := 0
-								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(280)).Children(func() {
-									ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
-										for _, model := range state.Models {
-											if query != "" && !strings.Contains(strings.ToLower(model.ID), query) && !strings.Contains(strings.ToLower(model.Source), query) {
-												continue
-											}
-											shown++
-											model := model
-											ui.ButtonBase().Style(style.Width(style.Fill), style.Padding(Space2, Space3), style.Radius(RadiusChip)).Label("Use model " + model.ID).OnClick(func() {
-												state.Model = model.ID
-												selectPage("Launch")
-											}).Children(func() {
-
-												ui.Text(model.ID).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(p.Ink), style.SingleLine(true))
-												ui.Box().Style(style.Grow(1))
-
-												ui.Text(model.Source).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
-											})
-										}
-										if shown == 0 {
-
-											ui.Text("No models match the filter.").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
-										}
-									})
-								})
-
-								ui.Textf("%d shown", shown).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+								matched := make([]ModelInfo, 0, len(state.Models))
+								for _, model := range state.Models {
+									if query != "" && !strings.Contains(strings.ToLower(model.ID), query) && !strings.Contains(strings.ToLower(model.Source), query) {
+										continue
+									}
+									matched = append(matched, model)
+								}
+								if len(matched) == 0 {
+									ui.Text("No models match the filter.").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
+								} else {
+									ui.List(func() []ModelInfo { return matched }, func(m ModelInfo) string { return m.ID + "\x00" + m.Source }, func(model ModelInfo, _ ui.ListRow) {
+										ui.ButtonBase().Style(style.Width(style.Fill), style.Padding(Space2, Space3), style.Radius(RadiusChip)).Label("Use model " + model.ID).OnClick(func() {
+											state.Model = model.ID
+											selectPage("Launch")
+										}).Children(func() {
+											ui.Text(model.ID).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(p.Ink), style.SingleLine(true))
+											ui.Box().Style(style.Grow(1))
+											ui.Text(model.Source).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+										})
+									}).Style(style.Width(style.Fill), style.MaxHeight(280), style.Gap(Space1)).Label("Available models")
+								}
+								ui.Textf("%d shown", len(matched)).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
 							})
 						case "Launch":
 							badge("Applies to new sessions")
@@ -1149,43 +1143,40 @@ func managementDialog(state *ManagementState, h ManagementHost, p Palette, onClo
 								statusLine(state.SkillProblem)
 							}
 							ui.DynamicOn(skillFilter.Get, func(value string) {
-								query := strings.ToLower(strings.TrimSpace(value))
-								shown := 0
-								ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(280)).Children(func() {
-									ui.Column().Style(style.Width(style.Fill), style.Gap(Space3)).Children(func() {
-										for _, skill := range state.Skills {
-											if !skillMatches(skill, query) {
-												continue
-											}
-											shown++
-											skill := skill
-
-											ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
-												ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
-
-													ui.Text(skill.Name).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
-
-													ui.Text(skill.Source).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
-													ui.Button("Open").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(h.OpenPath == nil).OnClick(func() {
-														if h.OpenPath != nil {
-															h.OpenPath(skill.Path)
-														}
-													})
+								terms := strings.Fields(strings.ToLower(strings.TrimSpace(value)))
+								type indexedSkill struct {
+									idx   int
+									skill SkillInfo
+								}
+								matched := make([]indexedSkill, 0, len(state.Skills))
+								for i, skill := range state.Skills {
+									if !skillMatchesTerms(skill, terms) {
+										continue
+									}
+									matched = append(matched, indexedSkill{idx: i, skill: skill})
+								}
+								if len(matched) == 0 {
+									ui.Text("No skills match the filter.").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
+								} else {
+									ui.List(func() []indexedSkill { return matched }, func(s indexedSkill) int { return s.idx }, func(item indexedSkill, _ ui.ListRow) {
+										skill := item.skill
+										ui.Column().Style(style.Width(style.Fill), style.Gap(Space1), style.Padding(Space3, Space4), style.Radius(RadiusChip), style.Background(p.Sunken)).Children(func() {
+											ui.Row().Style(style.Width(style.Fill), style.Gap(Space3), style.Align(style.Center)).Children(func() {
+												ui.Text(skill.Name).Style(style.FontSize(TypeControl), style.TextColor(p.Ink), style.Grow(1), style.MinWidth(0), style.SingleLine(true))
+												ui.Text(skill.Source).Style(style.Font(MonoFont), style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
+												ui.Button("Open").Style(style.FontSize(TypeControl), style.Padding(InlinePadY, InlinePadX)).Disabled(h.OpenPath == nil).OnClick(func() {
+													if h.OpenPath != nil {
+														h.OpenPath(skill.Path)
+													}
 												})
-												if skill.Description != "" {
-
-													ui.Text(skill.Description).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
-												}
 											})
-										}
-										if shown == 0 {
-
-											ui.Text("No skills match the filter.").Style(style.FontSize(TypeControl), style.TextColor(p.InkMuted))
-										}
-									})
-								})
-
-								ui.Textf("%d shown", shown).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+											if skill.Description != "" {
+												ui.Text(skill.Description).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+											}
+										})
+									}).Style(style.Width(style.Fill), style.MaxHeight(280), style.Gap(Space3)).Label("Available skills")
+								}
+								ui.Textf("%d shown", len(matched)).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
 							})
 						case "Slack":
 							ui.Row().Style(style.Gap(Space4)).Children(func() {
@@ -1293,9 +1284,17 @@ func skillMatches(skill SkillInfo, query string) bool {
 	if query == "" {
 		return true
 	}
-	haystack := strings.ToLower(skill.Name + " " + skill.Description)
-	for _, word := range strings.Fields(strings.ToLower(query)) {
-		if !strings.Contains(haystack, word) {
+	return skillMatchesTerms(skill, strings.Fields(strings.ToLower(query)))
+}
+
+func skillMatchesTerms(skill SkillInfo, terms []string) bool {
+	if len(terms) == 0 {
+		return true
+	}
+	name := strings.ToLower(skill.Name)
+	desc := strings.ToLower(skill.Description)
+	for _, word := range terms {
+		if !strings.Contains(name, word) && !strings.Contains(desc, word) {
 			return false
 		}
 	}

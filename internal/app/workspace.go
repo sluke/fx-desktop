@@ -211,6 +211,7 @@ type changeStamp struct {
 	repoRoot    string
 	renamedFrom string
 	recreated   bool
+	untracked   bool
 	listed      bool
 	kind        string
 	adds, dels  int
@@ -226,7 +227,8 @@ func stampFor(git *GitInfo, path string) changeStamp {
 		if change.Path == path {
 			return changeStamp{
 				base: git.Base, repoRoot: git.RepoRoot, renamedFrom: git.RenamedFrom[path], recreated: git.Recreated[path],
-				listed: true, kind: change.Kind, adds: change.Adds, dels: change.Dels, modified: git.Modified[path],
+				untracked: git.Untracked[path],
+				listed:    true, kind: change.Kind, adds: change.Adds, dels: change.Dels, modified: git.Modified[path],
 			}
 		}
 	}

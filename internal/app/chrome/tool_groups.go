@@ -62,10 +62,10 @@ func toolGroup(state *ConversationState, host func() ConversationHost, row trans
 		}
 		text := label
 		if pending > 0 {
-			text += fmt.Sprintf(" · %d pending", pending)
+			text += " · " + itoa(pending) + " pending"
 		}
 		if failed > 0 {
-			text += fmt.Sprintf(" · %d failed", failed)
+			text += " · " + itoa(failed) + " failed"
 		}
 		return text
 	}).Label(label).Style(style.FontSize(TypeControl), style.Width(style.Fill), style.Padding(Space3, Space5), style.TextColor(p.Ink)).OnClick(func() { open.Set(!open.Peek()) })

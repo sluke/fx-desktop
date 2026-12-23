@@ -3,7 +3,6 @@ package chrome
 import (
 	"fmt"
 	"path/filepath"
-	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -48,10 +47,13 @@ func filesPanelDynamicKey(h Host) string {
 		d.Revision, d.ByModified, d.Root, d.Loading, d.Problem)
 }
 
-func agentContextDynamicKey(a Agent) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "ctx=%d\x1e%d\x1e%s", a.ContextUsed, a.ContextTotal, a.Tokens)
-	return b.String()
+type agentContextKey struct {
+	used, total int
+	tokens      string
+}
+
+func agentContextDynamicKey(a Agent) agentContextKey {
+	return agentContextKey{used: a.ContextUsed, total: a.ContextTotal, tokens: a.Tokens}
 }
 
 // fileBrowserPanel is the workspace tree. Rows come already flattened and
@@ -102,12 +104,22 @@ func fileBrowserPanel(host func() Host, p Palette) {
 		case "empty":
 			fileBrowserMessage(p, "This folder is empty")
 		default:
-			rows := ui.NewMemoFunc(func() []FileRow { return host().Files.Rows }, func(a, b []FileRow) bool {
-				if len(a) != len(b) {
+			type fileRowsSnap struct {
+				rev  uint64
+				rows []FileRow
+			}
+			rowsSnap := ui.NewMemoFunc(func() fileRowsSnap {
+				d := host().Files
+				return fileRowsSnap{rev: d.Revision, rows: d.Rows}
+			}, func(a, b fileRowsSnap) bool {
+				if a.rev != 0 || b.rev != 0 {
+					return a.rev == b.rev && len(a.rows) == len(b.rows)
+				}
+				if len(a.rows) != len(b.rows) {
 					return false
 				}
-				for i := range a {
-					if a[i] != b[i] {
+				for i := range a.rows {
+					if a.rows[i] != b.rows[i] {
 						return false
 					}
 				}
@@ -115,7 +127,7 @@ func fileBrowserPanel(host func() Host, p Palette) {
 			})
 			// The tree is a virtual list: a folder can hold hundreds of entries
 			// and a deep tree thousands, so only the rows on screen are built.
-			ui.List(rows.Get, func(row FileRow) struct {
+			ui.List(func() []FileRow { return rowsSnap.Get().rows }, func(row FileRow) struct {
 				path string
 				more bool
 			} {

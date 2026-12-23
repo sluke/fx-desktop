@@ -140,100 +140,104 @@ func (c *Coordinator) sessionManagement(s *ProjectWindow) chrome.ManagementHost 
 			})
 		},
 		Resume: func(id, workspace string) {
-			s.dispatch(func() {
-				if c.quitting() {
-					s.shell.Tools.Output = errQuitting.Error()
-					s.invalidate()
-					return
-				}
-				if workspace == "" {
-					workspace = s.project
-				}
-				access, problem := classifyWorkspacePath(workspace)
-				switch access {
-				case workspaceAvailable:
-					if target := c.sessionFor(workspace); target != nil && target.chat != nil && target.chat.status().SessionID == id {
-						s.closeHistory()
-						s.shell.Tools.Open = false
-						if w := target.winSnapshot(); w != nil && !w.IsDestroyed() {
-							w.Show()
-							w.Focus()
-						}
-						s.invalidate()
-						return
-					}
-					if target := c.sessionFor(workspace); target != nil && target.chat != nil && (target.chat.status().Busy || strings.TrimSpace(target.chatUI.Draft) != "" || len(target.chatUI.Attachments) > 0) {
-						result, err := mygo.Dialog.Message(mygo.MessageOptions{Parent: s.winSnapshot(), Type: mygo.MessageQuestion, Title: "Resume saved session", Message: "The target project has an active turn or an unsent draft. Close its current connection and resume this saved session?", Buttons: []string{"Cancel", "Resume"}, DefaultButton: 0, CancelButton: 0})
-						if err != nil || result.Button != 1 {
-							return
-						}
-					}
-					if w := s.winSnapshot(); w == nil || w.IsDestroyed() {
-						return
-					}
-					s.shell.Tools.Open = false
-					s.closeHistory()
-					c.openProjectWithFlags(workspace, "--resume", id)
-				case workspaceConfirmedMissing:
-					// Already open in some window (for example after an earlier move)?
-					if target := c.sessionWithID(id); target != nil {
-						s.closeHistory()
-						s.shell.Tools.Open = false
-						if w := target.winSnapshot(); w != nil && !w.IsDestroyed() {
-							w.Show()
-							w.Focus()
-						}
-						s.invalidate()
-						return
-					}
-					canRecover := s.project != "" &&
-						filepath.Clean(s.project) != filepath.Clean(workspace) &&
-						c.fxTargetSnapshot().supports020()
-					if canRecover {
-						if curSt, curErr := os.Stat(s.project); curErr != nil || !curSt.IsDir() {
-							canRecover = false
-						}
-					}
-					if !canRecover {
-						s.shell.Tools.Output = problem
-						s.shell.History.ResumeProblem = problem
-						s.invalidate()
-						return
-					}
-					busyOrDraft := (s.chat != nil && s.chat.status().Busy) || strings.TrimSpace(s.chatUI.Draft) != "" || len(s.chatUI.Attachments) > 0
-					if !s.askRecoverMissingWorkspace(workspace, s.project, busyOrDraft) {
-						return
-					}
-					if c.quitting() {
-						return
-					}
-					if w := s.winSnapshot(); w != nil && w.IsDestroyed() {
-						return
-					}
-					// A native dialog can run a nested event loop. The original
-					// folder or another writer may have appeared during confirmation.
-					oldAccess, _ := classifyWorkspacePath(workspace)
-					currentAccess, _ := classifyWorkspacePath(s.project)
-					if oldAccess != workspaceConfirmedMissing || currentAccess != workspaceAvailable || c.sessionUse.inUse(id) || !c.fxTargetSnapshot().supports020() {
-						s.shell.Tools.Output = "Workspace or session changed. Refresh history and try again."
-						s.shell.History.ResumeProblem = s.shell.Tools.Output
-						s.invalidate()
-						return
-					}
-					s.shell.Tools.Open = false
-					s.shell.History.ResumeProblem = ""
-					s.closeHistory()
-					s.replaceConversationKept([]string{"--resume", id}, "", keptComposer{loadCwd: workspace})
-				default:
-					// Permission denied, offline volume, non-directory, or I/O
-					// failure: never silently rebind to the current project.
-					s.shell.Tools.Output = problem
-					s.shell.History.ResumeProblem = problem
-					s.invalidate()
-				}
-			})
+			c.resumeSavedSession(s, id, workspace)
 		},
 	}
+}
+
+func (c *Coordinator) resumeSavedSession(s *ProjectWindow, id, workspace string) {
+	s.dispatch(func() {
+		if c.quitting() {
+			s.shell.Tools.Output = errQuitting.Error()
+			s.invalidate()
+			return
+		}
+		if workspace == "" {
+			workspace = s.project
+		}
+		access, problem := classifyWorkspacePath(workspace)
+		switch access {
+		case workspaceAvailable:
+			if target := c.sessionFor(workspace); target != nil && target.chat != nil && target.chat.status().SessionID == id {
+				s.closeHistory()
+				s.shell.Tools.Open = false
+				if w := target.winSnapshot(); w != nil && !w.IsDestroyed() {
+					w.Show()
+					w.Focus()
+				}
+				s.invalidate()
+				return
+			}
+			if target := c.sessionFor(workspace); target != nil && target.chat != nil && (target.chat.status().Busy || strings.TrimSpace(target.chatUI.Draft) != "" || len(target.chatUI.Attachments) > 0) {
+				result, err := mygo.Dialog.Message(mygo.MessageOptions{Parent: s.winSnapshot(), Type: mygo.MessageQuestion, Title: "Resume saved session", Message: "The target project has an active turn or an unsent draft. Close its current connection and resume this saved session?", Buttons: []string{"Cancel", "Resume"}, DefaultButton: 0, CancelButton: 0})
+				if err != nil || result.Button != 1 {
+					return
+				}
+			}
+			if w := s.winSnapshot(); w == nil || w.IsDestroyed() {
+				return
+			}
+			s.shell.Tools.Open = false
+			s.closeHistory()
+			c.openProjectWithFlags(workspace, "--resume", id)
+		case workspaceConfirmedMissing:
+			// Already open in some window (for example after an earlier move)?
+			if target := c.sessionWithID(id); target != nil {
+				s.closeHistory()
+				s.shell.Tools.Open = false
+				if w := target.winSnapshot(); w != nil && !w.IsDestroyed() {
+					w.Show()
+					w.Focus()
+				}
+				s.invalidate()
+				return
+			}
+			canRecover := s.project != "" &&
+				filepath.Clean(s.project) != filepath.Clean(workspace) &&
+				c.fxTargetSnapshot().supports020()
+			if canRecover {
+				if curSt, curErr := os.Stat(s.project); curErr != nil || !curSt.IsDir() {
+					canRecover = false
+				}
+			}
+			if !canRecover {
+				s.shell.Tools.Output = problem
+				s.shell.History.ResumeProblem = problem
+				s.invalidate()
+				return
+			}
+			busyOrDraft := (s.chat != nil && s.chat.status().Busy) || strings.TrimSpace(s.chatUI.Draft) != "" || len(s.chatUI.Attachments) > 0
+			if !s.askRecoverMissingWorkspace(workspace, s.project, busyOrDraft) {
+				return
+			}
+			if c.quitting() {
+				return
+			}
+			if w := s.winSnapshot(); w != nil && w.IsDestroyed() {
+				return
+			}
+			// A native dialog can run a nested event loop. The original
+			// folder or another writer may have appeared during confirmation.
+			oldAccess, _ := classifyWorkspacePath(workspace)
+			currentAccess, _ := classifyWorkspacePath(s.project)
+			if oldAccess != workspaceConfirmedMissing || currentAccess != workspaceAvailable || c.sessionUse.inUse(id) || !c.fxTargetSnapshot().supports020() {
+				s.shell.Tools.Output = "Workspace or session changed. Refresh history and try again."
+				s.shell.History.ResumeProblem = s.shell.Tools.Output
+				s.invalidate()
+				return
+			}
+			s.shell.Tools.Open = false
+			s.shell.History.ResumeProblem = ""
+			s.closeHistory()
+			s.replaceConversationKept([]string{"--resume", id}, "", keptComposer{loadCwd: workspace})
+		default:
+			// Permission denied, offline volume, non-directory, or I/O
+			// failure: never silently rebind to the current project.
+			s.shell.Tools.Output = problem
+			s.shell.History.ResumeProblem = problem
+			s.invalidate()
+		}
+	})
 }
 
 // Unknown and dev builds are allowed to report their own capability errors.
@@ -929,8 +933,23 @@ func (c *Coordinator) refreshAccountState(s *ProjectWindow) {
 	}
 	if s != nil && fxPath != "" && dir != "" {
 		ctx, cancel := context.WithTimeout(s.lifetime(), fxTimeout)
-		providerText, provErr := managementRead(ctx, fxPath, dir, "config", "get", "provider")
-		modelsText, modelsErr := managementReadJSON(ctx, fxPath, dir, "models", "--json")
+		var (
+			providerText string
+			provErr      error
+			modelsText   string
+			modelsErr    error
+			wg           sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			providerText, provErr = managementRead(ctx, fxPath, dir, "config", "get", "provider")
+		}()
+		go func() {
+			defer wg.Done()
+			modelsText, modelsErr = managementReadJSON(ctx, fxPath, dir, "models", "--json")
+		}()
+		wg.Wait()
 		cancel()
 		var defaultProvider string
 		if provErr == nil {

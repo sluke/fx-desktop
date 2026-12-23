@@ -301,7 +301,7 @@ func (c *Coordinator) sessionHistory(s *ProjectWindow) chrome.HistoryHost {
 	h := chrome.HistoryHost{
 		Close:  s.closeHistory,
 		Run:    func(action string) { mygo.App.WhenReady(func() { c.loadHistory(s, action != "more") }) },
-		Resume: c.sessionManagement(s).Resume,
+		Resume: func(id, workspace string) { c.resumeSavedSession(s, id, workspace) },
 		Delete: func(id, title string) { c.deleteHistorySession(s, id, title) },
 		Clear:  func(all bool) { c.clearHistory(s, all) },
 		Live:   c.liveSessionIDs(),

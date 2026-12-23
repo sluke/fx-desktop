@@ -565,35 +565,35 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 			frameBodyFrom(read, colors, sh, theme, redraw.Get)
 		})
 		ui.Show(showConsole, func() { consoleDrawerFrom(read, colors, sh) })
-		ui.DynamicOn(func() string {
+		ui.DynamicOn(func() statusBarKey {
 			return statusBarDynamicKey(read(), theme())
-		}, func(string) {
+		}, func(statusBarKey) {
 			statusBar(read(), colors())
 		})
 	})
 	ui.Show(paletteOpen.Get, func() {
 		commandPalette(read, sh, colors)
 	})
-	ui.DynamicOn(func() string {
-		return askDialogDynamicKey(read(), sh, theme())
-	}, func(key string) {
-		if key == "closed" {
+	ui.DynamicOn(func() askDialogKey {
+		return askDialogKeyOf(read(), sh, theme())
+	}, func(key askDialogKey) {
+		if !key.open {
 			return
 		}
 		askDialog(read(), sh, colors(), read)
 	})
-	ui.DynamicOn(func() string {
+	ui.DynamicOn(func() managementDialogKey {
 		return managementDialogDynamicKey(read(), sh, theme())
-	}, func(key string) {
-		if key == "closed" {
+	}, func(key managementDialogKey) {
+		if !key.open {
 			return
 		}
 		managementDialog(&sh.Tools, read().Management, colors(), sh.requestRefresh)
 	})
-	ui.DynamicOn(func() string {
+	ui.DynamicOn(func() historyDialogKey {
 		return historyDialogDynamicKey(read(), sh, theme())
-	}, func(key string) {
-		if key == "closed" {
+	}, func(key historyDialogKey) {
+		if !key.open {
 			sh.History.releaseRows()
 			return
 		}
@@ -646,25 +646,57 @@ func titleBarDynamicKey(h Host, sh *ShellState, width float32, theme themeKey) t
 	}
 }
 
-func statusBarDynamicKey(h Host, theme themeKey) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "t=%t:%d:%d:%d:%d\x1ehi=%s\x1ep=%s\x1eof=%t\x1erev=%t\x1econ=%t:%t",
-		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
-		h.StatusHi, h.Data.ProjectPath, h.Actions.OpenFolder != nil,
-		h.Actions.ToggleReview != nil,
-		len(h.Console.Runs) > 0 && h.Actions.ToggleConsole != nil,
-		consoleRunning(h.Console))
-	b.WriteByte('\x1f')
+type statusBarKey struct {
+	theme          themeKey
+	statusHi       string
+	projectPath    string
+	hasOpenFolder  bool
+	hasToggleRev   bool
+	hasConsole     bool
+	consoleRunning bool
+	statusHash     uint64
+}
+
+func statusBarDynamicKey(h Host, theme themeKey) statusBarKey {
+	hash := fnvInit()
+	hash = fnvInt(hash, len(h.StatusLeft))
 	for _, s := range h.StatusLeft {
-		b.WriteString(s)
-		b.WriteByte('\x1e')
+		hash = fnvStr(hash, s)
 	}
-	b.WriteByte('\x1f')
+	hash = fnvByte(hash, 0x1f)
+	hash = fnvInt(hash, len(h.StatusRight))
 	for _, s := range h.StatusRight {
-		b.WriteString(s)
-		b.WriteByte('\x1e')
+		hash = fnvStr(hash, s)
 	}
-	return b.String()
+	return statusBarKey{
+		theme:          theme,
+		statusHi:       h.StatusHi,
+		projectPath:    h.Data.ProjectPath,
+		hasOpenFolder:  h.Actions.OpenFolder != nil,
+		hasToggleRev:   h.Actions.ToggleReview != nil,
+		hasConsole:     len(h.Console.Runs) > 0 && h.Actions.ToggleConsole != nil,
+		consoleRunning: consoleRunning(h.Console),
+		statusHash:     hash,
+	}
+}
+
+type askDialogKey struct {
+	open        bool
+	theme       themeKey
+	hasAdvanced bool
+	hasAsk      bool
+}
+
+func askDialogKeyOf(h Host, sh *ShellState, theme themeKey) askDialogKey {
+	if !sh.AskOpen || (h.Actions.AskAdvanced == nil && h.Actions.Ask == nil) {
+		return askDialogKey{}
+	}
+	return askDialogKey{
+		open:        true,
+		theme:       theme,
+		hasAdvanced: h.Actions.AskAdvanced != nil,
+		hasAsk:      h.Actions.Ask != nil,
+	}
 }
 
 func askDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
@@ -679,43 +711,85 @@ func askDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
 		h.Actions.AskAdvanced != nil, h.Actions.Ask != nil)
 }
 
-func managementDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
-	if !sh.Tools.Open || h.Actions.ManageWorkspace == nil {
-		return "closed"
-	}
-	t := &sh.Tools
-	mcpName, mcpTools := "", 0
-	if t.MCPDetail != nil {
-		mcpName, mcpTools = t.MCPDetail.Name, len(t.MCPDetail.Tools)
-	}
-	sessKey := ""
-	if t.SessionView != nil {
-		sessKey = fmt.Sprintf("%s:%s:%d:%d", t.SessionView.ID, t.SessionView.Updated, t.SessionView.HistoryLen, len(t.SessionView.Turns))
-	}
-	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d\x1e%t\x1e%s\x1e%s\x1e%d\x1e%s\x1e%s\x1e%d:%d:%s\x1e%t:%v:%s\x1e%d:%s\x1e%d:%s:%s:%d\x1e%s:%s\x1e%s:%s\x1e%d:%s\x1e%d\x1e%d:%s\x1e%d:%s\x1e%s\x1e%d:%t:%s:%s\x1e%t:%t:%t:%t:%t",
-		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A,
-		t.Busy, t.Page, t.Project, t.Generation, t.Output, t.Completion,
-		len(t.Details), len(t.Doctor), t.Credits,
-		t.SlackLoaded, t.Slack, t.SlackProblem,
-		len(t.Models), t.ModelsProblem,
-		len(t.MCPServers), t.MCPProblem, mcpName, mcpTools,
-		sessKey, t.SessionProblem,
-		t.ForkID, t.ForkWorkspace,
-		len(t.Live), t.LiveProblem,
-		len(t.Profiles),
-		len(t.AllowRules), t.AllowProblem,
-		len(t.Skills), t.SkillProblem,
-		t.Directory,
-		t.GitHub.Generation, t.GitHub.Busy, t.GitHub.Problem, t.GitHub.Output,
-		h.Management.Run != nil, h.Management.Allowlist != nil, h.Management.PickDirectory != nil, h.Management.Resume != nil, h.Management.OpenPath != nil) + fmt.Sprintf("\x1e%t:%d:%t", t.ThemeSupported, t.ThemeRevision, t.GeminiAPIKeySet)
+type managementDialogKey struct {
+	open  bool
+	theme themeKey
+	hash  uint64
 }
 
-func historyDialogDynamicKey(h Host, sh *ShellState, theme themeKey) string {
-	if !sh.History.Open || h.Actions.OpenHistory == nil {
-		return "closed"
+func managementDialogDynamicKey(h Host, sh *ShellState, theme themeKey) managementDialogKey {
+	if !sh.Tools.Open || h.Actions.ManageWorkspace == nil {
+		return managementDialogKey{}
 	}
-	return fmt.Sprintf("open\x1e%t:%d:%d:%d:%d",
-		theme.dark, theme.bg.R, theme.bg.G, theme.bg.B, theme.bg.A)
+	t := &sh.Tools
+	hash := fnvInit()
+	hash = fnvBool(hash, t.Busy)
+	hash = fnvStr(hash, t.Page)
+	hash = fnvStr(hash, t.Project)
+	hash = fnvUint64(hash, t.Generation)
+	hash = fnvStr(hash, t.Output)
+	hash = fnvStr(hash, t.Completion)
+	hash = fnvInt(hash, len(t.Details))
+	hash = fnvInt(hash, len(t.Doctor))
+	hash = fnvStr(hash, t.Credits)
+	hash = fnvBool(hash, t.SlackLoaded)
+	hash = fnvBool(hash, t.Slack.Installed)
+	hash = fnvStr(hash, t.Slack.AppID)
+	hash = fnvStr(hash, t.Slack.TeamID)
+	hash = fnvStr(hash, t.Slack.BotUserID)
+	hash = fnvStr(hash, t.Slack.Expires)
+	hash = fnvStr(hash, t.Slack.RefreshExpires)
+	hash = fnvStr(hash, t.SlackProblem)
+	hash = fnvInt(hash, len(t.Models))
+	hash = fnvStr(hash, t.ModelsProblem)
+	hash = fnvInt(hash, len(t.MCPServers))
+	hash = fnvStr(hash, t.MCPProblem)
+	if t.MCPDetail != nil {
+		hash = fnvStr(hash, t.MCPDetail.Name)
+		hash = fnvInt(hash, len(t.MCPDetail.Tools))
+	}
+	if t.SessionView != nil {
+		hash = fnvStr(hash, t.SessionView.ID)
+		hash = fnvStr(hash, t.SessionView.Updated)
+		hash = fnvInt(hash, t.SessionView.HistoryLen)
+		hash = fnvInt(hash, len(t.SessionView.Turns))
+	}
+	hash = fnvStr(hash, t.SessionProblem)
+	hash = fnvStr(hash, t.ForkID)
+	hash = fnvStr(hash, t.ForkWorkspace)
+	hash = fnvInt(hash, len(t.Live))
+	hash = fnvStr(hash, t.LiveProblem)
+	hash = fnvInt(hash, len(t.Profiles))
+	hash = fnvInt(hash, len(t.AllowRules))
+	hash = fnvStr(hash, t.AllowProblem)
+	hash = fnvInt(hash, len(t.Skills))
+	hash = fnvStr(hash, t.SkillProblem)
+	hash = fnvStr(hash, t.Directory)
+	hash = fnvUint64(hash, t.GitHub.Generation)
+	hash = fnvBool(hash, t.GitHub.Busy)
+	hash = fnvStr(hash, t.GitHub.Problem)
+	hash = fnvStr(hash, t.GitHub.Output)
+	hash = fnvBool(hash, h.Management.Run != nil)
+	hash = fnvBool(hash, h.Management.Allowlist != nil)
+	hash = fnvBool(hash, h.Management.PickDirectory != nil)
+	hash = fnvBool(hash, h.Management.Resume != nil)
+	hash = fnvBool(hash, h.Management.OpenPath != nil)
+	hash = fnvBool(hash, t.ThemeSupported)
+	hash = fnvUint64(hash, t.ThemeRevision)
+	hash = fnvBool(hash, t.GeminiAPIKeySet)
+	return managementDialogKey{open: true, theme: theme, hash: hash}
+}
+
+type historyDialogKey struct {
+	open  bool
+	theme themeKey
+}
+
+func historyDialogDynamicKey(h Host, sh *ShellState, theme themeKey) historyDialogKey {
+	if !sh.History.Open || h.Actions.OpenHistory == nil {
+		return historyDialogKey{}
+	}
+	return historyDialogKey{open: true, theme: theme}
 }
 
 func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, theme func() themeKey, shellRedraw func() uint64) {
@@ -811,7 +885,7 @@ func sidebarSplit(host func() Host, p Palette, sh *ShellState) ui.Element {
 	return ui.Themed(&divider).Children(func() {
 		ui.Split(width, func() {
 			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-				ui.DynamicOn(func() string { return sidebarDynamicKey(host()) }, func(string) {
+				ui.DynamicOn(func() uint64 { return sidebarFingerprint(host()) }, func(uint64) {
 					sidebarPanel(host(), p)
 				})
 			})
@@ -2131,8 +2205,19 @@ func ProjectSubtitle(path string) string {
 	if path == "" {
 		return ""
 	}
-	home, err := os.UserHomeDir()
-	if err == nil && home != "" && strings.HasPrefix(path, home) {
+	home := os.Getenv("HOME")
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
+	if home != "" && strings.HasPrefix(path, home) {
+		if len(path) > len(home) && path[len(home)] == filepath.Separator {
+			rest := path[len(home)+1:]
+			if rest != "" && !strings.Contains(rest, "..") && !strings.Contains(rest, "//") && rest[len(rest)-1] != filepath.Separator {
+				return "~/" + rest
+			}
+		}
 		rel, err := filepath.Rel(home, path)
 		if err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
 			return "~/" + rel

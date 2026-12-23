@@ -14,6 +14,23 @@ func questionCard(host func() ConversationHost, p Palette, r *ChatPermission) {
 		choices[i] = ui.NewSignal("")
 		custom[i] = ui.NewSignal("")
 	}
+	isComplete := func() bool {
+		for i, q := range r.Questions {
+			v := choices[i].Get()
+			if len(q.Choices) == 0 || (q.Custom != "" && v == q.Custom) {
+				v = custom[i].Get()
+			}
+			if strings.TrimSpace(v) == "" {
+				return false
+			}
+			for j := 0; j < i; j++ {
+				if r.Questions[j].Key == q.Key {
+					return false
+				}
+			}
+		}
+		return true
+	}
 	collect := func() map[string]string {
 		answers := make(map[string]string, len(choices))
 		for i, q := range r.Questions {
@@ -54,7 +71,7 @@ func questionCard(host func() ConversationHost, p Palette, r *ChatPermission) {
 			})
 		})
 		ui.Row().Style(style.Gap(Space3)).Children(func() {
-			ui.Button("Submit answers").Style(style.FontSize(TypeControl)).Disabled(func() bool { return disabled() || collect() == nil }).OnClick(func() {
+			ui.Button("Submit answers").Style(style.FontSize(TypeControl)).Disabled(func() bool { return disabled() || !isComplete() }).OnClick(func() {
 				if a := collect(); a != nil && !disabled() {
 					host().AnswerForm(r.ID, a)
 				}
@@ -75,10 +92,16 @@ func optionDescription(message, title, option string) string {
 		return ""
 	}
 	body, _, _ = strings.Cut(body, "\n\n")
-	for _, line := range strings.Split(body, "\n") {
-		if desc, ok := strings.CutPrefix(line, "- "+option+": "); ok {
+	prefix := "- " + option + ": "
+	for rem := body; rem != ""; {
+		line, next, found := strings.Cut(rem, "\n")
+		if desc, ok := strings.CutPrefix(line, prefix); ok {
 			return desc
 		}
+		if !found {
+			break
+		}
+		rem = next
 	}
 	return ""
 }

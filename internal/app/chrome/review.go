@@ -66,22 +66,96 @@ func reviewDrawer(host func() Host, sh *ShellState, p Palette) {
 		return review
 	}), s.Height(s.Fill), s.Background(p.Surface), s.BorderColor(p.Hairline), s.BorderWidth(0, 1, 0, 0)).
 		Children(func() {
-			ui.DynamicOn(func() string { return reviewIndexKey(host()) }, func(string) {
+			ui.DynamicOn(func() reviewIndexKeyState { return reviewIndexState(host()) }, func(reviewIndexKeyState) {
 				reviewHeader(host(), p)
 			})
 			hairlineH(p)
 			reviewFiles(host, p)
 			hairlineH(p)
 			ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
-				ui.DynamicOn(func() string { return reviewDiffKey(host()) }, func(string) {
+				ui.DynamicOn(func() reviewDiffKeyState { return reviewDiffState(host()) }, func(reviewDiffKeyState) {
 					reviewDiff(host(), p)
 				})
 			})
 			hairlineH(p)
-			ui.DynamicOn(func() string { return reviewWriteKey(host(), sh) }, func(string) {
+			ui.DynamicOn(func() reviewWriteKeyState { return reviewWriteState(host(), sh) }, func(reviewWriteKeyState) {
 				reviewActions(host, sh, p)
 			})
 		})
+}
+
+type reviewIndexKeyState struct {
+	gitGen        uint64
+	changes       int
+	adds, dels    int
+	branch        string
+	workspace     WorkspaceState
+	listTruncated bool
+	countsUnknown bool
+}
+
+func reviewIndexState(h Host) reviewIndexKeyState {
+	d := h.Review
+	adds, dels := 0, 0
+	if d.Totals != nil {
+		adds, dels = d.Totals.Adds, d.Totals.Dels
+	}
+	return reviewIndexKeyState{
+		gitGen:        d.GitGen,
+		changes:       len(d.Changes),
+		adds:          adds,
+		dels:          dels,
+		branch:        d.Branch,
+		workspace:     d.Workspace,
+		listTruncated: d.ListTruncated,
+		countsUnknown: d.CountsUnknown,
+	}
+}
+
+type reviewDiffKeyState struct {
+	diffGen             uint64
+	busy                bool
+	selected            string
+	note                string
+	omitted             int
+	diffLen             int
+	hasChanges          bool
+	selectedUnconfirmed bool
+}
+
+func reviewDiffState(h Host) reviewDiffKeyState {
+	d := h.Review
+	return reviewDiffKeyState{
+		diffGen:             d.DiffGen,
+		busy:                d.Busy,
+		selected:            d.Selected,
+		note:                d.Note,
+		omitted:             d.Omitted,
+		diffLen:             len(d.Diff),
+		hasChanges:          len(d.Changes) > 0,
+		selectedUnconfirmed: d.SelectedUnconfirmed,
+	}
+}
+
+type reviewWriteKeyState struct {
+	workspace     WorkspaceState
+	hasChanges    bool
+	listTruncated bool
+	hasCommit     bool
+	hasStageAll   bool
+	hasShell      bool
+}
+
+func reviewWriteState(h Host, sh *ShellState) reviewWriteKeyState {
+	d := h.Review
+	return reviewWriteKeyState{
+		workspace:     d.Workspace,
+		hasChanges:    len(d.Changes) > 0,
+		listTruncated: d.ListTruncated,
+		hasCommit:     h.Actions.Commit != nil,
+		hasStageAll:   h.Actions.StageAll != nil,
+		hasShell:      sh != nil,
+	}
 }
 
 func reviewIndexKey(h Host) string {
@@ -98,12 +172,6 @@ func reviewDiffKey(h Host) string {
 	d := h.Review
 	return fmt.Sprintf("diff=%d\x1ebusy=%t\x1esel=%s\x1enote=%s\x1eomit=%d\x1en=%d\x1ehas=%t\x1eunconf=%t",
 		d.DiffGen, d.Busy, d.Selected, d.Note, d.Omitted, len(d.Diff), len(d.Changes) > 0, d.SelectedUnconfirmed)
-}
-
-func reviewWriteKey(h Host, sh *ShellState) string {
-	d := h.Review
-	return fmt.Sprintf("%d\x1e%t\x1e%t\x1e%t\x1e%t\x1e%t",
-		d.Workspace, len(d.Changes) > 0, d.ListTruncated, h.Actions.Commit != nil, h.Actions.StageAll != nil, sh != nil)
 }
 
 // reviewHeader is what the drawer is about: how much changed, in which
@@ -211,18 +279,28 @@ func reviewFiles(host func() Host, p Palette) {
 			}
 			return
 		}
-		changes := ui.NewMemoFunc(func() []Change { return host().Review.Changes }, func(a, b []Change) bool {
-			if len(a) != len(b) {
+		type reviewChangesSnap struct {
+			gen     uint64
+			changes []Change
+		}
+		changesSnap := ui.NewMemoFunc(func() reviewChangesSnap {
+			d := host().Review
+			return reviewChangesSnap{gen: d.GitGen, changes: d.Changes}
+		}, func(a, b reviewChangesSnap) bool {
+			if a.gen != 0 || b.gen != 0 {
+				return a.gen == b.gen && len(a.changes) == len(b.changes)
+			}
+			if len(a.changes) != len(b.changes) {
 				return false
 			}
-			for i := range a {
-				if a[i] != b[i] {
+			for i := range a.changes {
+				if a.changes[i] != b.changes[i] {
 					return false
 				}
 			}
 			return true
 		})
-		ui.List(changes.Get, func(change Change) string { return change.Path }, func(change Change, _ ui.ListRow) {
+		ui.List(func() []Change { return changesSnap.Get().changes }, func(change Change) string { return change.Path }, func(change Change, _ ui.ListRow) {
 			reviewFileRow(host, p, change)
 		}).Style(s.MaxHeight(reviewListHeight), s.Width(s.Fill)).Label("Changed files")
 	})
@@ -293,23 +371,18 @@ func reviewDiff(h Host, p Palette) {
 			ui.Text(reviewUnconfirmedNote).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true))
 		}
 	})
-	ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Padding(Space0, Space0, Space3, Space0)).Children(func() {
-			if d.Busy {
-
-				ui.Text("Reading diff…").Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted), s.Padding(Space2, panelPad))
-				return
-			}
-			if d.Note != "" {
-
-				ui.Text(d.Note).Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted), s.Padding(Space2, panelPad))
-			}
-			diffLines(d.Diff, p, maxDiffRenderLines, false)
-			if d.Omitted > 0 {
-
-				ui.Text("… "+itoa(d.Omitted)+" more lines not read").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.Padding(Space2, panelPad))
-			}
-		})
+	if d.Busy {
+		ui.Text("Reading diff…").Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted), s.Padding(Space2, panelPad))
+		return
+	}
+	if d.Note != "" {
+		ui.Text(d.Note).Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted), s.Padding(Space2, panelPad), s.NoShrink(true))
+	}
+	ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill)).Children(func() {
+		diffLinesList(d.Diff, p, maxDiffRenderLines, false, true, 0)
+		if d.Omitted > 0 {
+			ui.Text("… "+itoa(d.Omitted)+" more lines not read").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.Padding(Space2, panelPad), s.NoShrink(true))
+		}
 	})
 }
 

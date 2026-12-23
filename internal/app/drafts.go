@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,7 @@ type draftSlot struct {
 	blankInit             bool
 	latest                composerDraft
 	mu                    sync.Mutex
+	ioMu                  sync.Mutex
 	closed                bool
 	previous              <-chan struct{}
 	deps                  []<-chan struct{}
@@ -66,8 +68,18 @@ type draftSlot struct {
 func draftPath(dir, profile, project, resume string) string {
 	return filepath.Join(dir, "drafts", fmt.Sprintf("%x.json", sha256.Sum256([]byte(profile+"\x00"+project+"\x00"+resume))))
 }
-func writeDraft(path string, d composerDraft) error {
+func marshalDraft(d composerDraft) ([]byte, error) {
 	if d.Text == "" && len(d.Images) == 0 {
+		return nil, nil
+	}
+	if len(d.Images) > maxDraftImages {
+		return nil, fmt.Errorf("%w: %d images, at most %d can be saved", errDraftTooManyImages, len(d.Images), maxDraftImages)
+	}
+	return json.Marshal(d)
+}
+
+func writeDraftData(path string, data []byte) error {
+	if data == nil {
 		if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
 			return errors.New("invalid draft file")
 		}
@@ -77,20 +89,21 @@ func writeDraft(path string, d composerDraft) error {
 		}
 		return err
 	}
-	if len(d.Images) > maxDraftImages {
-		return fmt.Errorf("%w: %d images, at most %d can be saved", errDraftTooManyImages, len(d.Images), maxDraftImages)
-	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
 	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
 		return errors.New("invalid draft file")
 	}
-	data, err := json.Marshal(d)
+	return configdir.WriteFile(path, data, 0600)
+}
+
+func writeDraft(path string, d composerDraft) error {
+	data, err := marshalDraft(d)
 	if err != nil {
 		return err
 	}
-	return configdir.WriteFile(path, data, 0600)
+	return writeDraftData(path, data)
 }
 
 func readDraft(path string) (composerDraft, error) {
@@ -164,9 +177,72 @@ func parseDraft(b []byte) (composerDraft, error) {
 	return d, nil
 }
 
-// Only the worker takes the disk lock. Revisions supersede a pending
-// debounce and writes complete in order even if the previous sync is slow.
-var draftDisk sync.Mutex
+// Per-path disk locks order writers and readers that touch the same draft file
+// without blocking operations on unrelated projects, profiles, or sessions.
+type draftPathLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	draftLocksMu sync.Mutex
+	draftLocks   = make(map[string]*draftPathLock)
+)
+
+func lockDraftPaths(paths ...string) func() {
+	keys := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		dup := false
+		for _, k := range keys {
+			if k == clean {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			keys = append(keys, clean)
+		}
+	}
+	if len(keys) == 0 {
+		return func() {}
+	}
+	if len(keys) > 1 {
+		sort.Strings(keys)
+	}
+	entries := make([]*draftPathLock, len(keys))
+	draftLocksMu.Lock()
+	for i, k := range keys {
+		e := draftLocks[k]
+		if e == nil {
+			e = &draftPathLock{}
+			draftLocks[k] = e
+		}
+		e.refs++
+		entries[i] = e
+	}
+	draftLocksMu.Unlock()
+	for _, e := range entries {
+		e.mu.Lock()
+	}
+	return func() {
+		for i := len(entries) - 1; i >= 0; i-- {
+			entries[i].mu.Unlock()
+		}
+		draftLocksMu.Lock()
+		for i, k := range keys {
+			e := entries[i]
+			e.refs--
+			if e.refs == 0 && draftLocks[k] == e {
+				delete(draftLocks, k)
+			}
+		}
+		draftLocksMu.Unlock()
+	}
+}
 
 func (s *ProjectWindow) saveDraft(now bool) {
 	s.scheduleDraftSave(now, false)
@@ -215,8 +291,8 @@ func (slot *draftSlot) flush() {
 
 func (slot *draftSlot) flushRun(final bool) (composerDraft, bool, error) {
 	slot.waitPrevious()
-	draftDisk.Lock()
-	defer draftDisk.Unlock()
+	slot.ioMu.Lock()
+	defer slot.ioMu.Unlock()
 	slot.mu.Lock()
 	if !final && slot.closed {
 		slot.mu.Unlock()
@@ -232,7 +308,19 @@ func (slot *draftSlot) flushRun(final bool) (composerDraft, bool, error) {
 	slot.blankInit = false
 	slot.latest = composerDraft{}
 	slot.mu.Unlock()
-	if err := slot.writeLocked(d, blankInit); err != nil {
+
+	// Marshal JSON before acquiring the path disk lock so encoding large image
+	// attachments does not stall concurrent reads or writes on this path.
+	data, marshalErr := marshalDraft(d)
+	var err error
+	if marshalErr != nil {
+		err = marshalErr
+	} else {
+		unlock := lockDraftPaths(slot.path)
+		err = slot.writeBytesLocked(d, data, blankInit)
+		unlock()
+	}
+	if err != nil {
 		log.Println("save draft:", err)
 		// A failed write must stay observable and retryable, not silently
 		// dropped as if saved — unless a newer edit already superseded it.
@@ -248,7 +336,7 @@ func (slot *draftSlot) flushRun(final bool) (composerDraft, bool, error) {
 	return d, true, nil
 }
 
-func (slot *draftSlot) writeLocked(d composerDraft, blankInit bool) error {
+func (slot *draftSlot) writeBytesLocked(d composerDraft, data []byte, blankInit bool) error {
 	if _, protected := slot.coord.isDraftProtected(slot.path); protected {
 		if blankInit && d.Text == "" && len(d.Images) == 0 {
 			// Blank initialization of a fresh chat must never delete a protected
@@ -266,7 +354,7 @@ func (slot *draftSlot) writeLocked(d composerDraft, blankInit bool) error {
 			slot.notify("Previous draft could not be moved earlier and was saved to " + filepath.Base(backupPath) + ".")
 		}
 	}
-	return writeDraft(slot.path, d)
+	return writeDraftData(slot.path, data)
 }
 
 func nextRecoveryDraftPath(srcPath string) string {
@@ -392,7 +480,7 @@ func (s *ProjectWindow) finishDraftTo(resume string) <-chan struct{} {
 				err:        flushErr,
 			}
 			if hadSnapshot && (snapshot.Text != "" || len(snapshot.Images) > 0) {
-				draftDisk.Lock()
+				unlock := lockDraftPaths(slot.path)
 				backupPath, backupErr := saveDraftRecovery(slot.path, snapshot)
 				if backupErr == nil {
 					handoff.recoveryPath = backupPath
@@ -402,7 +490,7 @@ func (s *ProjectWindow) finishDraftTo(resume string) <-chan struct{} {
 						handoff.recoveryPath = slot.path
 					}
 				}
-				draftDisk.Unlock()
+				unlock()
 			}
 			notifyDraftFailure(s, handoff)
 			return
@@ -411,9 +499,9 @@ func (s *ProjectWindow) finishDraftTo(resume string) <-chan struct{} {
 			handoff = draftHandoff{ok: true, sourcePath: slot.path}
 			return
 		}
-		draftDisk.Lock()
+		unlock := lockDraftPaths(slot.path, targetPath)
 		renameErr := os.Rename(slot.path, targetPath)
-		draftDisk.Unlock()
+		unlock()
 		if renameErr != nil {
 			if errors.Is(renameErr, os.ErrNotExist) && !hadSnapshot {
 				handoff = draftHandoff{ok: true, sourcePath: slot.path, targetPath: targetPath}
@@ -480,11 +568,11 @@ func (s *ProjectWindow) openDraft(restore bool, previous <-chan struct{}) {
 	editGen := s.draftEditGen
 	go func() {
 		slot.waitPrevious()
-		// Snapshot the bytes under the disk lock, then parse unlocked: the
-		// lock orders writers, it need not be held across JSON decoding.
-		draftDisk.Lock()
+		// Snapshot the bytes under the path disk lock, then parse unlocked: the
+		// lock orders writers on this file, it need not be held across JSON decoding.
+		unlock := lockDraftPaths(slot.path)
 		raw, readErr := readDraftBytes(slot.path)
-		draftDisk.Unlock()
+		unlock()
 		var d composerDraft
 		var err error
 		switch {

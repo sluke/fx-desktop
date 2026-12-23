@@ -5,10 +5,10 @@
 package read
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -45,9 +45,22 @@ func Resolve(ctx context.Context, project, text string) ([]workspace.Mention, er
 	if project == "" {
 		return nil, nil
 	}
+	tokens := workspace.MentionPaths(text)
+	if len(tokens) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	var root *os.Root
+	defer func() {
+		if root != nil {
+			root.Close()
+		}
+	}()
 	var mentions []workspace.Mention
 	total := 0
-	for _, token := range workspace.MentionPaths(text) {
+	for _, token := range tokens {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -55,7 +68,14 @@ func Resolve(ctx context.Context, project, text string) ([]workspace.Mention, er
 		if !ok {
 			continue
 		}
-		data, tooBig, err := openContained(project, token, workspace.MaxMentionBytes)
+		if root == nil {
+			var err error
+			root, err = os.OpenRoot(project)
+			if err != nil {
+				return nil, &Refusal{fmt.Sprintf("@%s could not be read: %v", token, err)}
+			}
+		}
+		data, tooBig, err := openContainedInRoot(root, project, token, workspace.MaxMentionBytes)
 		if tooBig {
 			return nil, &Refusal{fmt.Sprintf("@%s is larger than the %s fx reads from one file",
 				token, workspace.HumanSize(workspace.MaxMentionBytes))}
@@ -112,20 +132,22 @@ func ListFiles(ctx context.Context, dir string) ([]workspace.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	count := bytes.Count(out, []byte{0})
+	// Convert stdout into a single backing string so every File.Path slices it
+	// instead of making one heap string allocation per tracked file.
+	rawText := string(out)
+	count := strings.Count(rawText, "\x00")
 	files := make([]workspace.File, 0, count)
 	seen := make(map[string]struct{}, count)
-	for len(out) > 0 {
-		var raw []byte
-		if idx := bytes.IndexByte(out, 0); idx >= 0 {
-			raw, out = out[:idx], out[idx+1:]
+	for len(rawText) > 0 {
+		var path string
+		if idx := strings.IndexByte(rawText, 0); idx >= 0 {
+			path, rawText = rawText[:idx], rawText[idx+1:]
 		} else {
-			raw, out = out, nil
+			path, rawText = rawText, ""
 		}
-		if len(raw) == 0 {
+		if len(path) == 0 {
 			continue
 		}
-		path := string(raw)
 		if _, dup := seen[path]; dup {
 			continue
 		}

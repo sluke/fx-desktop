@@ -24,14 +24,18 @@ func openContained(project, token string, limit int) (data []byte, tooBig bool, 
 	if _, ok := workspace.ResolvePath(project, token); !ok {
 		return nil, false, errNotMention
 	}
-	// Pass the uncleaned relative path to os.Root so "a/../secret.txt" walks
-	// component-by-component instead of lexically collapsing a symlinked "a".
-	rel := filepath.FromSlash(token)
 	root, err := os.OpenRoot(project)
 	if err != nil {
 		return nil, false, err
 	}
 	defer root.Close()
+	return openContainedInRoot(root, project, token, limit)
+}
+
+func openContainedInRoot(root *os.Root, project, token string, limit int) (data []byte, tooBig bool, err error) {
+	// Pass the uncleaned relative path to os.Root so "a/../secret.txt" walks
+	// component-by-component instead of lexically collapsing a symlinked "a".
+	rel := filepath.FromSlash(token)
 
 	file, err := root.OpenFile(rel, openReadFlags, 0)
 	if err == nil {
@@ -140,12 +144,32 @@ func readLimited(file *os.File, limit int) (data []byte, tooBig bool, err error)
 	if info.Size() > int64(limit) {
 		return nil, true, nil
 	}
-	data, err = io.ReadAll(io.LimitReader(file, int64(limit)+1))
-	if err != nil {
-		return nil, false, err
+	wantCap := limit + 1
+	if sz := int(info.Size()); sz >= 0 && sz+1 < wantCap {
+		wantCap = sz + 1
 	}
-	if len(data) > limit {
+	buf := make([]byte, 0, wantCap)
+	r := io.LimitReader(file, int64(limit)+1)
+	for {
+		if len(buf) == cap(buf) {
+			if len(buf) > limit {
+				return nil, true, nil
+			}
+			grown := make([]byte, len(buf), min(cap(buf)*2+64, limit+1))
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, false, err
+		}
+	}
+	if len(buf) > limit {
 		return nil, true, nil
 	}
-	return data, false, nil
+	return buf, false, nil
 }

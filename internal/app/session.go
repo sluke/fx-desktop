@@ -85,6 +85,7 @@ type ProjectWindow struct {
 	chatRevision func() uint64
 	actionsKey   actionsCacheKey
 	actionsCache chrome.Actions
+	convCache    convHostCache
 	coord        *Coordinator
 	appearance   terminalAppearance
 	// win is assigned by the app loop and read by terminal callbacks that
@@ -172,44 +173,98 @@ func (s *ProjectWindow) view() {
 	chrome.Frame(s.windowHost())
 }
 
+type convHostCache struct {
+	ready   bool
+	coord   *Coordinator
+	chat    *chatSession
+	project string
+	base    chrome.ConversationHost
+}
+
+func (s *ProjectWindow) conversationHostBase(c *Coordinator, chat *chatSession) chrome.ConversationHost {
+	if s.convCache.ready && s.convCache.coord == c && s.convCache.chat == chat && s.convCache.project == s.project {
+		return s.convCache.base
+	}
+	project := s.project
+	base := chrome.ConversationHost{
+		Project:          filepath.Base(project),
+		MentionRoot:      project,
+		LoadOlderHistory: chat.loadOlderHistory,
+		CancelConfig:     chat.cancelConfig,
+		ResumeQueued:     s.resumeQueued,
+		DiscardQueued:    s.discardQueued,
+		SetAdvanced:      chat.setAdvanced,
+		SwitchWorkspace:  func() { c.pickFolder(s.winSnapshot()) },
+		SignIn:           func() { mygo.App.WhenReady(func() { c.signIn(s) }) },
+		AttachFiles:      func(paths []string) { c.attachImageFiles(s, paths) },
+		PickImage:        func() { c.pickImage(s) },
+		RemoveAttachment: func(id uint64) { c.removeAttachment(s, id) },
+		MentionAccepted:  func(path string) { c.recordRecentMention(project, path) },
+		OpenMentions:     func() { c.openMentions(s) },
+		Send:             s.sendDraft,
+		DraftEdited:      s.draftEdited,
+		Stop:             chat.stopTurn,
+		ChoosePermission: chat.choosePermission,
+		AnswerForm:       chat.answerForm,
+		SetConfig:        chat.setConfig,
+		Changed:          s.invalidate,
+	}
+	s.convCache = convHostCache{
+		ready:   true,
+		coord:   c,
+		chat:    chat,
+		project: project,
+		base:    base,
+	}
+	return base
+}
+
 func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 	c := s.coord
 	chat := s.chat
 	snapshot := chat.snapshotForView()
 	mentionFiles, mentionLoading, mentionProblem, mentionEpoch := c.sessionMentionFiles(s)
 	mentionRecent, mentionRecentEpoch := c.sessionRecentMentionFiles(s)
-	host := chrome.ConversationHost{
-		Project: filepath.Base(s.project), Model: snapshot.Model, Problem: snapshot.Problem, Messages: snapshot.Messages, TranscriptSeq: snapshot.TranscriptSeq, Notices: snapshot.Notices,
-		Ready: snapshot.Ready, Busy: snapshot.Busy, Stopping: snapshot.Stopping, ConfigChanging: snapshot.ConfigChanging, Permission: snapshot.Permission,
-		HasOlderHistory: snapshot.HasOlderHistory, HistoryLoading: snapshot.HistoryLoading,
-		HistoryDamaged: snapshot.HistoryDamaged, HistoryProblem: snapshot.HistoryProblem,
-		HistoryCursorKey: snapshot.HistoryCursorKey, LoadOlderHistory: s.chat.loadOlderHistory,
-		CancelConfig: s.chat.cancelConfig,
-		CanSteer:     snapshot.Steering, Queued: snapshot.Queued, PausedQueued: snapshot.PausedQueued,
-		ResumeQueued: s.resumeQueued, DiscardQueued: s.discardQueued,
-		Recovery: snapshot.Recovery, Thought: snapshot.Thought,
-		Configs: snapshot.Configs, Modes: snapshot.Modes, Mode: snapshot.Mode,
-		Effort: snapshot.Effort, Fast: snapshot.Fast, Ultra: snapshot.Ultra, AdvancedProblem: snapshot.AdvancedProblem,
-		SetAdvanced:     s.chat.setAdvanced,
-		SwitchWorkspace: func() { c.pickFolder(s.winSnapshot()) },
-		Auth:            s.authNotice(), SignIn: func() { mygo.App.WhenReady(func() { c.signIn(s) }) },
-		CanAttach:        snapshot.Images,
-		AttachFiles:      func(paths []string) { c.attachImageFiles(s, paths) },
-		PickImage:        func() { c.pickImage(s) },
-		RemoveAttachment: func(id uint64) { c.removeAttachment(s, id) },
-		MentionFiles:     mentionFiles, MentionLoading: mentionLoading, MentionProblem: mentionProblem,
-		MentionEpoch: mentionEpoch, MentionRoot: s.project,
-		MentionRecent: mentionRecent, MentionRecentEpoch: mentionRecentEpoch,
-		MentionAccepted: func(path string) { c.recordRecentMention(s.project, path) },
-		CanMention:      snapshot.Files,
-		OpenMentions:    func() { c.openMentions(s) },
-		Preparing:       s.preparingSubmit(),
-		Send:            s.sendDraft,
-		DraftEdited:     s.draftEdited,
-		Stop:            s.chat.stopTurn, ChoosePermission: s.chat.choosePermission, AnswerForm: s.chat.answerForm, SetConfig: s.chat.setConfig,
-		Changed:   s.invalidate,
-		LastUsage: snapshot.lastUsage, ForkPending: snapshot.forkPending,
-	}
+	host := s.conversationHostBase(c, chat)
+	host.Model = snapshot.Model
+	host.Problem = snapshot.Problem
+	host.Messages = snapshot.Messages
+	host.TranscriptSeq = snapshot.TranscriptSeq
+	host.Notices = snapshot.Notices
+	host.Ready = snapshot.Ready
+	host.Busy = snapshot.Busy
+	host.Stopping = snapshot.Stopping
+	host.ConfigChanging = snapshot.ConfigChanging
+	host.Permission = snapshot.Permission
+	host.HasOlderHistory = snapshot.HasOlderHistory
+	host.HistoryLoading = snapshot.HistoryLoading
+	host.HistoryDamaged = snapshot.HistoryDamaged
+	host.HistoryProblem = snapshot.HistoryProblem
+	host.HistoryCursorKey = snapshot.HistoryCursorKey
+	host.CanSteer = snapshot.Steering
+	host.Queued = snapshot.Queued
+	host.PausedQueued = snapshot.PausedQueued
+	host.Recovery = snapshot.Recovery
+	host.Thought = snapshot.Thought
+	host.Configs = snapshot.Configs
+	host.Modes = snapshot.Modes
+	host.Mode = snapshot.Mode
+	host.Effort = snapshot.Effort
+	host.Fast = snapshot.Fast
+	host.Ultra = snapshot.Ultra
+	host.AdvancedProblem = snapshot.AdvancedProblem
+	host.Auth = s.authNotice()
+	host.CanAttach = snapshot.Images
+	host.MentionFiles = mentionFiles
+	host.MentionLoading = mentionLoading
+	host.MentionProblem = mentionProblem
+	host.MentionEpoch = mentionEpoch
+	host.MentionRecent = mentionRecent
+	host.MentionRecentEpoch = mentionRecentEpoch
+	host.CanMention = snapshot.Files
+	host.Preparing = s.preparingSubmit()
+	host.LastUsage = snapshot.lastUsage
+	host.ForkPending = snapshot.forkPending
 	if snapshot.login != nil {
 		host.Auth = chrome.AuthNotice{}
 		for _, m := range snapshot.login.methods {
@@ -231,7 +286,7 @@ func (s *ProjectWindow) conversationHost() chrome.ConversationHost {
 	if f := snapshot.fork; f.ID != "" {
 		host.OpenFork = func() {
 			if s.chat == chat {
-				c.sessionManagement(s).Resume(f.ID, f.Workspace)
+				c.resumeSavedSession(s, f.ID, f.Workspace)
 			}
 		}
 	}
@@ -632,10 +687,32 @@ func (s *ProjectWindow) beginFxRead() (fxGen, savedGen uint64) {
 
 func (s *ProjectWindow) readFxInfo(ctx context.Context, fxGen, savedGen uint64) {
 	fxPath := s.coord.fxPathSnapshot()
-	st, _ := fxStatus(ctx, fxPath, s.project)
-	us, _ := fxUsage(ctx, fxPath, s.project)
-	pm, _ := fxPermissions(ctx, fxPath, s.project)
-	sv, svErr := fxSessions(ctx, fxPath, s.project)
+	var (
+		st    *FxStatus
+		us    *FxUsage
+		pm    *FxPermissions
+		sv    []FxSession
+		svErr error
+		wg    sync.WaitGroup
+	)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		st, _ = fxStatus(ctx, fxPath, s.project)
+	}()
+	go func() {
+		defer wg.Done()
+		us, _ = fxUsage(ctx, fxPath, s.project)
+	}()
+	go func() {
+		defer wg.Done()
+		pm, _ = fxPermissions(ctx, fxPath, s.project)
+	}()
+	go func() {
+		defer wg.Done()
+		sv, svErr = fxSessions(ctx, fxPath, s.project)
+	}()
+	wg.Wait()
 	if ctx.Err() != nil {
 		return
 	}
@@ -825,8 +902,17 @@ func (c *Coordinator) openSessionWithFlags(project string, args ...string) *Proj
 				// Re-read, not merely repaint: a ticker that only
 				// invalidates leaves the panel showing its startup
 				// snapshot forever.
-				s.refreshGit()
-				s.refreshFxInfo()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					s.refreshGit()
+				}()
+				go func() {
+					defer wg.Done()
+					s.refreshFxInfo()
+				}()
+				wg.Wait()
 			}
 		}
 	}()

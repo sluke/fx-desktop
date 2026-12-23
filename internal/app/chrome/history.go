@@ -23,7 +23,7 @@ type HistoryState struct {
 	Open, Deleting bool
 	DraftQuery     string
 	ResumeProblem  string
-	List           *ui.ListElement[historyRow, any]
+	List           *ui.ListElement[historyRow, historyListKey]
 	history.Paging
 	// rowCache is the list's rows as last laid out; see historyRowCache.
 	rowCache historyRowCache
@@ -98,25 +98,26 @@ type historyRowsSnapshot struct {
 	rows    []historyRow
 }
 
-// historyGroupKey and historySessionKey are the list's stable item keys. They
-// are distinct types so a session whose ID happens to read like a heading
-// cannot collide with one, and so no key string is built per row.
-type (
-	historyGroupKey   string
-	historySessionKey string
-)
+// historyListKey is the list's stable item key. Group headings and session IDs
+// are separated by the group flag so a session whose ID reads like a heading
+// cannot collide with one, without boxing into an interface or allocating a
+// combined string per row.
+type historyListKey struct {
+	group bool
+	value string
+}
 
-func historyRowKey(entries []HistorySession, r historyRow) any {
+func historyRowKey(entries []HistorySession, r historyRow) historyListKey {
 	if r.group != "" {
-		return historyGroupKey(r.group)
+		return historyListKey{group: true, value: r.group}
 	}
 	if r.id != "" {
-		return historySessionKey(r.id)
+		return historyListKey{value: r.id}
 	}
 	if r.index >= 0 && r.index < len(entries) {
-		return historySessionKey(entries[r.index].ID)
+		return historyListKey{value: entries[r.index].ID}
 	}
-	return historySessionKey("")
+	return historyListKey{}
 }
 
 // historyRows lays entries out under their date headings. It is the cold
@@ -346,7 +347,7 @@ func historyDialog(state *HistoryState, readHistory func() HistoryHost, p Palett
 			})
 
 			ui.Show(func() bool { return len(rowsMemo.Get().rows) > 0 }, func() {
-				state.List = ui.List(func() []historyRow { return rowsMemo.Get().rows }, func(row historyRow) any { return historyRowKey(state.Entries, row) }, func(r historyRow, lr ui.ListRow) {
+				state.List = ui.List(func() []historyRow { return rowsMemo.Get().rows }, func(row historyRow) historyListKey { return historyRowKey(state.Entries, row) }, func(r historyRow, lr ui.ListRow) {
 					if r.group != "" {
 
 						ui.Text(r.group).Style(s.FontSize(TypeControl), s.FontWeight(500), s.TextColor(p.InkMuted), s.Padding(Space6, Space7, Space3, Space7))

@@ -4,6 +4,7 @@
 package fxlive
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -95,6 +96,7 @@ func Parse(raw []byte) (Report, error) {
 		report.Count = &n
 	}
 	budget := parseBudget{}
+	report.Agents = make([]Agent, 0, len(rows))
 	for _, row := range rows {
 		agent, ok := agentFrom(row, "", 0, &budget)
 		if !ok {
@@ -104,7 +106,7 @@ func Parse(raw []byte) (Report, error) {
 	}
 	report.Skipped = budget.skipped
 	report.Partial = budget.partial
-	report.Ambiguous = assignKeys(report.Agents)
+	report.Ambiguous = assignKeys(report.Agents, budget.nodes)
 	return report, nil
 }
 
@@ -120,9 +122,9 @@ type parseBudget struct {
 // cannot address exactly one agent. All base keys are reserved before any
 // suffix is handed out: a real agent called "reviewer#2" must not collide
 // with a generated #2 suffix, and a generated suffix must not be reused.
-func assignKeys(rows []Agent) int {
-	reserved := map[string]bool{}
-	refCount := map[string]int{}
+func assignKeys(rows []Agent, estNodes int) int {
+	reserved := make(map[string]bool, estNodes)
+	refCount := make(map[string]int, estNodes)
 	var collect func([]Agent)
 	collect = func(list []Agent) {
 		for _, agent := range list {
@@ -135,7 +137,7 @@ func assignKeys(rows []Agent) int {
 	}
 	collect(rows)
 
-	used := map[string]bool{}
+	used := make(map[string]bool, estNodes)
 	// nextSuffix remembers where each base stopped looking. Starting at #2
 	// again for every duplicate made N same-named rows cost O(N^2) candidate
 	// strings and allocations (L6a).
@@ -230,7 +232,7 @@ func cliRef(path string) (string, string) {
 	if strings.HasPrefix(path, "-") {
 		return "", "session path cannot start with -"
 	}
-	if len(strings.Split(path, "/")) > fxsessions.MaxRefSegments {
+	if strings.Count(path, "/") >= fxsessions.MaxRefSegments {
 		return "", "session path is deeper than the CLI read adapter accepts"
 	}
 	return "", "session path has characters the CLI cannot address"
@@ -312,22 +314,28 @@ func agentFrom(row map[string]json.RawMessage, parent string, depth int, b *pars
 func jsonString(row map[string]json.RawMessage, keys ...string) string {
 	for _, key := range keys {
 		raw, ok := row[key]
-		if !ok || string(raw) == "null" {
+		if !ok {
 			continue
 		}
-		var text string
-		if json.Unmarshal(raw, &text) == nil {
-			if trimmed := strings.TrimSpace(text); trimmed != "" {
-				return trimmed
+		trimmedRaw := bytes.TrimSpace(raw)
+		if len(trimmedRaw) == 0 || bytes.Equal(trimmedRaw, []byte("null")) {
+			continue
+		}
+		if trimmedRaw[0] == '"' {
+			var text string
+			if json.Unmarshal(trimmedRaw, &text) == nil {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					return trimmed
+				}
 			}
 			continue
 		}
-		var n json.Number
-		dec := json.NewDecoder(strings.NewReader(string(raw)))
-		dec.UseNumber()
-		if dec.Decode(&n) == nil {
-			if trimmed := strings.TrimSpace(n.String()); trimmed != "" {
-				return trimmed
+		// Numeric JSON values (such as updated_at_ms) are accepted without
+		// allocating a json.Decoder + strings.Reader.
+		if (trimmedRaw[0] >= '0' && trimmedRaw[0] <= '9') || trimmedRaw[0] == '-' {
+			var num float64
+			if json.Unmarshal(trimmedRaw, &num) == nil {
+				return string(trimmedRaw)
 			}
 		}
 	}

@@ -421,11 +421,17 @@ type chatSession struct {
 	historyPages     bool
 	historyNewestEnd bool
 	historyCursor    json.RawMessage
+	historyCursorKey string
 	historyVisited   map[string]struct{}
 	historyDamaged   bool
 	historyLoading   bool
 	historyProblem   string
 	historyGen       uint64
+	// lastAssistantID/RowID memoize the most recently appended streaming assistant
+	// row so consecutive agent_message_chunk frames avoid key string allocation
+	// and byID map lookup.
+	lastAssistantID    string
+	lastAssistantRowID uint64
 	// detached marks the throwaway session buildHistoryPage replays an
 	// older page into. It is never rendered, so markMessageDirtyLocked
 	// skips the viewDirty map inserts a live session would need.
@@ -916,6 +922,11 @@ func (c *chatSession) snapshotForView() chatSnapshot {
 
 func (c *chatSession) snapshotLocked(messages []conversation.Message) chatSnapshot {
 	st := c.statusLocked()
+	if len(c.historyCursor) == 0 {
+		c.historyCursorKey = ""
+	} else if string(c.historyCursor) != c.historyCursorKey {
+		c.historyCursorKey = string(c.historyCursor)
+	}
 	s := chatSnapshot{login: c.login, loginRunning: c.login != nil && c.login.running, failed: c.failed, lastUsage: c.lastUsage, fork: c.fork, forkPending: c.forkAfter || c.forking,
 		Ready: st.Ready, Busy: st.Busy, Stopping: st.Stopping, ConfigChanging: st.ConfigChanging,
 		Problem: st.Problem, Model: st.Model, Mode: st.Mode, SessionID: st.SessionID,
@@ -936,7 +947,7 @@ func (c *chatSession) snapshotLocked(messages []conversation.Message) chatSnapsh
 		HistoryLoading:   c.historyLoading,
 		HistoryDamaged:   c.historyDamaged,
 		HistoryProblem:   c.historyProblem,
-		HistoryCursorKey: string(c.historyCursor),
+		HistoryCursorKey: c.historyCursorKey,
 	}
 	if c.permission != nil {
 		p := *c.permission
@@ -1030,7 +1041,11 @@ func (c *chatSession) syncViewLocked() {
 	if c.viewFullSync {
 		c.viewMessages = append(c.viewMessages[:0], c.messages...)
 		c.viewFullSync = false
-		clear(c.viewDirty)
+		if len(c.viewDirty) > 64 {
+			c.viewDirty = nil
+		} else {
+			clear(c.viewDirty)
+		}
 		c.syncViewBufferLocked()
 		return
 	}
@@ -1052,14 +1067,18 @@ func (c *chatSession) syncViewLocked() {
 			c.viewMessages[index] = c.messages[index]
 		}
 	}
-	clear(c.viewDirty)
+	if len(c.viewDirty) > 64 {
+		c.viewDirty = nil
+	} else {
+		clear(c.viewDirty)
+	}
 }
 
 func (c *chatSession) markMessageDirtyLocked(index int) {
 	if index >= 0 && index < len(c.messages) {
 		c.messages[index].Version++
 	}
-	if c.detached {
+	if c.detached || c.viewFullSync || index >= len(c.viewMessages) {
 		return
 	}
 	if c.viewDirty == nil {
@@ -1081,7 +1100,11 @@ func (c *chatSession) finishMessagesLocked() {
 		c.messages[i].Done = true
 		c.markMessageDirtyLocked(i)
 	}
-	clear(c.streams)
+	if len(c.streams) > 16 {
+		c.streams = nil
+	} else {
+		clear(c.streams)
+	}
 	for i := range c.reopenedRows {
 		c.messages[i].Done = true
 		c.markMessageDirtyLocked(i)
@@ -2190,6 +2213,45 @@ func (c *chatSession) event(p acp.Packet) {
 	c.applySessionUpdate(p.Params, false)
 }
 
+// updateContent decodes sessionUpdate.content in a single JSON pass: message
+// and thought chunks carry an object {"type":"text","text":"..."} decoded
+// inline, while tool calls carry an array retained for toolContent.
+type updateContent struct {
+	hasText bool
+	kind    string
+	text    string
+	raw     json.RawMessage
+}
+
+func (u *updateContent) UnmarshalJSON(b []byte) error {
+	start, end := 0, len(b)
+	for start < end && (b[start] == ' ' || b[start] == '\t' || b[start] == '\r' || b[start] == '\n') {
+		start++
+	}
+	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\r' || b[end-1] == '\n') {
+		end--
+	}
+	trimmed := b[start:end]
+	if len(trimmed) == 0 || (len(trimmed) == 4 && string(trimmed) == "null") {
+		return nil
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return err
+		}
+		u.hasText = true
+		u.kind = obj.Type
+		u.text = obj.Text
+		return nil
+	}
+	u.raw = append(u.raw[:0], trimmed...)
+	return nil
+}
+
 // Historical updates are reduced on a detached session. Share text and tool
 // decoding with the newest page but never replay session state or usage.
 func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
@@ -2209,7 +2271,7 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 			Status        string          `json:"status"`
 			RawInput      json.RawMessage `json:"rawInput"`
 			CommandResult json.RawMessage `json:"command_result"`
-			Content       json.RawMessage `json:"content"`
+			Content       updateContent   `json:"content"`
 			// usage_update carries provider-confirmed context usage:
 			// {"sessionUpdate":"usage_update","used":N,"size":N}.
 			Used              int `json:"used"`
@@ -2245,38 +2307,61 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 			params.SessionID = c.sessionID
 		}
 	}
+	// Pre-parse all JSON sub-payloads outside c.mu so large tool inputs, outputs,
+	// diffs, shell envelopes, and steering metadata never stall frame snapshots.
+	var preToolCmd string
+	var preCmdFacts conversation.ShellResult
+	var preCmdCommand string
+	var preCmdOK bool
 	var preParsedTool bool
 	var preToolText string
 	var preToolDiff *conversation.DiffInfo
-	if (u.Kind == "tool_call" || u.Kind == "tool_call_update") && !u.Meta.Fx.Tool.Internal && len(u.Content) > 0 && (u.Kind == "tool_call" || u.ToolID != "") {
-		// Decode tool content and compute diffs outside c.mu so large tool
-		// payloads cannot stall frame snapshots or Close.
-		c.mu.Lock()
-		closedOrWrong := c.closed || (c.sessionID != "" && params.SessionID != c.sessionID)
-		_, hiddenTool := c.byID["hidden-tool:"+u.ToolID]
-		c.mu.Unlock()
-		if closedOrWrong {
-			return
-		}
-		if u.Kind == "tool_call" || !hiddenTool {
-			preToolText, preToolDiff = toolContent(u.Content)
-			preParsedTool = true
-		}
-	}
-	// Decode text/thought content outside c.mu for the same reason tool
-	// content is pre-parsed above: a replayed 100k-char chunk must not hold
-	// the lock (and stall a frame snapshot) while its bytes are scanned.
-	var preContentType, preContentText string
-	var preContentOK bool
+	var preShellFacts conversation.ShellResult
+	var preShellShown string
+	var preShellOK bool
+	var preIsSteer bool
+	var preSteerReqID string
+
 	switch u.Kind {
-	case "agent_message_chunk", "user_message_chunk", "agent_thought_chunk":
-		if len(u.Content) > 0 {
-			var content struct{ Type, Text string }
-			if json.Unmarshal(u.Content, &content) == nil {
-				preContentType, preContentText, preContentOK = content.Type, content.Text, true
+	case "user_message_chunk":
+		if u.Content.hasText && u.Content.kind == "text" && u.Content.text != "" && len(u.Meta.Fx.Steering) > 0 {
+			preIsSteer, preSteerReqID = parseSteeringMeta(u.Meta.Fx.Steering)
+		}
+	case "tool_call", "tool_call_update":
+		if !u.Meta.Fx.Tool.Internal && (u.Kind == "tool_call" || u.ToolID != "") {
+			if len(u.RawInput) > 0 {
+				preToolCmd = toolCommand(u.RawInput)
+			}
+			if len(u.CommandResult) > 0 {
+				preCmdFacts, preCmdCommand, preCmdOK = shellCommandResult(u.CommandResult)
+			}
+			if len(u.Content.raw) > 0 {
+				parseContent := u.Kind == "tool_call" || historical
+				if !parseContent {
+					c.mu.Lock()
+					closedOrWrong := c.closed || (c.sessionID != "" && params.SessionID != c.sessionID)
+					_, hiddenTool := c.byID["hidden-tool:"+u.ToolID]
+					c.mu.Unlock()
+					if closedOrWrong {
+						return
+					}
+					parseContent = !hiddenTool
+				}
+				if parseContent {
+					preToolText, preToolDiff = toolContent(u.Content.raw)
+					preParsedTool = true
+					if len(preToolText) > 0 {
+						trimmed := strings.TrimLeft(preToolText, " \t\r\n")
+						if len(trimmed) > 0 && trimmed[0] == '{' {
+							preShellFacts, preShellShown, preShellOK = shellResult(preToolText)
+						}
+					}
+				}
 			}
 		}
 	}
+
+	preContentType, preContentText, preContentOK := u.Content.kind, u.Content.text, u.Content.hasText
 	c.mu.Lock()
 	if c.closed || (c.sessionID != "" && params.SessionID != c.sessionID) {
 		c.mu.Unlock()
@@ -2299,12 +2384,18 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 		for _, command := range u.Commands {
 			names = append(names, command.Name)
 		}
-		c.noteCommandsLocked(params.SessionID, names)
+		changed := c.noteCommandsLocked(params.SessionID, names)
 		c.mu.Unlock()
-		c.invalidate()
+		if changed || recoveryChanged {
+			c.invalidate()
+		}
 		return
 	case "agent_thought_chunk":
 		if preContentOK && preContentType == "text" && preContentText != "" {
+			if c.thought == preContentText && !recoveryChanged {
+				c.mu.Unlock()
+				return
+			}
 			c.thought = preContentText
 			chatOnly = !recoveryChanged
 		} else if !recoveryChanged {
@@ -2324,26 +2415,33 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 				}
 				break
 			}
-			isSteer, steerReqID := parseSteeringMeta(u.Meta.Fx.Steering)
-			if consumed, mutated := c.matchUserEchoDetailLocked(u.MessageID, isSteer, steerReqID, preContentText); consumed {
+			if consumed, mutated := c.matchUserEchoDetailLocked(u.MessageID, preIsSteer, preSteerReqID, preContentText); consumed {
 				// A confirmed echo or overflow/conflict may have released or updated remote rows.
 				if !recoveryChanged && !mutated {
 					c.mu.Unlock()
 					return
 				}
 			} else {
-				c.appendRemoteUserLocked(u.MessageID, steerReqID, 0, preContentText)
+				c.appendRemoteUserLocked(u.MessageID, preSteerReqID, 0, preContentText)
 			}
 			chatOnly = !recoveryChanged && prevCount > 0
 			break
 		}
-		key := "assistant:" + u.MessageID
-		index, ok := c.byID[key]
-		if ok && index != len(c.messages)-1 {
-			index = c.appendLocked("assistant", key, "")
-		}
-		if !ok {
-			index = c.appendLocked("assistant", key, "")
+		var index int
+		lastIdx := len(c.messages) - 1
+		if lastIdx >= 0 && c.lastAssistantRowID != 0 && c.messages[lastIdx].ID == c.lastAssistantRowID && c.lastAssistantID == u.MessageID {
+			index = lastIdx
+		} else {
+			key := "assistant:" + u.MessageID
+			var ok bool
+			index, ok = c.byID[key]
+			if ok && index != lastIdx {
+				index = c.appendLocked("assistant", key, "")
+			} else if !ok {
+				index = c.appendLocked("assistant", key, "")
+			}
+			c.lastAssistantID = u.MessageID
+			c.lastAssistantRowID = c.messages[index].ID
 		}
 		c.appendStreamText(index, preContentText)
 		chatOnly = !recoveryChanged && prevCount > 0
@@ -2392,24 +2490,30 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 		// preview never gets far enough to show it. Keep the command when
 		// the call is announced, so even a running row has something to
 		// show behind its chevron.
-		if cmd := toolCommand(u.RawInput); cmd != "" {
-			m.Command = cmd
+		if preToolCmd != "" {
+			m.Command = preToolCmd
 		}
 		if u.Name == "shell" || m.Command != "" {
 			if m.Shell == nil {
 				m.Shell = &conversation.ShellResult{}
 			}
 		}
-		if len(u.Content) > 0 {
+		if len(u.Content.raw) > 0 {
 			var text string
 			var diff *conversation.DiffInfo
 			if preParsedTool {
 				text, diff = preToolText, preToolDiff
 			} else {
-				text, diff = toolContent(u.Content)
+				text, diff = toolContent(u.Content.raw)
 			}
 			if m.Shell != nil {
-				if facts, shown, ok := shellResult(text); ok {
+				if preParsedTool {
+					if preShellOK {
+						facts := preShellFacts
+						m.Shell = &facts
+						text = preShellShown
+					}
+				} else if facts, shown, ok := shellResult(text); ok {
 					// The envelope is fx's bookkeeping, not the payload:
 					// its flags are kept, its text is dropped in favour of
 					// the command (or the output it carried, if complete).
@@ -2419,7 +2523,8 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 			}
 			m.Text, m.Diff = text, diff
 		}
-		if facts, command, ok := shellCommandResult(u.CommandResult); ok {
+		if preCmdOK {
+			facts := preCmdFacts
 			if m.Shell != nil {
 				facts.Truncated = facts.Truncated || m.Shell.Truncated
 				facts.Incomplete = facts.Incomplete || m.Shell.Incomplete
@@ -2430,7 +2535,7 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 			}
 			m.Shell = &facts
 			if m.Command == "" {
-				m.Command = command
+				m.Command = preCmdCommand
 			}
 		}
 		m.Done = m.Status == "completed" || m.Status == "failed" || m.Status == "cancelled"
@@ -2460,20 +2565,30 @@ func (c *chatSession) applySessionUpdate(raw json.RawMessage, historical bool) {
 		// the directory. In paged history loads, fx also emits an empty
 		// session_info_update marked _meta.fx.historyNewestEnd to delimit the
 		// newest page from late tool-title renames.
+		prevNewest, prevTitle := c.historyNewestEnd, c.title
 		if params.Meta.Fx.HistoryNewestEnd {
 			c.historyNewestEnd = true
 		}
 		if title := strings.TrimSpace(u.Title); title != "" {
 			c.title = title
 		}
+		if c.historyNewestEnd == prevNewest && c.title == prevTitle && !recoveryChanged {
+			c.mu.Unlock()
+			return
+		}
 	case "usage_update":
 		// fx only sends this once the context window is known; keep the
 		// last good value if a later update is missing one.
+		prevUsed, prevTotal := c.contextUsed, c.contextTotal
 		if u.Used > 0 {
 			c.contextUsed = u.Used
 		}
 		if u.Size > 0 {
 			c.contextTotal = u.Size
+		}
+		if c.contextUsed == prevUsed && c.contextTotal == prevTotal && !recoveryChanged {
+			c.mu.Unlock()
+			return
 		}
 	case "notice":
 		start := 0
@@ -2808,10 +2923,13 @@ func bareCompact(text string, images []promptImage, mentions []promptMention) bo
 	return strings.TrimSpace(text) == "/compact" && len(images) == 0 && len(mentions) == 0
 }
 
-func (c *chatSession) noteCommandsLocked(sessionID string, names []string) {
+func (c *chatSession) noteCommandsLocked(sessionID string, names []string) bool {
 	if sessionID != "" && c.sessionID != "" && sessionID != c.sessionID {
-		return
+		return false
 	}
+	prevSession := c.commandSession
+	prevCompact := c.compactAdvertised
+	prevRename := c.renameAdvertised
 	c.commandSession = sessionID
 	c.compactAdvertised = false
 	c.renameAdvertised = false
@@ -2823,6 +2941,7 @@ func (c *chatSession) noteCommandsLocked(sessionID string, names []string) {
 			c.renameAdvertised = true
 		}
 	}
+	return c.commandSession != prevSession || c.compactAdvertised != prevCompact || c.renameAdvertised != prevRename
 }
 
 func (c *chatSession) bindCommandSessionLocked() {

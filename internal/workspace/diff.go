@@ -88,11 +88,15 @@ func CompareTexts(oldText, newText string) TextDiff {
 	if len(midOld)*len(midNext) > MaxDiffCells {
 		return TextDiff{Lines: previewUncompared(old, next), Truncated: true, ComparisonSkipped: true}
 	}
-	lines := make([]DiffLine, 0, head+len(midOld)+len(midNext)+tail)
+	midDiff := lcsDiff(midOld, midNext)
+	if head == 0 && tail == 0 {
+		return TextDiff{Lines: midDiff}
+	}
+	lines := make([]DiffLine, 0, head+len(midDiff)+tail)
 	for _, line := range old[:head] {
 		lines = append(lines, DiffLine{Kind: DiffContext, Text: line})
 	}
-	lines = append(lines, lcsDiff(midOld, midNext)...)
+	lines = append(lines, midDiff...)
 	for _, line := range old[len(old)-tail:] {
 		lines = append(lines, DiffLine{Kind: DiffContext, Text: line})
 	}
@@ -143,13 +147,7 @@ func scanLinesBudget(s string, maxBytes, maxLines int) ([]string, bool) {
 		if end > len(body) {
 			end = len(body)
 		}
-		nl := -1
-		for j := i; j < end; j++ {
-			if body[j] == '\n' {
-				nl = j
-				break
-			}
-		}
+		nl := strings.IndexByte(body[i:end], '\n')
 		if nl < 0 {
 			if end < len(body) {
 				// The budget cut this line; keep only complete runes.
@@ -159,6 +157,7 @@ func scanLinesBudget(s string, maxBytes, maxLines int) ([]string, bool) {
 			lines = append(lines, body[i:end])
 			return lines, false
 		}
+		nl += i
 		lines = append(lines, body[i:nl])
 		used += nl - i + 1
 		i = nl + 1
@@ -184,10 +183,147 @@ func validUTF8Prefix(s string) string {
 	return s
 }
 
-// lcsDiff is the classic dynamic-programming LCS over lines: walk both
-// sequences, emit a context line when they agree and otherwise emit the side
-// the table says moves the comparison forward.
+// hashLines computes fast FNV-64a fingerprints for each line so diff matching
+// rejects mismatched lines in a single integer comparison instead of touching
+// both string bodies.
+func hashLines(lines []string) []uint64 {
+	hashes := make([]uint64, len(lines))
+	for i, s := range lines {
+		var h uint64 = 14695981039346656037
+		for j := 0; j < len(s); j++ {
+			h ^= uint64(s[j])
+			h *= 1099511628211
+		}
+		hashes[i] = h
+	}
+	return hashes
+}
+
+// lcsDiff computes an optimal shortest edit script over lines. It first tries
+// Myers' O((N+M)D) algorithm with hashed line comparisons, which is much faster
+// and allocates far less memory than the quadratic DP table for typical edits.
+// If the edit distance exceeds the bounded trace budget (a large near-total
+// rewrite), it falls back to the flat uint16 LCS table.
 func lcsDiff(a, b []string) []DiffLine {
+	n, m := len(a), len(b)
+	if n == 0 {
+		out := make([]DiffLine, m)
+		for j, line := range b {
+			out[j] = DiffLine{Kind: DiffAdd, Text: line}
+		}
+		return out
+	}
+	if m == 0 {
+		out := make([]DiffLine, n)
+		for i, line := range a {
+			out[i] = DiffLine{Kind: DiffDel, Text: line}
+		}
+		return out
+	}
+	ha := hashLines(a)
+	hb := hashLines(b)
+	maxD := n + m
+	if maxD > 512 {
+		maxD = 512
+	}
+	if out, ok := myersDiff(a, b, ha, hb, maxD); ok {
+		return out
+	}
+	return lcsDiffDP(a, b, ha, hb)
+}
+
+func myersDiff(a, b []string, ha, hb []uint64, maxD int) ([]DiffLine, bool) {
+	n, m := len(a), len(b)
+	offset := maxD
+	v := make([]int32, 2*maxD+1)
+	initCap := 64
+	if maxD < 16 {
+		initCap = (maxD + 1) * (maxD + 2) / 2
+	}
+	trace := make([]int32, 0, initCap)
+
+	foundD := -1
+	for d := 0; d <= maxD; d++ {
+		if need := len(trace) + d + 1; need > cap(trace) {
+			newCap := cap(trace) * 2
+			if newCap < need {
+				newCap = need
+			}
+			grown := make([]int32, len(trace), newCap)
+			copy(grown, trace)
+			trace = grown
+		}
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+				x = int(v[offset+k+1])
+			} else {
+				x = int(v[offset+k-1]) + 1
+			}
+			y := x - k
+			for x < n && y < m && ha[x] == hb[y] && a[x] == b[y] {
+				x++
+				y++
+			}
+			v[offset+k] = int32(x)
+			trace = append(trace, int32(x))
+			if x == n && y == m {
+				foundD = d
+				break
+			}
+		}
+		if foundD >= 0 {
+			break
+		}
+	}
+	if foundD < 0 {
+		return nil, false
+	}
+
+	out := make([]DiffLine, 0, (n+m+foundD)/2)
+	x, y := n, m
+	for d := foundD; d > 0; d-- {
+		k := x - y
+		prevBase := (d - 1) * d / 2
+		var prevK int
+		if k == -d || (k != d && trace[prevBase+(k-1+d-1)/2] < trace[prevBase+(k+1+d-1)/2]) {
+			prevK = k + 1
+		} else {
+			prevK = k - 1
+		}
+		prevX := int(trace[prevBase+(prevK+d-1)/2])
+		prevY := prevX - prevK
+		midX, midY := prevX, prevY
+		if prevK == k+1 {
+			midY++
+		} else {
+			midX++
+		}
+		for x > midX && y > midY {
+			x--
+			y--
+			out = append(out, DiffLine{Kind: DiffContext, Text: a[x]})
+		}
+		if prevK == k+1 {
+			y--
+			out = append(out, DiffLine{Kind: DiffAdd, Text: b[y]})
+		} else {
+			x--
+			out = append(out, DiffLine{Kind: DiffDel, Text: a[x]})
+		}
+	}
+	for x > 0 && y > 0 {
+		x--
+		y--
+		out = append(out, DiffLine{Kind: DiffContext, Text: a[x]})
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, true
+}
+
+func lcsDiffDP(a, b []string, ha, hb []uint64) []DiffLine {
 	n, m := len(a), len(b)
 	stride := m + 1
 	// table[i*stride+j] = length of the LCS of a[i:] and b[j:].
@@ -198,9 +334,10 @@ func lcsDiff(a, b []string) []DiffLine {
 		row := i * stride
 		next := row + stride
 		ai := a[i]
+		hai := ha[i]
 		for j := m - 1; j >= 0; j-- {
 			switch {
-			case ai == b[j]:
+			case hai == hb[j] && ai == b[j]:
 				table[row+j] = table[next+j+1] + 1
 			case table[next+j] >= table[row+j+1]:
 				table[row+j] = table[next+j]
@@ -215,7 +352,7 @@ func lcsDiff(a, b []string) []DiffLine {
 	for i < n && j < m {
 		row := i * stride
 		switch {
-		case a[i] == b[j]:
+		case ha[i] == hb[j] && a[i] == b[j]:
 			out = append(out, DiffLine{Kind: DiffContext, Text: a[i]})
 			i++
 			j++
@@ -253,22 +390,40 @@ func ClassifyUnifiedDiff(text string) ([]DiffLine, int) {
 	// kind: a removed line whose text starts with "--" (an SQL comment, a
 	// Markdown rule) reads "---…" and is still a deletion, not a file header.
 	oldLeft, newLeft := 0, 0
-	for line := range strings.Lines(text) {
-		line = strings.TrimRight(strings.TrimSuffix(line, "\n"), "\r")
-		kind := UnifiedLineKind(line)
+	body := strings.TrimSuffix(text, "\n")
+	for rem := body; len(out) < visible; {
+		var line string
+		nl := strings.IndexByte(rem, '\n')
+		if nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = ""
+		}
+		for len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		var kind string
 		switch {
 		case oldLeft > 0 || newLeft > 0:
-			switch {
-			case strings.HasPrefix(line, "+"):
-				kind = DiffAdd
-				newLeft--
-			case strings.HasPrefix(line, "-"):
-				kind = DiffDel
-				oldLeft--
-			case strings.HasPrefix(line, "\\"):
-				// "\ No newline at end of file" belongs to neither side.
-				kind = DiffContext
-			default:
+			if len(line) > 0 {
+				switch line[0] {
+				case '+':
+					kind = DiffAdd
+					newLeft--
+				case '-':
+					kind = DiffDel
+					oldLeft--
+				case '\\':
+					// "\ No newline at end of file" belongs to neither side.
+					kind = DiffContext
+				default:
+					kind = DiffContext
+					oldLeft--
+					newLeft--
+				}
+			} else {
 				kind = DiffContext
 				oldLeft--
 				newLeft--
@@ -277,11 +432,14 @@ func ClassifyUnifiedDiff(text string) ([]DiffLine, int) {
 				// The body disagrees with its header; stop trusting counts.
 				oldLeft, newLeft = 0, 0
 			}
-		case strings.HasPrefix(line, "@@ "):
+		case len(line) >= 3 && line[0] == '@' && line[1] == '@' && line[2] == ' ':
+			kind = DiffContext
 			oldLeft, newLeft = hunkLineCounts(line)
+		default:
+			kind = UnifiedLineKind(line)
 		}
 		out = append(out, DiffLine{Kind: kind, Text: line})
-		if len(out) == visible {
+		if nl < 0 {
 			break
 		}
 	}
@@ -292,9 +450,34 @@ func ClassifyUnifiedDiff(text string) ([]DiffLine, int) {
 // A count left out is 1. A header that is not this two-sided form (a merge's
 // "@@@") yields zero counts, and its lines fall back to UnifiedLineKind.
 func hunkLineCounts(header string) (oldLines, newLines int) {
-	fields := strings.Fields(header)
-	if len(fields) < 4 || fields[0] != "@@" || fields[3] != "@@" ||
-		!strings.HasPrefix(fields[1], "-") || !strings.HasPrefix(fields[2], "+") {
+	nextField := func(s string) (field, rest string, ok bool) {
+		i := 0
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			return "", "", false
+		}
+		j := i
+		for j < len(s) && s[j] != ' ' && s[j] != '\t' {
+			j++
+		}
+		return s[i:j], s[j:], true
+	}
+	f0, rest, ok := nextField(header)
+	if !ok || f0 != "@@" {
+		return 0, 0
+	}
+	f1, rest, ok := nextField(rest)
+	if !ok || len(f1) == 0 || f1[0] != '-' {
+		return 0, 0
+	}
+	f2, rest, ok := nextField(rest)
+	if !ok || len(f2) == 0 || f2[0] != '+' {
+		return 0, 0
+	}
+	f3, _, ok := nextField(rest)
+	if !ok || f3 != "@@" {
 		return 0, 0
 	}
 	count := func(span string) (int, bool) {
@@ -302,11 +485,12 @@ func hunkLineCounts(header string) (oldLines, newLines int) {
 		if !found {
 			return 1, true
 		}
-		n := 0
 		if lines == "" {
 			return 0, false
 		}
-		for _, c := range lines {
+		n := 0
+		for i := 0; i < len(lines); i++ {
+			c := lines[i]
 			// The bound only keeps the sum from overflowing. A hunk longer
 			// than the display cap is still a hunk.
 			if c < '0' || c > '9' || n > 1<<28 {
@@ -316,8 +500,8 @@ func hunkLineCounts(header string) (oldLines, newLines int) {
 		}
 		return n, true
 	}
-	a, okA := count(fields[1])
-	b, okB := count(fields[2])
+	a, okA := count(f1)
+	b, okB := count(f2)
 	if !okA || !okB {
 		return 0, 0
 	}

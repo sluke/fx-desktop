@@ -282,10 +282,10 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 			draft.Set(model)
 		}
 	})
-	ui.Watch(func() string {
+	ui.Watch(func() uint64 {
 		revision()
-		return attachmentDynamicKey(state.Attachments)
-	}, func(_, _ string) {
+		return attachmentFingerprint(state.Attachments)
+	}, func(_, _ uint64) {
 		attachRev.Update(func(v uint64) uint64 { return v + 1 })
 	})
 	send := func(text string) bool {
@@ -676,11 +676,11 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 						state.Input.Focus()
 					})
 					if state.AdvancedOpen {
-						ui.DynamicOn(func() string { return configPanelDynamicKey(current(), state) }, func(string) {
+						ui.DynamicOn(func() uint64 { return configPanelFingerprint(current(), state) }, func(uint64) {
 							advancedSettings(state, current(), p)
 						})
 					} else if state.ConfigListOpen {
-						ui.DynamicOn(func() string { return configPanelDynamicKey(current(), state) }, func(string) {
+						ui.DynamicOn(func() uint64 { return configPanelFingerprint(current(), state) }, func(uint64) {
 							configOverview(state, current, p)
 						})
 					} else if state.ConfigOpen != "" {
@@ -717,23 +717,25 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 					})
 				})
 				composer.Children(func() {
-					ui.DynamicOn(func() string {
+					ui.DynamicOn(func() uint64 {
 						attachRev.Get()
 						revision()
 						h := current()
-						if !h.CanAttach {
-							return ""
+						if !h.CanAttach || len(state.Attachments) == 0 {
+							return 0
 						}
-						return attachmentDynamicKey(state.Attachments)
-					}, func(key string) {
-						if key == "" || !current().CanAttach {
+						return attachmentFingerprint(state.Attachments)
+					}, func(key uint64) {
+						if key == 0 || !current().CanAttach {
 							return
 						}
 						attachmentsRow(state, current(), p)
 					})
 					var field *ui.TextAreaElement
 					mentionRevision := ui.NewSignal(uint64(0))
+					mentionActive := ui.NewSignal(state.MentionActive)
 					refreshMentions := func() {
+						mentionActive.Set(state.MentionActive)
 						mentionRevision.Update(func(version uint64) uint64 { return version + 1 })
 					}
 					syncMention := func(readCaret bool) {
@@ -793,8 +795,13 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 								if edited := current().DraftEdited; edited != nil {
 									edited()
 								}
+								wasOpen := state.MentionOpen
+								prevQuery := state.MentionQuery
+								prevActive := state.MentionActive
 								followMention(state, current(), field)
-								refreshMentions()
+								if state.MentionOpen || wasOpen || state.MentionQuery != prevQuery || state.MentionActive != prevActive {
+									refreshMentions()
+								}
 							}
 						})
 						field.Label("Message fx").Style(style.MinHeight(32), style.Grow(1), style.MinWidth(0), style.Background(p.Surface), style.BorderWidth(0), style.FontSize(configLabelSize), style.Padding(Space2, Space1)).Ref(&state.Input).AutoFocus()
@@ -819,19 +826,35 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 								})
 						})
 					})
-					ui.DynamicOn(func() string {
-						men := mentionRevision.Get()
+					type mentionPickerKey struct {
+						open        bool
+						canMention  bool
+						loading     bool
+						problem     string
+						epoch       uint64
+						recentEpoch uint64
+						query       string
+					}
+					ui.DynamicOn(func() mentionPickerKey {
+						mentionRevision.Get()
 						if !state.MentionOpen {
-							return "closed"
+							return mentionPickerKey{}
 						}
 						h := current()
-						return fmt.Sprintf("open\x1e%d\x1e%t\x1e%t\x1e%s\x1e%d\x1e%s\x1e%d",
-							men, h.CanMention, h.MentionLoading, h.MentionProblem, h.MentionEpoch, state.MentionQuery, state.MentionActive)
-					}, func(key string) {
-						if key == "closed" {
+						return mentionPickerKey{
+							open:        true,
+							canMention:  h.CanMention,
+							loading:     h.MentionLoading,
+							problem:     h.MentionProblem,
+							epoch:       h.MentionEpoch,
+							recentEpoch: h.MentionRecentEpoch,
+							query:       state.MentionQuery,
+						}
+					}, func(key mentionPickerKey) {
+						if !key.open {
 							return
 						}
-						mentionPicker(state, current(), p, accept)
+						mentionPicker(state, current(), p, mentionActive, accept)
 					})
 
 					ui.DynamicOn(func() string {
@@ -850,24 +873,17 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 					// to fit: an item that does not fit is left out, because a
 					// segmented control squeezed by a few points drew "Cod"
 					// for "Code" (§4.4).
+					hasDraft := ui.NewMemo(func() bool {
+						return strings.TrimSpace(draft.Get()) != ""
+					})
 					row := ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(composerRowGap))
 					rowSize := row.Size()
 					row.Children(func() {
-						ui.DynamicOn(func() struct {
-							key   string
-							width float32
-						} {
+						ui.DynamicOn(func() composerRowKey {
 							h := current()
 							configRevision.Get()
-							hasDraft := strings.TrimSpace(draft.Get()) != ""
-							return struct {
-								key   string
-								width float32
-							}{composerRowDynamicKeyWithDraft(h, state, hasDraft), rowSize.Get().Width}
-						}, func(key struct {
-							key   string
-							width float32
-						}) {
+							return makeComposerRowKey(h, state, hasDraft.Get(), rowSize.Get().Width)
+						}, func(key composerRowKey) {
 							rowWidth := key.width
 							h := current()
 							fit := fitComposerRow(h, state, rowWidth, width)
@@ -919,7 +935,7 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 								Disabled(func() bool {
 									h := current()
 									return !h.Ready || h.ConfigChanging || h.Preparing || h.Busy && len(state.Attachments) > 0 ||
-										strings.TrimSpace(draft.Get()) == "" && len(state.Attachments) == 0
+										!hasDraft.Get() && len(state.Attachments) == 0
 								}).OnClick(func() { dismissMention(state); refreshMentions(); send(state.Draft) }).
 								Children(func() {
 
@@ -935,12 +951,87 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 	})
 }
 
-func attachmentDynamicKey(attachments []Attachment) string {
-	var b strings.Builder
-	for _, a := range attachments {
-		fmt.Fprintf(&b, "%d\x1e%s\x1f", a.ID, a.Name)
+func attachmentFingerprint(attachments []Attachment) uint64 {
+	if len(attachments) == 0 {
+		return 0
 	}
-	return b.String()
+	h := fnvInit()
+	for _, a := range attachments {
+		h = fnvUint64(h, a.ID)
+		h = fnvStr(h, a.Name)
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
+type composerRowKey struct {
+	busy            bool
+	stopping        bool
+	recovery        string
+	hasThought      bool
+	preparing       bool
+	hasPerm         bool
+	permQuestions   bool
+	queued          int
+	pausedQueued    int
+	attachments     int
+	canSteer        bool
+	configChanging  bool
+	hasCancelConfig bool
+	problem         string
+	ready           bool
+	hasSwitchWS     bool
+	hasDraft        bool
+	configOpen      string
+	configsHash     uint64
+	width           float32
+}
+
+func makeComposerRowKey(h ConversationHost, state *ConversationState, hasDraft bool, width float32) composerRowKey {
+	return composerRowKey{
+		busy:            h.Busy,
+		stopping:        h.Stopping,
+		recovery:        h.Recovery,
+		hasThought:      h.Thought != "",
+		preparing:       h.Preparing,
+		hasPerm:         h.Permission != nil,
+		permQuestions:   h.Permission != nil && len(h.Permission.Questions) > 0,
+		queued:          h.Queued,
+		pausedQueued:    h.PausedQueued,
+		attachments:     len(state.Attachments),
+		canSteer:        h.CanSteer,
+		configChanging:  h.ConfigChanging,
+		hasCancelConfig: h.CancelConfig != nil,
+		problem:         h.Problem,
+		ready:           h.Ready,
+		hasSwitchWS:     h.SwitchWorkspace != nil,
+		hasDraft:        hasDraft,
+		configOpen:      state.ConfigOpen,
+		configsHash:     composerConfigsFingerprint(h.Configs),
+		width:           width,
+	}
+}
+
+func composerConfigsFingerprint(configs []ConfigOption) uint64 {
+	h := fnvInit()
+	for _, o := range configs {
+		if o.Category == "mode" || o.ID == "mode" {
+			continue
+		}
+		h = fnvStr(h, o.ID)
+		h = fnvStr(h, o.Name)
+		h = fnvStr(h, o.CurrentValue)
+		h = fnvStr(h, choiceLabel(o, o.CurrentValue))
+	}
+	if mode, ok := ModeConfig(configs); ok {
+		h = fnvByte(h, 0xff)
+		h = fnvStr(h, mode.ID)
+		h = fnvStr(h, permissionButtonLabel(mode))
+		h = fnvInt(h, len(mode.Options))
+	}
+	return h
 }
 
 // composerRowDynamicKey fingerprints only what the composer's control row
@@ -951,8 +1042,8 @@ func composerRowDynamicKey(h ConversationHost, state *ConversationState) string 
 
 func composerRowDynamicKeyWithDraft(h ConversationHost, state *ConversationState, hasDraft bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "busy=%t\x1estop=%t\x1erec=%s\x1ethought=%s\x1eprep=%t\x1eperm=%t\x1eq=%d\x1epq=%d\x1eatt=%d\x1esteer=%t\x1ecfgchg=%t\x1eprob=%s\x1eready=%t\x1esw=%t\x1edraft=%t\x1ecfg=%s\x1e",
-		h.Busy, h.Stopping, h.Recovery, h.Thought, h.Preparing, h.Permission != nil, h.Queued, h.PausedQueued,
+	fmt.Fprintf(&b, "busy=%t\x1estop=%t\x1erec=%s\x1ethought=%t\x1eprep=%t\x1eperm=%t\x1eq=%d\x1epq=%d\x1eatt=%d\x1esteer=%t\x1ecfgchg=%t\x1eprob=%s\x1eready=%t\x1esw=%t\x1edraft=%t\x1ecfg=%s\x1e",
+		h.Busy, h.Stopping, h.Recovery, h.Thought != "", h.Preparing, h.Permission != nil, h.Queued, h.PausedQueued,
 		len(state.Attachments), h.CanSteer, h.ConfigChanging, h.Problem, h.Ready, h.SwitchWorkspace != nil,
 		hasDraft, state.ConfigOpen)
 	for _, o := range selectableConfigs(h.Configs) {
@@ -1192,11 +1283,26 @@ func formatDuration(d time.Duration) string {
 
 // toolPayload caps a tool call's output and reports what it left out.
 func toolPayload(text string, limit int) (string, int) {
-	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
-	if len(lines) <= limit {
-		return text, 0
+	trimmed := strings.TrimRight(text, "\n")
+	if limit <= 0 {
+		if trimmed == "" {
+			return "", 1
+		}
+		return "", strings.Count(trimmed, "\n") + 1
 	}
-	return strings.Join(lines[:limit], "\n"), len(lines) - limit
+	pos := 0
+	for seen := 0; seen < limit; seen++ {
+		nl := strings.IndexByte(trimmed[pos:], '\n')
+		if nl < 0 {
+			return text, 0
+		}
+		if seen == limit-1 {
+			cut := pos + nl
+			return trimmed[:cut], strings.Count(trimmed[cut+1:], "\n") + 1
+		}
+		pos += nl + 1
+	}
+	return text, 0
 }
 
 // toolOutput is the payload behind an expanded tool call: one framed
@@ -1372,11 +1478,7 @@ func diffBlock(state *ConversationState, m ChatMessage, p Palette) {
 			})
 		})
 		ui.Show(func() bool { return !folded.Get() }, func() {
-			ui.ScrollView().Style(style.Width(style.Fill), style.MaxHeight(320)).Children(func() {
-				ui.Column().Style(style.Width(style.Fill), style.Padding(Space0, Space0, Space3, Space0)).Children(func() {
-					diffLines(d.Lines, p, maxDiffRenderLines, d.ComparisonSkipped)
-				})
-			})
+			diffLinesList(d.Lines, p, maxDiffRenderLines, d.ComparisonSkipped, false, 320)
 		})
 	})
 }
@@ -1418,6 +1520,66 @@ func diffLabel(d *DiffInfo, added, removed int) string {
 // monospace body, and an empty line that still gets a body so the diff keeps
 // its spacing instead of collapsing. preview means the lines were not
 // classified against the other side, so they keep the neutral mark.
+type indexedDiffLine struct {
+	idx  int
+	line DiffLine
+}
+
+func renderDiffLine(line DiffLine, p Palette, preview bool) {
+	kind := line.Kind
+	if preview {
+		kind = DiffContext
+	}
+	mark, col := " ", p.InkMuted
+	switch kind {
+	case DiffAdd:
+		mark, col = "+", p.OK
+	case DiffDel:
+		mark, col = "-", p.Danger
+	}
+	row := ui.Row().Style(style.Width(style.Fill), style.Align(style.Start), style.Gap(Space3), style.Padding(Space0, panelPad))
+	switch kind {
+	case DiffAdd:
+		row.Style(style.Background(p.OK.Alpha(0.09)))
+	case DiffDel:
+		row.Style(style.Background(p.Danger.Alpha(0.10)))
+	}
+	row.Children(func() {
+		ui.Text(mark).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.NoShrink(true))
+		if line.Text == "" {
+			ui.Text(" ").Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.Width(style.Fill))
+			return
+		}
+		ui.Text(line.Text).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.Width(style.Fill))
+	})
+}
+
+// diffLinesList renders classified diff lines inside a virtualized ui.List so
+// multi-hundred-line diffs only build widgets for visible rows.
+func diffLinesList(lines []DiffLine, p Palette, max int, preview, grow bool, maxH float32) {
+	shown := len(lines)
+	if max > 0 && shown > max {
+		shown = max
+	}
+	if shown > 0 {
+		items := make([]indexedDiffLine, shown)
+		for i := 0; i < shown; i++ {
+			items[i] = indexedDiffLine{idx: i, line: lines[i]}
+		}
+		list := ui.List(func() []indexedDiffLine { return items }, func(it indexedDiffLine) int { return it.idx }, func(it indexedDiffLine, _ ui.ListRow) {
+			renderDiffLine(it.line, p, preview)
+		}).Label("Diff lines")
+		if grow {
+			list.Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Padding(Space0, Space0, Space3, Space0))
+		} else {
+			list.Style(style.Width(style.Fill), style.MaxHeight(maxH), style.Padding(Space0, Space0, Space3, Space0))
+		}
+	}
+	if omitted := len(lines) - shown; omitted > 0 {
+		ui.Textf("… %d more lines", omitted).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Padding(Space2, panelPad), style.NoShrink(true))
+	}
+}
+
 func diffLines(lines []DiffLine, p Palette, max int, preview bool) {
 	shown := 0
 	for _, line := range lines {
@@ -1425,40 +1587,9 @@ func diffLines(lines []DiffLine, p Palette, max int, preview bool) {
 			break
 		}
 		shown++
-		kind := line.Kind
-		if preview {
-			kind = DiffContext
-		}
-		mark, col := " ", p.InkMuted
-		switch kind {
-		case DiffAdd:
-			mark, col = "+", p.OK
-		case DiffDel:
-			mark, col = "-", p.Danger
-		}
-		row := ui.Row().Style(style.Width(style.Fill), style.Align(style.Start), style.Gap(Space3), style.Padding(Space0, panelPad))
-		switch kind {
-		case DiffAdd:
-
-			row.Style(style.Background(p.OK.Alpha(0.09)))
-		case DiffDel:
-
-			row.Style(style.Background(p.Danger.Alpha(0.10)))
-		}
-		row.Children(func() {
-
-			ui.Text(mark).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.NoShrink(true))
-			if line.Text == "" {
-
-				ui.Text(" ").Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.Width(style.Fill))
-				return
-			}
-
-			ui.Text(line.Text).Style(style.Font(MonoFont), style.FontSize(TypeControl), style.TextColor(col), style.Width(style.Fill))
-		})
+		renderDiffLine(line, p, preview)
 	}
 	if omitted := len(lines) - shown; omitted > 0 {
-
 		ui.Textf("… %d more lines", omitted).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.Padding(Space2, panelPad))
 	}
 }

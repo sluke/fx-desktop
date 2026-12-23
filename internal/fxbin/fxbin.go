@@ -303,12 +303,12 @@ func Install(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	archivePath, err := downloadArchive(ctx, downloadURL, target)
+	archivePath, archiveDigest, err := downloadArchive(ctx, downloadURL, target)
 	if err != nil {
 		return "", err
 	}
 	defer os.Remove(archivePath)
-	if err := verifyChecksum(ctx, downloadURL, assetName, archivePath); err != nil {
+	if err := verifyChecksumDigest(ctx, downloadURL, assetName, archiveDigest); err != nil {
 		return "", err
 	}
 	if err := extractFxBinary(archivePath, target); err != nil {
@@ -318,42 +318,44 @@ func Install(ctx context.Context) (string, error) {
 }
 
 // downloadArchive streams the release asset to a temporary file next to the
-// install target. The temporary file is removed on failure.
-func downloadArchive(ctx context.Context, downloadURL, target string) (string, error) {
+// install target while computing its SHA-256 digest in one pass. The temporary
+// file is removed on failure.
+func downloadArchive(ctx context.Context, downloadURL, target string) (string, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req.Header.Set("User-Agent", brand.Name)
 	resp, err := installDo(req)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download: %s", resp.Status)
+		return "", "", fmt.Errorf("download: %s", resp.Status)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(target), "fx-download-*")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	tmpPath := tmp.Name()
-	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxArchiveBytes+1))
+	h := sha256.New()
+	written, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxArchiveBytes+1))
 	if err != nil {
 		tmp.Close()
 		os.Remove(tmpPath)
-		return "", err
+		return "", "", err
 	}
 	if written > maxArchiveBytes {
 		tmp.Close()
 		os.Remove(tmpPath)
-		return "", fmt.Errorf("download exceeds %d bytes", maxArchiveBytes)
+		return "", "", fmt.Errorf("download exceeds %d bytes", maxArchiveBytes)
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpPath)
-		return "", err
+		return "", "", err
 	}
-	return tmpPath, nil
+	return tmpPath, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // verifyChecksum compares the downloaded archive against the digest the
@@ -363,6 +365,19 @@ func downloadArchive(ctx context.Context, downloadURL, target string) (string, e
 // A release that publishes no digest still installs: the check is a guard
 // against corruption, not a new requirement that upstream could break.
 func verifyChecksum(ctx context.Context, downloadURL, assetName, archivePath string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("checksum: %w", err)
+	}
+	return verifyChecksumDigest(ctx, downloadURL, assetName, hex.EncodeToString(h.Sum(nil)))
+}
+
+func verifyChecksumDigest(ctx context.Context, downloadURL, assetName, got string) error {
 	digestURL := downloadURL + ".sha256"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, digestURL, nil)
 	if err != nil {
@@ -393,16 +408,6 @@ func verifyChecksum(ctx context.Context, downloadURL, assetName, archivePath str
 	if err != nil {
 		return err
 	}
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return fmt.Errorf("checksum: %w", err)
-	}
-	got := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(got, want) {
 		return fmt.Errorf("checksum mismatch for %s: got %s, want %s", assetName, got, want)
 	}

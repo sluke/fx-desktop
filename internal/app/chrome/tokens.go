@@ -118,6 +118,64 @@ var emeraldPalette = Palette{
 	SheetShadow: s.RGBA(4, 13, 18, 0.50),
 }
 
+var darkPalette = Palette{
+	Window:      s.Hex("#090909"),
+	Surface:     s.Hex("#121214"),
+	SurfaceHi:   s.Hex("#18181B"),
+	Sunken:      s.Hex("#0E0E10"),
+	Ink:         s.Hex("#E5E1E4"),
+	InkStrong:   s.Hex("#FFFFFF"),
+	InkMuted:    s.Hex("#A1A1AA"),
+	InkFaint:    s.Hex("#52525B"),
+	Hairline:    s.Hex("#272727"),
+	Edge:        s.Hex("#797979"),
+	Accent:      s.Hex("#00F5FF"),
+	AccentHover: s.Hex("#63F7FF"),
+	AccentSoft:  s.Hex("#0E2A2D"),
+	AccentOnBar: s.Hex("#A1A1AA"),
+	OnAccent:    s.Hex("#09090B"),
+	OK:          s.Hex("#34D399"),
+	Danger:      s.Hex("#F87171"),
+	Warn:        s.Hex("#FBBF24"),
+	Purple:      s.Hex("#C084FC"),
+	TermBG:      s.Hex("#090909"),
+	TermText:    s.Hex("#E5E1E4"),
+	TermDim:     s.Hex("#A1A1AA"),
+	OnInk:       s.Hex("#09090B"),
+	Scrim:       s.RGBA(0, 0, 0, 0.55),
+	SheetShadow: s.RGBA(0, 0, 0, 0.45),
+}
+
+var lightPalette = Palette{
+	Window:      s.Hex("#FFFFFF"),
+	Surface:     s.Hex("#F5F5F5"),
+	SurfaceHi:   s.Hex("#E8E8E8"),
+	Sunken:      s.Hex("#EBEBEB"),
+	Ink:         s.Hex("#242424"),
+	InkStrong:   s.Hex("#111113"),
+	InkMuted:    s.Hex("#5F5F66"),
+	InkFaint:    s.Hex("#8A8A92"),
+	Hairline:    s.Hex("#E4E4E4"),
+	Edge:        s.Hex("#858585"),
+	Accent:      s.Hex("#0E7490"),
+	AccentHover: s.Hex("#155E75"),
+	AccentSoft:  s.Hex("#E0F7FA"),
+	AccentOnBar: s.Hex("#5F5F66"),
+	OnAccent:    s.Hex("#FFFFFF"),
+	OK:          s.Hex("#047857"),
+	Danger:      s.Hex("#B91C1C"),
+	Warn:        s.Hex("#8A5A00"),
+	Purple:      s.Hex("#7E22CE"),
+	TermBG:      s.Hex("#FFFFFF"),
+	TermText:    s.Hex("#242424"),
+	TermDim:     s.Hex("#5F5F66"),
+	OnInk:       s.Hex("#FFFFFF"),
+	// A 55% black veil is right on near-black, but on paper it reads as
+	// disabled chrome. Lift the veil and soften the cast shadow instead.
+	Scrim:       s.RGBA(0, 0, 0, 0.22),
+	SheetShadow: s.RGBA(0, 0, 0, 0.16),
+}
+
 func palette(t *ui.Theme) Palette {
 	// MyGo retains the light/dark scheme bit for native widgets. The applied
 	// window color identifies the custom palette even in local theme copies.
@@ -125,63 +183,9 @@ func palette(t *ui.Theme) Palette {
 		return emeraldPalette
 	}
 	if t.Dark {
-		return Palette{
-			Window:      s.Hex("#090909"),
-			Surface:     s.Hex("#121214"),
-			SurfaceHi:   s.Hex("#18181B"),
-			Sunken:      s.Hex("#0E0E10"),
-			Ink:         s.Hex("#E5E1E4"),
-			InkStrong:   s.Hex("#FFFFFF"),
-			InkMuted:    s.Hex("#A1A1AA"),
-			InkFaint:    s.Hex("#52525B"),
-			Hairline:    s.Hex("#272727"),
-			Edge:        s.Hex("#797979"),
-			Accent:      s.Hex("#00F5FF"),
-			AccentHover: s.Hex("#63F7FF"),
-			AccentSoft:  s.Hex("#0E2A2D"),
-			AccentOnBar: s.Hex("#A1A1AA"),
-			OnAccent:    s.Hex("#09090B"),
-			OK:          s.Hex("#34D399"),
-			Danger:      s.Hex("#F87171"),
-			Warn:        s.Hex("#FBBF24"),
-			Purple:      s.Hex("#C084FC"),
-			TermBG:      s.Hex("#090909"),
-			TermText:    s.Hex("#E5E1E4"),
-			TermDim:     s.Hex("#A1A1AA"),
-			OnInk:       s.Hex("#09090B"),
-			Scrim:       s.RGBA(0, 0, 0, 0.55),
-			SheetShadow: s.RGBA(0, 0, 0, 0.45),
-		}
+		return darkPalette
 	}
-	return Palette{
-		Window:      s.Hex("#FFFFFF"),
-		Surface:     s.Hex("#F5F5F5"),
-		SurfaceHi:   s.Hex("#E8E8E8"),
-		Sunken:      s.Hex("#EBEBEB"),
-		Ink:         s.Hex("#242424"),
-		InkStrong:   s.Hex("#111113"),
-		InkMuted:    s.Hex("#5F5F66"),
-		InkFaint:    s.Hex("#8A8A92"),
-		Hairline:    s.Hex("#E4E4E4"),
-		Edge:        s.Hex("#858585"),
-		Accent:      s.Hex("#0E7490"),
-		AccentHover: s.Hex("#155E75"),
-		AccentSoft:  s.Hex("#E0F7FA"),
-		AccentOnBar: s.Hex("#5F5F66"),
-		OnAccent:    s.Hex("#FFFFFF"),
-		OK:          s.Hex("#047857"),
-		Danger:      s.Hex("#B91C1C"),
-		Warn:        s.Hex("#8A5A00"),
-		Purple:      s.Hex("#7E22CE"),
-		TermBG:      s.Hex("#FFFFFF"),
-		TermText:    s.Hex("#242424"),
-		TermDim:     s.Hex("#5F5F66"),
-		OnInk:       s.Hex("#FFFFFF"),
-		// A 55% black veil is right on near-black, but on paper it reads as
-		// disabled chrome. Lift the veil and soften the cast shadow instead.
-		Scrim:       s.RGBA(0, 0, 0, 0.22),
-		SheetShadow: s.RGBA(0, 0, 0, 0.16),
-	}
+	return lightPalette
 }
 
 // Color accessors for hosts outside the package that need brand tones

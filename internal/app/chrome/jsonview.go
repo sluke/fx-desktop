@@ -89,9 +89,6 @@ func jsonShaped(s string) bool {
 	if len(s) <= 64<<10 && json.Valid([]byte(s)) {
 		return true
 	}
-	if len(s) > scanLimit && len(s) > 64<<10 {
-		return json.Valid([]byte(s))
-	}
 	return false
 }
 
@@ -124,6 +121,19 @@ func (p *jsonParser) flush() {
 
 func (p *jsonParser) run() {
 	for p.i < len(p.s) {
+		if p.maxLines > 0 && len(p.lines) >= p.maxLines {
+			// Already collected all visible lines. Avoid expensive inlineJSON
+			// lookaheads and line construction for giant payloads: scan at most
+			// 64 KiB for exact omitted line count, then estimate any tail.
+			rem := p.s[p.i:]
+			if len(rem) > 64<<10 {
+				p.omitted += strings.Count(rem, ",") + strings.Count(rem, "\n") + 1
+				p.open = false
+				p.depth = 0
+				p.i = len(p.s)
+				return
+			}
+		}
 		switch c := p.s[p.i]; {
 		case c == '"':
 			tok, next := scanJSONString(p.s, p.i)
@@ -141,14 +151,16 @@ func (p *jsonParser) run() {
 			}
 			p.open = true
 		case c == '{' || c == '[':
-			if inline, next, ok := inlineJSON(p.s, p.i); ok {
-				if !p.open {
-					p.cur = jsonLine{depth: p.depth}
+			if p.maxLines == 0 || len(p.lines) < p.maxLines {
+				if inline, next, ok := inlineJSON(p.s, p.i); ok {
+					if !p.open {
+						p.cur = jsonLine{depth: p.depth}
+					}
+					p.cur.value = inline
+					p.open = true
+					p.i = next
+					continue
 				}
-				p.cur.value = inline
-				p.open = true
-				p.i = next
-				continue
 			}
 			if !p.open {
 				p.cur = jsonLine{depth: p.depth}

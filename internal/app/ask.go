@@ -268,6 +268,10 @@ type fxAskSubagent struct {
 // Keep only bounded, already masked fx previews. Older releases only supply counts.
 type askToolCall struct{ detail string }
 
+var askToolCallKeys = [...]string{
+	"name", "status", "call_id", "started_at", "ended_at", "duration_ms", "arguments", "result",
+}
+
 func (t *askToolCall) UnmarshalJSON(b []byte) error {
 	if len(b) > 64<<10 {
 		t.detail = "Tool details exceed 64 KiB"
@@ -277,14 +281,16 @@ func (t *askToolCall) UnmarshalJSON(b []byte) error {
 	if json.Unmarshal(b, &fields) != nil || len(fields["call_id"]) == 0 {
 		return nil
 	}
-	var lines []string
-	for _, key := range strings.Fields("name status call_id started_at ended_at duration_ms arguments result") {
+	lines := make([]string, 0, len(askToolCallKeys))
+	for _, key := range askToolCallKeys {
 		raw := fields[key]
 		if len(raw) == 0 {
 			continue
 		}
 		var value string
-		if json.Unmarshal(raw, &value) != nil {
+		if raw[0] == '"' && json.Unmarshal(raw, &value) == nil {
+			// decoded string
+		} else {
 			value = string(raw)
 		}
 		lines = append(lines, key+" · "+value)

@@ -47,7 +47,15 @@ const (
 // MentionBreak reports whether a rune leaves an @ opening a word: the space
 // between words, or the punctuation a sentence wraps a name in.
 func MentionBreak(r rune) bool {
-	return unicode.IsSpace(r) || strings.ContainsRune("([{\"'"+wideOpeners+widePunctuation, r)
+	if r < utf8.RuneSelf {
+		switch r {
+		case ' ', '\t', '\n', '\r', '\v', '\f', '(', '[', '{', '"', '\'':
+			return true
+		default:
+			return false
+		}
+	}
+	return unicode.IsSpace(r) || strings.ContainsRune(wideOpeners+widePunctuation, r)
 }
 
 // Full-width punctuation ends and opens a mention the way its ASCII form
@@ -63,7 +71,15 @@ const (
 
 // MentionEnd reports whether a rune ends the path a mention names.
 func MentionEnd(r rune) bool {
-	return unicode.IsSpace(r) || strings.ContainsRune(",;:)]}\"'"+wideClosers+widePunctuation, r)
+	if r < utf8.RuneSelf {
+		switch r {
+		case ' ', '\t', '\n', '\r', '\v', '\f', ',', ';', ':', ')', ']', '}', '"', '\'':
+			return true
+		default:
+			return false
+		}
+	}
+	return unicode.IsSpace(r) || strings.ContainsRune(wideClosers+widePunctuation, r)
 }
 
 // TrimMention drops the punctuation a sentence leaves on the end of a name:
@@ -149,7 +165,12 @@ func MentionPaths(text string) []string {
 		}
 		b += rel
 		if b > 0 {
-			prev, _ := utf8.DecodeLastRuneInString(text[:b])
+			var prev rune
+			if c := text[b-1]; c < utf8.RuneSelf {
+				prev = rune(c)
+			} else {
+				prev, _ = utf8.DecodeLastRuneInString(text[:b])
+			}
 			if !MentionBreak(prev) {
 				b++
 				continue
@@ -167,6 +188,13 @@ func MentionPaths(text string) []string {
 			start := b + 1
 			end := start
 			for end < len(text) {
+				if c := text[end]; c < utf8.RuneSelf {
+					if MentionEnd(rune(c)) {
+						break
+					}
+					end++
+					continue
+				}
 				r, size := utf8.DecodeRuneInString(text[end:])
 				if MentionEnd(r) {
 					break
@@ -217,7 +245,12 @@ func MentionAt(text string, caret int) (query string, start, end int, ok bool) {
 			return "", 0, 0, false
 		}
 		if b > 0 {
-			prev, _ := utf8.DecodeLastRuneInString(text[:b])
+			var prev rune
+			if c := text[b-1]; c < utf8.RuneSelf {
+				prev = rune(c)
+			} else {
+				prev, _ = utf8.DecodeLastRuneInString(text[:b])
+			}
 			if !MentionBreak(prev) {
 				b++
 				runeIdx++
@@ -262,6 +295,17 @@ func MentionAt(text string, caret int) (query string, start, end int, ok bool) {
 			caretByte = contentByte
 		}
 		for contentByte < len(text) {
+			if c := text[contentByte]; c < utf8.RuneSelf {
+				if MentionEnd(rune(c)) {
+					break
+				}
+				contentByte++
+				contentRune++
+				if caret == contentRune {
+					caretByte = contentByte
+				}
+				continue
+			}
 			r, size := utf8.DecodeRuneInString(text[contentByte:])
 			if MentionEnd(r) {
 				break

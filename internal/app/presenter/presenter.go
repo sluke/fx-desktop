@@ -5,6 +5,7 @@
 package presenter
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -21,15 +22,12 @@ func APIText(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
 	}
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
+	var buf bytes.Buffer
+	buf.Grow(len(raw))
+	if json.Compact(&buf, raw) != nil {
 		return string(raw)
 	}
-	compact, err := json.Marshal(value)
-	if err != nil {
-		return string(raw)
-	}
-	return string(compact)
+	return buf.String()
 }
 
 func fact(label, value string) chrome.DetailFact {
@@ -198,8 +196,8 @@ func modeIDs(modes []fxcli.Mode) string {
 
 // RawPresent reports whether fx actually sent a field, rather than null.
 func RawPresent(raw json.RawMessage) bool {
-	value := strings.TrimSpace(string(raw))
-	return value != "" && value != "null"
+	value := bytes.TrimSpace(raw)
+	return len(value) > 0 && !bytes.Equal(value, []byte("null"))
 }
 
 func unixMSLabel(ms *int64) string {

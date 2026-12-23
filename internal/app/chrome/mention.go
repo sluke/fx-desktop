@@ -689,7 +689,7 @@ func textCaret(field *ui.TextAreaElement) int {
 // It opens inside the composer, under the field it completes: the mention is
 // read from that field's caret, and a caret is only readable during the pass
 // that builds the field.
-func mentionPicker(state *ConversationState, h ConversationHost, p Palette, accept func(MentionFile)) {
+func mentionPicker(state *ConversationState, h ConversationHost, p Palette, activeSig *ui.Signal[int], accept func(MentionFile)) {
 	if !state.MentionOpen {
 		return
 	}
@@ -699,6 +699,9 @@ func mentionPicker(state *ConversationState, h ConversationHost, p Palette, acce
 		active = min(max(state.MentionActive, 0), len(rows)-1)
 	}
 	state.MentionActive = active
+	if activeSig != nil && activeSig.Peek() != active {
+		activeSig.Set(active)
+	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Radius(RadiusControl), s.Background(p.Surface), s.BorderWidth(1), s.BorderColor(p.Hairline), s.Overflow(s.Clip)).
 		Children(func() {
@@ -726,7 +729,15 @@ func mentionPicker(state *ConversationState, h ConversationHost, p Palette, acce
 				switch {
 				case len(rows) > 0:
 					for i, file := range rows {
-						mentionRow(p, file, i == active, accept)
+						idx := i
+						isActive := func() bool {
+							if activeSig == nil {
+								return idx == active
+							}
+							cur := min(max(activeSig.Get(), 0), len(rows)-1)
+							return cur == idx
+						}
+						mentionRow(p, file, isActive, accept)
 					}
 				case h.MentionLoading:
 
@@ -744,14 +755,17 @@ func mentionPicker(state *ConversationState, h ConversationHost, p Palette, acce
 
 // mentionRow is one file. What the message will say is the path, so the row
 // shows the name it is found by first and the folder it lives in second.
-func mentionRow(p Palette, file MentionFile, active bool, accept func(MentionFile)) {
+func mentionRow(p Palette, file MentionFile, active func() bool, accept func(MentionFile)) {
 	row := ui.Row().Key("mention:"+file.Path).Style(s.Width(s.Fill), s.Padding(Space2, Space5), s.Align(s.Center), s.Gap(Space4)).
 		OnClick(func() { accept(file) })
 	// Only the highlighted mention is lifted; this picker has no hover state.
 	// It still shares the sidebar's one selection surface (T50).
-	if active {
-		row.Style(s.Background(p.SurfaceHi))
-	}
+	row.Style(s.Background(func() s.Color {
+		if active() {
+			return p.SurfaceHi
+		}
+		return p.Surface
+	}))
 	row.Children(func() {
 
 		ui.Text(file.Name).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.SingleLine(true))
@@ -760,11 +774,11 @@ func mentionRow(p Palette, file MentionFile, active bool, accept func(MentionFil
 			ui.Text(file.Dir).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true))
 		}
 		ui.Box().Style(s.Grow(1))
-		if active {
+		ui.Show(active, func() {
 			// The return mark sits on the row Enter would take, so the
 			// highlighted row explains the key without a footer sentence.
 
 			ui.Icon(IconReturn).Label("Insert selected file").Style(s.FontSize(IconCompact), s.TextColor(p.Accent))
-		}
+		})
 	})
 }

@@ -97,9 +97,32 @@ func readSettingsRoot(path string) (root map[string]json.RawMessage, missing boo
 		return nil, false, fmt.Errorf("fx configuration is not a regular file")
 	}
 	const maxConfigBytes = 1 << 20
-	data, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
-	if err != nil {
-		return nil, false, fmt.Errorf("read fx settings: %w", err)
+	if info.Size() > maxConfigBytes {
+		return nil, false, fmt.Errorf("fx configuration exceeds 1 MiB")
+	}
+	wantCap := maxConfigBytes + 1
+	if sz := int(info.Size()); sz >= 0 && sz+1 < wantCap {
+		wantCap = sz + 1
+	}
+	data := make([]byte, 0, wantCap)
+	r := io.LimitReader(file, maxConfigBytes+1)
+	for {
+		if len(data) == cap(data) {
+			if len(data) > maxConfigBytes {
+				return nil, false, fmt.Errorf("fx configuration exceeds 1 MiB")
+			}
+			grown := make([]byte, len(data), min(cap(data)*2+512, maxConfigBytes+1))
+			copy(grown, data)
+			data = grown
+		}
+		n, readErr := r.Read(data[len(data):cap(data)])
+		data = data[:len(data)+n]
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return nil, false, fmt.Errorf("read fx settings: %w", readErr)
+		}
 	}
 	if len(data) > maxConfigBytes {
 		return nil, false, fmt.Errorf("fx configuration exceeds 1 MiB")
@@ -158,7 +181,7 @@ func decodePermission(raw json.RawMessage) (map[string]map[string]string, error)
 		return permission, nil
 	}
 	var decision string
-	if json.Unmarshal(raw, &decision) == nil {
+	if raw[0] == '"' && json.Unmarshal(raw, &decision) == nil {
 		permission["*"] = map[string]string{"*": decision}
 		return permission, nil
 	}
@@ -385,6 +408,11 @@ func writeSettingsRoot(path string, root map[string]json.RawMessage) error {
 // page and its tests. It returns an error rather than touching the file if the
 // rule is malformed.
 func allowlistApplyAt(path, workspace, action, scope, kind, tool, pattern string) error {
+	_, err := allowlistApplyAndLoadAt(path, workspace, action, scope, kind, tool, pattern)
+	return err
+}
+
+func allowlistApplyAndLoadAt(path, workspace, action, scope, kind, tool, pattern string) ([]chrome.AllowlistRule, error) {
 	var category, key string
 	var err error
 	switch action {
@@ -392,45 +420,45 @@ func allowlistApplyAt(path, workspace, action, scope, kind, tool, pattern string
 		// Reset scope does not need a kind or pattern.
 	case "reset":
 		if category, err = allowlistCategory(kind, tool); err != nil {
-			return err
+			return nil, err
 		}
 	case chrome.AllowlistRemoveRule:
 		// A listed row names its rule exactly: kind carries the stored
 		// category and tool the stored key, with nothing trimmed or rebuilt.
 		category, key = kind, tool
 		if category == "" {
-			return fmt.Errorf("This rule cannot be identified")
+			return nil, fmt.Errorf("This rule cannot be identified")
 		}
 	default:
 		if category, key, err = allowlistTarget(kind, tool, pattern); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if scope != "local" && scope != "user" {
-		return fmt.Errorf("Choose local or user scope")
+		return nil, fmt.Errorf("Choose local or user scope")
 	}
 	if scope == "local" && workspace == "" {
-		return fmt.Errorf("This workspace has no directory")
+		return nil, fmt.Errorf("This workspace has no directory")
 	}
 	unlock, err := lockSettingsFile(settingsLockPath(path))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer unlock()
 	root, missing, err := readSettingsRoot(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if missing && action != "add" && action != "add-ask" && action != "add-deny" {
 		// Nothing is stored, so there is nothing to remove, and removing
 		// must not be what creates the file.
-		return nil
+		return nil, nil
 	}
 	if missing && settingsIsLink(path) {
 		// The document is missing because the link's target is, not because
 		// nothing was ever written. Say so before building anything, and
 		// leave the link exactly as it is.
-		return settingsLinkError(path)
+		return nil, settingsLinkError(path)
 	}
 	switch action {
 	case "add", "add-ask", "add-deny":
@@ -465,12 +493,15 @@ func allowlistApplyAt(path, workspace, action, scope, kind, tool, pattern string
 			}
 		})
 	default:
-		return fmt.Errorf("Unsupported allowlist action")
+		return nil, fmt.Errorf("Unsupported allowlist action")
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return writeSettingsRoot(path, root)
+	if err := writeSettingsRoot(path, root); err != nil {
+		return nil, err
+	}
+	return allowlistRulesFromRoot(root, workspace)
 }
 
 func allowlistRulesAt(path, workspace string) ([]chrome.AllowlistRule, error) {
@@ -478,6 +509,10 @@ func allowlistRulesAt(path, workspace string) ([]chrome.AllowlistRule, error) {
 	if err != nil {
 		return nil, err
 	}
+	return allowlistRulesFromRoot(root, workspace)
+}
+
+func allowlistRulesFromRoot(root map[string]json.RawMessage, workspace string) ([]chrome.AllowlistRule, error) {
 	var rules []chrome.AllowlistRule
 	if raw, ok := root["permission"]; ok {
 		perm, err := decodePermission(raw)
@@ -617,11 +652,19 @@ func (c *Coordinator) runAllowlist(s *ProjectWindow, action, scope, kind, key, p
 	s.invalidate()
 	workspace := s.project
 	go func() {
-		var applyErr error
+		var (
+			applyErr error
+			rules    []chrome.AllowlistRule
+			loadErr  error
+		)
 		if mutating {
-			applyErr = allowlistApplyAt(path, workspace, action, scope, kind, key, pattern)
+			rules, applyErr = allowlistApplyAndLoadAt(path, workspace, action, scope, kind, key, pattern)
+			if applyErr != nil {
+				rules, loadErr = allowlistRulesAt(path, workspace)
+			}
+		} else {
+			rules, loadErr = allowlistRulesAt(path, workspace)
 		}
-		rules, loadErr := allowlistRulesAt(path, workspace)
 		s.dispatch(func() {
 			if mutating {
 				s.toolsJob = false

@@ -170,7 +170,8 @@ func readFileEntries(ctx context.Context, dir string, byModified bool) ([]fileEn
 	}
 	defer f.Close()
 
-	kept := &entryHeap{}
+	h := make(entryHeap, 0, min(maxFileEntries, 128))
+	kept := &h
 	var modified func(fs.DirEntry) time.Time
 	if byModified {
 		modified = entryModified(f)
@@ -193,7 +194,12 @@ func readFileEntries(ctx context.Context, dir string, byModified bool) ([]fileEn
 						isDir = info.IsDir()
 					}
 				}
-				e := rankedEntry{fileEntry: fileEntry{name: item.Name(), dir: isDir}, lower: strings.ToLower(item.Name())}
+				if kept.Len() >= maxFileEntries && (*kept)[0].dir && !isDir {
+					// Heap is full of directories; a non-directory can never beat the worst kept entry.
+					continue
+				}
+				name := item.Name()
+				e := rankedEntry{fileEntry: fileEntry{name: name, dir: isDir}, lower: strings.ToLower(name)}
 				if byModified {
 					if err := ctx.Err(); err != nil {
 						return nil, 0, err
@@ -279,26 +285,33 @@ func fileReadProblem(err error) string {
 // folders' children sit under their folder, indented by depth. Only expanded
 // folders are walked, so a large workspace costs only what the user opened.
 func flattenFiles(root string, fb *fileBrowser, dir string, depth int) []chrome.FileRow {
-	rows := make([]chrome.FileRow, 0, 16)
-	appendFileRows(&rows, root, fb, dir, depth)
+	rows := make([]chrome.FileRow, 0, max(len(fb.entries[dir]), 16))
+	relDir := ""
+	if dir != root {
+		if rel, err := filepath.Rel(root, dir); err == nil && rel != "." {
+			relDir = filepath.ToSlash(rel)
+		}
+	}
+	appendFileRows(&rows, fb, dir, relDir, depth)
 	return rows
 }
 
 // appendFileRows appends into one shared slice. The old recursive version
 // built a slice per folder and copied the children into its parent with
 // append(rows, flattenFiles(...)...), which is O(rows × depth) in both time
-// and allocations on a deep tree.
-func appendFileRows(rows *[]chrome.FileRow, root string, fb *fileBrowser, dir string, depth int) {
+// and allocations on a deep tree. Carrying relDir down the walk also avoids
+// calling filepath.Rel + filepath.ToSlash on every entry.
+func appendFileRows(rows *[]chrome.FileRow, fb *fileBrowser, dir, relDir string, depth int) {
 	entries := fb.entries[dir]
 	for _, e := range entries {
 		abs := filepath.Join(dir, e.name)
-		rel, err := filepath.Rel(root, abs)
-		if err != nil {
-			rel = e.name
+		relPath := e.name
+		if relDir != "" {
+			relPath = relDir + "/" + e.name
 		}
 		row := chrome.FileRow{
 			Name:     e.name,
-			Path:     filepath.ToSlash(rel),
+			Path:     relPath,
 			Abs:      abs,
 			Dir:      e.dir,
 			Depth:    depth,
@@ -314,7 +327,7 @@ func appendFileRows(rows *[]chrome.FileRow, root string, fb *fileBrowser, dir st
 		}
 		*rows = append(*rows, row)
 		if row.Expanded {
-			appendFileRows(rows, root, fb, abs, depth+1)
+			appendFileRows(rows, fb, abs, relPath, depth+1)
 		}
 	}
 	if extra := fb.truncated[dir]; extra > 0 {

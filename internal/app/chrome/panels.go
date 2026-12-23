@@ -254,7 +254,8 @@ func changesEntry(h Host, p Palette) {
 	}
 	hairlineH(p)
 	sectionLabel(p, "Changes", "")
-	row := ui.ButtonBase().Label("Review "+changesDetail(h)).Style(s.Width(s.Fill), s.Padding(Space3, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
+	detail := changesDetail(h)
+	row := ui.ButtonBase().Label("Review "+detail).Style(s.Width(s.Fill), s.Padding(Space3, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
 	if h.Actions.ToggleReview != nil {
 		row.OnClick(h.Actions.ToggleReview)
 	}
@@ -264,7 +265,7 @@ func changesEntry(h Host, p Palette) {
 
 		ui.Icon(IconChanges).Style(s.FontSize(IconMedium), s.TextColor(p.InkMuted))
 
-		ui.Text(changesDetail(h)).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.SingleLine(true), s.MinWidth(0))
+		ui.Text(detail).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.SingleLine(true), s.MinWidth(0))
 		ui.Box().Style(s.Grow(1))
 
 		ui.Text("⌘R").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
@@ -370,6 +371,58 @@ func sidebarDynamicKey(h Host) string {
 		fmt.Fprintf(&b, "\x1e%t", d.OnInstall != nil)
 	}
 	return b.String()
+}
+
+// sidebarFingerprint is the zero-allocation fingerprint used by DynamicOn in
+// the live layout, covering the exact same fields as sidebarDynamicKey.
+func sidebarFingerprint(h Host) uint64 {
+	hash := fnvInit()
+	hash = fnvStr(hash, h.Active)
+	hash = fnvInt(hash, len(h.Sessions))
+	for _, sum := range h.Sessions {
+		hash = fnvStr(hash, sum.ID)
+		hash = fnvStr(hash, sum.Workspace)
+		hash = fnvByte(hash, byte(sum.Status))
+		hash = fnvStr(hash, sum.Title)
+		hash = fnvStr(hash, sum.Branch)
+		hash = fnvInt(hash, sum.Changes)
+		hash = fnvBool(hash, sum.Unread)
+	}
+	d := h.Data
+	hash = fnvStr(hash, d.ProjectPath)
+	hash = fnvStr(hash, d.FxVersion)
+	hash = fnvInt(hash, int(d.Workspace))
+	hash = fnvBool(hash, d.ChangesIncomplete)
+	hash = fnvBool(hash, d.Welcome)
+	hash = fnvBool(hash, d.WelcomeBusy)
+	hash = fnvStr(hash, d.WelcomeText)
+	hash = fnvUint64(hash, d.GitSnap)
+	hash = fnvInt(hash, len(d.Changes))
+	nSaved := min(5, len(d.Saved))
+	hash = fnvInt(hash, nSaved)
+	for _, sv := range d.Saved[:nSaved] {
+		hash = fnvStr(hash, sv.ID)
+		hash = fnvStr(hash, sv.Title)
+		hash = fnvInt(hash, sv.Turns)
+		hash = fnvStr(hash, sv.When)
+		hash = fnvStr(hash, sv.Workspace)
+		hash = fnvBool(hash, sv.Active)
+	}
+	if h.Shell != nil {
+		hash = fnvByte(hash, 1)
+		hash = fnvBool(hash, h.Shell.ReviewOpen)
+		hash = fnvBool(hash, h.Shell.History.Open)
+		hash = fnvBool(hash, h.Shell.Tools.Open)
+		hash = fnvBool(hash, h.Shell.ConsoleOpen)
+		hash = fnvBool(hash, h.Shell.HistoryCollapsed)
+	} else {
+		hash = fnvByte(hash, 0)
+	}
+	hash = fnvInt(hash, len(h.Console.Runs))
+	if d.Welcome {
+		hash = fnvBool(hash, d.OnInstall != nil)
+	}
+	return hash
 }
 
 // railFoot is gone: the rail's own Settings button is the one entry for

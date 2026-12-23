@@ -62,19 +62,25 @@ func ValidID(id string) bool {
 // A ref starting with '-' is refused because CLI positional arguments cannot
 // safely start with a flag dash.
 func ValidRef(ref string) bool {
-	if ref == "" || strings.HasPrefix(ref, "-") {
+	if ref == "" || ref[0] == '-' {
 		return false
 	}
-	parts := strings.Split(ref, "/")
-	if len(parts) > MaxRefSegments {
-		return false
-	}
-	for _, part := range parts {
-		if !ValidID(part) {
+	segments := 0
+	rem := ref
+	for {
+		segments++
+		if segments > MaxRefSegments {
 			return false
 		}
+		slash := strings.IndexByte(rem, '/')
+		if slash < 0 {
+			return ValidID(rem)
+		}
+		if !ValidID(rem[:slash]) {
+			return false
+		}
+		rem = rem[slash+1:]
 	}
-	return true
 }
 
 // storeDirs names the directories that may hold one session directory each,
@@ -92,9 +98,19 @@ var reservedStoreNames = map[string]bool{"v2": true, "trash+v1": true}
 // spelling, and that is not enough: on a case-insensitive volume the valid
 // id "V2" names the v2 substore, and removing it removes every conversation.
 // Identity is compared instead, so any spelling of the store is refused.
-func isStoreItself(base string, info os.FileInfo) bool {
+func storeDirInfos(base string) []os.FileInfo {
+	var infos []os.FileInfo
 	for _, dir := range []string{base, filepath.Join(base, "v2"), filepath.Join(base, "trash+v1")} {
-		if st, err := os.Lstat(dir); err == nil && os.SameFile(st, info) {
+		if st, err := os.Lstat(dir); err == nil {
+			infos = append(infos, st)
+		}
+	}
+	return infos
+}
+
+func isStoreItselfCached(storeInfos []os.FileInfo, info os.FileInfo) bool {
+	for _, st := range storeInfos {
+		if os.SameFile(st, info) {
 			return true
 		}
 	}
@@ -127,6 +143,8 @@ func DeleteMany(ids []string) (deleted []string, err error) {
 	var problems []error
 	seen := make(map[string]bool, len(ids))
 	deleted = make([]string, 0, len(ids))
+	dirs := storeDirs(base)
+	storeInfos := storeDirInfos(base)
 	for _, id := range ids {
 		if seen[id] {
 			continue
@@ -137,7 +155,7 @@ func DeleteMany(ids []string) (deleted []string, err error) {
 			continue
 		}
 		removed, failed := false, false
-		for _, dir := range storeDirs(base) {
+		for _, dir := range dirs {
 			if dir == base && reservedStoreNames[id] {
 				if !removed {
 					if _, err := os.Lstat(filepath.Join(dir, id)); err == nil {
@@ -157,7 +175,7 @@ func DeleteMany(ids []string) (deleted []string, err error) {
 				failed = true
 				continue
 			}
-			if isStoreItself(base, info) {
+			if isStoreItselfCached(storeInfos, info) {
 				if dir == base && removed {
 					// Already deleted from the v2 substore; skip the case-insensitive
 					// collision with the substore directory itself in the flat layout.
