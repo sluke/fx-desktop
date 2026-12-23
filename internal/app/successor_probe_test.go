@@ -14,7 +14,7 @@ func TestSuccessorCrossBreakpointPreservesSelection(t *testing.T) {
 	s, ts := auditMountedChat(t, 100)
 	ts.Resize(1280, 800)
 	ts.Frame()
-	if !ts.HasText("Context & Memory") {
+	if _, ok := ts.Find("Refresh files"); !ok {
 		t.Fatal("fixture did not show Files")
 	}
 	if err := ts.Click("Message fx"); err != nil {
@@ -26,7 +26,7 @@ func TestSuccessorCrossBreakpointPreservesSelection(t *testing.T) {
 	ts.Resize(720, 480)
 	ts.Frame()
 	ts.Frame()
-	if ts.HasText("Context & Memory") {
+	if _, ok := ts.Find("Refresh files"); ok {
 		t.Fatal("Files did not yield at the breakpoint")
 	}
 	ts.Type("X")

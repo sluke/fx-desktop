@@ -262,15 +262,13 @@ func TestContextCaptionUsesTheSameUnitsAsTokens(t *testing.T) {
 	mustNotHaveToken(t, ts, "105244", "131072")
 }
 
-// A clean repository has no changed paths, but the read did finish. The rail
-// must not keep claiming it is still loading.
 func TestChangesCleanWorkspaceIsNotLoading(t *testing.T) {
 	h, _ := testHost()
 	h.Data.Changes = nil
 	h.Data.Workspace = WorkspaceRepo
 	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
-	mustHave(t, ts, "Working tree clean")
-	mustNotHave(t, ts, "Reading workspace…")
+	mustHave(t, ts, "Clean")
+	mustNotHave(t, ts, "Reading…")
 }
 
 func TestChangesWorkspaceErrorIsExplicit(t *testing.T) {
@@ -278,20 +276,17 @@ func TestChangesWorkspaceErrorIsExplicit(t *testing.T) {
 	h.Data.Changes = nil
 	h.Data.Workspace = WorkspaceFailed
 	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
-	mustHave(t, ts, "Could not read the workspace")
-	mustNotHave(t, ts, "Reading workspace…")
+	mustHave(t, ts, "Unreadable")
+	mustNotHave(t, ts, "Reading…")
 }
 
-// A workspace git never saw is not a broken one. The rail says which it is,
-// and says it in its own words: "Could not read the workspace" would send the
-// user looking for a fault that is not there.
 func TestChangesNoRepositoryIsNotAnError(t *testing.T) {
 	h, _ := testHost()
 	h.Data.Changes = nil
 	h.Data.Workspace = WorkspaceNotRepo
 	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
-	mustHave(t, ts, "Not a git repository")
-	mustNotHave(t, ts, "Could not read the workspace", "Reading workspace…")
+	mustHave(t, ts, "No git")
+	mustNotHave(t, ts, "Unreadable", "Reading…")
 }
 
 // Split can be dragged, but the app keeps the rail within useful bounds.
@@ -312,8 +307,6 @@ func TestFrameClampsSidebarWidth(t *testing.T) {
 	}
 }
 
-// A long saved-session title must not wrap the right-hand turn count into a
-// two-line row.
 func TestHistoryMetaStaysOnOneLine(t *testing.T) {
 	h, _ := testHost()
 	h.Data.Saved = []SavedSession{{
@@ -323,7 +316,7 @@ func TestHistoryMetaStaysOnOneLine(t *testing.T) {
 		Turns: 12,
 	}}
 	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
-	r, ok := ts.Find("12 turns")
+	r, ok := ts.Find("12t · 2m ago")
 	if !ok {
 		t.Fatalf("turn count not found\nhave: %v", ts.Texts())
 	}
@@ -339,7 +332,7 @@ func TestFrameRendersEmptyChangesAndSessions(t *testing.T) {
 	h.Data.Saved = nil
 	h.Sessions = nil
 	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
-	mustHave(t, ts, "Working tree clean", "No sessions yet")
+	mustHave(t, ts, "Clean", "No sessions")
 }
 
 func TestFrameRendersWelcome(t *testing.T) {
@@ -657,7 +650,7 @@ func TestPaletteIsOnePanel(t *testing.T) {
 	// The field is the panel's top row and fills the panel's inside: any
 	// widget beside it in that row would leave the list out of line with the
 	// panel's own edges.
-	const border, pad = 1, panelPad
+	const border = 1
 	field, ok := ts.Find("Search commands")
 	if !ok {
 		t.Fatal("the palette field is unnamed, so nothing can measure it")
@@ -665,30 +658,19 @@ func TestPaletteIsOnePanel(t *testing.T) {
 	if field.X != panel.X+border || field.W != panel.W-2*border {
 		t.Fatalf("field %+v does not fill panel %+v inside its border", field, panel)
 	}
-	// A row, and the footer: they end at the panel's edge, not at the
-	// window's.
 	inner := panel.X + panel.W - border
-	for _, label := range []string{"Open Folder…", "Command palette footer"} {
-		r, ok := ts.Find(label)
-		if !ok {
-			t.Fatalf("nothing shows %q", label)
-		}
-		if r.X < panel.X || r.X+r.W > inner {
-			t.Fatalf("%q at %+v is outside the panel %+v", label, r, panel)
-		}
-	}
-	// The foot's right-hand text is flush with the panel's edge, which is
-	// what a right-aligned row inside the panel means.
-	count, ok := ts.Find(itoa(paletteCount(paletteGroupRows(h, sh.PaletteQuery))) + " commands")
+	r, ok := ts.Find("Open Folder…")
 	if !ok {
-		t.Fatal("the palette foot does not say how many commands there are")
+		t.Fatalf("nothing shows %q", "Open Folder…")
 	}
-	if got := count.X + count.W; got != inner-pad {
-		t.Fatalf("the count ends at %v, want %v (the panel's edge)", got, inner-pad)
+	if r.X < panel.X || r.X+r.W > inner {
+		t.Fatalf("%q at %+v is outside the panel %+v", "Open Folder…", r, panel)
+	}
+	if _, hasFoot := ts.Find("Command palette footer"); hasFoot {
+		t.Fatal("redundant palette footer should not be rendered")
 	}
 }
 
-// The panel gives way on a narrow window rather than hanging over its edges.
 func TestPalettePanelFitsANarrowWindow(t *testing.T) {
 	const windowW, windowH = 600, 600
 	h, sh := testHost()
@@ -706,19 +688,15 @@ func TestPalettePanelFitsANarrowWindow(t *testing.T) {
 	if want := (float32(windowW) - panel.W) / 2; panel.X != want {
 		t.Fatalf("panel sits at x=%v, want %v (centered)", panel.X, want)
 	}
-	r, ok := ts.Find("Command palette footer")
+	r, ok := ts.Find("Open Folder…")
 	if !ok {
-		t.Fatal("the palette foot is missing")
+		t.Fatal("the palette first row is missing")
 	}
 	if r.X < panel.X || r.X+r.W > panel.X+panel.W {
-		t.Fatalf("the key hints at %+v are outside the panel %+v", r, panel)
+		t.Fatalf("row at %+v is outside the panel %+v", r, panel)
 	}
 }
 
-// However big the window is, the sheet is a sheet: inside it, with its field
-// above and its key hints below. A panel that outgrew the window would take
-// the field off the top and the hints off the bottom, which is what a small
-// window showed.
 func TestPalettePanelFitsAnyWindow(t *testing.T) {
 	for _, size := range [][2]int{{1600, 1000}, {1280, 800}, {1100, 700}, {900, 640}, {760, 560}, {640, 480}, {520, 420}, {460, 360}} {
 		w, windowH := size[0], size[1]
@@ -741,13 +719,6 @@ func TestPalettePanelFitsAnyWindow(t *testing.T) {
 		}
 		if want := panel.W - 2; field.W != want {
 			t.Fatalf("%dx%d: field is %v wide, want %v (the panel inside its border)", w, windowH, field.W, want)
-		}
-		foot, ok := ts.Find("Command palette footer")
-		if !ok {
-			t.Fatalf("%dx%d: the key hints are not on screen", w, windowH)
-		}
-		if foot.Y+foot.H > panel.Y+panel.H+0.5 {
-			t.Fatalf("%dx%d: the key hints at %+v spill past the panel %+v", w, windowH, foot, panel)
 		}
 	}
 }
@@ -797,12 +768,12 @@ func TestPaletteArrowsKeepTheHighlightedRowInView(t *testing.T) {
 	if row.W == 0 {
 		t.Fatalf("the highlighted row %q was not laid out: is the list scrolling it into view?", last.Label)
 	}
-	foot, ok := ts.Find("Command palette footer")
+	panel, ok := ts.Find("Command palette")
 	if !ok {
-		t.Fatal("the palette foot is missing")
+		t.Fatal("the palette panel is missing")
 	}
-	if row.Y+row.H > foot.Y {
-		t.Fatalf("the highlighted row %q at %+v is behind the foot at y=%v", last.Label, row, foot.Y)
+	if row.Y+row.H > panel.Y+panel.H {
+		t.Fatalf("the highlighted row %q at %+v spills past panel %+v", last.Label, row, panel)
 	}
 }
 

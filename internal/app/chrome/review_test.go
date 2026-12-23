@@ -152,23 +152,23 @@ func TestReviewDrawerClosesAndRefreshes(t *testing.T) {
 func TestReviewDrawerSpeaksItsFourEmptyStates(t *testing.T) {
 	h, sh := reviewTestHost(ReviewData{Open: true})
 	ts, publish := testPublishedReview(&h, sh)
-	mustHave(t, ts, "Reading workspace…")
+	mustHave(t, ts, "Reading…")
 
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceRepo, Branch: "main"}
 	publish()
-	mustHave(t, ts, "Working tree clean", "Clean · main")
-	mustNotHave(t, ts, "Not a git repository", "No file selected")
+	mustHave(t, ts, "Clean", "Clean · main")
+	mustNotHave(t, ts, "No git", "No file selected", "Nothing to commit")
 
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceNotRepo}
 	publish()
-	mustHave(t, ts, "Not a git repository", "Not a git repository — nothing to review here")
-	mustNotHave(t, ts, "Could not read the workspace", "Working tree clean", "Nothing to commit",
+	mustHave(t, ts, "No git")
+	mustNotHave(t, ts, "Unreadable", "Clean", "Nothing to commit",
 		"No file selected")
 
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceFailed}
 	publish()
-	mustHave(t, ts, "Could not read the workspace")
-	mustNotHave(t, ts, "Working tree clean", "Not a git repository", "Nothing to commit",
+	mustHave(t, ts, "Unreadable")
+	mustNotHave(t, ts, "Clean", "No git", "Nothing to commit",
 		"No file selected")
 }
 
@@ -230,8 +230,7 @@ func TestReviewDrawerHidesTheCommitBoxOnACleanTree(t *testing.T) {
 
 	h.Review = ReviewData{Open: true, Workspace: WorkspaceRepo}
 	publish()
-	mustHave(t, ts, "Nothing to commit")
-	mustNotHave(t, ts, "Stage all")
+	mustNotHave(t, ts, "Commit", "Stage all", "Nothing to commit")
 }
 
 // The commit row offers two git writes; both must be reachable at every
@@ -319,20 +318,20 @@ func TestRailChangesEntryWithoutAWorkspaceRead(t *testing.T) {
 	h.Data.Changes = nil
 	h.Data.Workspace = WorkspaceRepo
 	ts, publish := testPublishedHost(&h, float32(1280), float32(800))
-	mustHave(t, ts, "Working tree clean")
+	mustHave(t, ts, "Clean")
 
 	h.Data.Workspace = WorkspaceFailed
 	publish()
-	mustHave(t, ts, "Could not read the workspace")
+	mustHave(t, ts, "Unreadable")
 
 	h.Data.Workspace = WorkspaceNotRepo
 	publish()
-	mustHave(t, ts, "Not a git repository")
-	mustNotHave(t, ts, "Could not read the workspace")
+	mustHave(t, ts, "No git")
+	mustNotHave(t, ts, "Unreadable")
 
 	h.Data.Workspace = WorkspaceReading
 	publish()
-	mustHave(t, ts, "Reading workspace…")
+	mustHave(t, ts, "Reading…")
 }
 
 // The drawer gives way before the conversation does: on a narrow window it
@@ -550,7 +549,7 @@ func TestReviewDrawerLabelsAnUnconfirmedSelection(t *testing.T) {
 	}
 	h, sh := reviewTestHost(d)
 	ts, publish := testPublishedReview(&h, sh)
-	mustHave(t, ts, "later.txt", reviewUnconfirmedNote, "+kept", "list incomplete")
+	mustHave(t, ts, "later.txt", reviewUnconfirmedNote, "+kept", "incomplete")
 
 	h.Review.SelectedUnconfirmed = false
 	publish()
@@ -562,8 +561,8 @@ func TestPartialReviewAndPendingWrite(t *testing.T) {
 	d := ReviewData{Open: true, Workspace: WorkspaceRepo, ListTruncated: true, Selected: "a.txt", Note: "Partial preview", Diff: []DiffLine{{Kind: DiffAdd, Text: "retained line"}}}
 	h, sh := reviewTestHost(d)
 	ts := reviewTester(&h, sh)
-	mustHave(t, ts, "Partial preview", "retained line", "Change list incomplete")
-	mustNotHave(t, ts, "Nothing to commit", "Working tree clean")
+	mustHave(t, ts, "Partial preview", "retained line", "Incomplete")
+	mustNotHave(t, ts, "Nothing to commit", "Clean")
 	h.Review.Changes = []Change{{Path: "a.txt", Kind: "M"}}
 	sh.CommitMsg = "next commit"
 	sh.GitWriteBusy = true

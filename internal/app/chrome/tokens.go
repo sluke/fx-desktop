@@ -230,15 +230,13 @@ func windowTitle(text string, col s.Color) ui.Element {
 	return ui.Text(text).Style(s.Font(MonoFont), s.FontSize(TypeTitle), s.FontWeight(600), s.LetterSpacing(-.1), s.TextColor(col), s.SingleLine(true))
 }
 
-// Section labels use sentence case; the right value is meaningful metadata.
 func sectionLabel(p Palette, title, detail string) {
-	ui.Row().Style(s.Width(s.Fill), s.Padding(12, panelPad, 7, panelPad), s.Align(s.Center)).Children(func() {
-
+	ui.Row().Style(s.Width(s.Fill), s.Padding(Space6, panelPad, Space3, panelPad), s.Align(s.Center)).Children(func() {
 		ui.Box().Style(s.Width(3), s.Height(10), s.Background(p.Accent), s.NoShrink(true))
-		ui.Box().Style(s.Width(7), s.NoShrink(true))
+		ui.Box().Style(s.Width(Space3), s.NoShrink(true))
 		labelText(title, p.InkMuted)
 		if detail != "" {
-			ui.Box().Style(s.Grow(1))
+			ui.Box().Style(s.Grow(1), s.MinWidth(0))
 			labelText(detail, p.InkMuted)
 		}
 	})

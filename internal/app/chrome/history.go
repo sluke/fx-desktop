@@ -281,7 +281,7 @@ func historyDialog(state *HistoryState, readHistory func() HistoryHost, p Palett
 						})
 					})
 				})
-				ui.RadioGroup(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 					choiceAll := bindFormValue(&state.All)
 					ui.Watch(func() bool {
 						readHistory()
@@ -291,17 +291,27 @@ func historyDialog(state *HistoryState, readHistory func() HistoryHost, p Palett
 							choiceAll.Set(model)
 						}
 					})
-
-					ui.Radio(choiceAll, false, "This workspace").Style(s.FontSize(TypeControl)).OnChange(func() {
-						state.All = choiceAll.Peek()
-						run("search")
-					})
-
-					ui.Radio(choiceAll, true, "All workspaces").Style(s.FontSize(TypeControl)).OnChange(func() {
-						state.All = choiceAll.Peek()
-						run("search")
-					})
-				}).Style(s.Direction(s.Horizontal), s.Gap(Space9)).Label("History scope")
+					ui.RadioGroup(func() {
+						for _, opt := range []struct {
+							label string
+							all   bool
+						}{
+							{"This workspace", false},
+							{"All workspaces", true},
+						} {
+							opt := opt
+							seg := ui.RadioBase(choiceAll, opt.all).Label(opt.label).
+								Style(s.Height(26), s.Padding(Space0, ButtonPadX), s.Radius(RadiusControl), s.Align(s.Center), s.Justify(s.Center)).
+								OnChange(func() {
+									state.All = choiceAll.Peek()
+									run("search")
+								})
+							stateSurfaceWhen(seg, p, func() bool { return choiceAll.Get() == opt.all }).Children(func() {
+								ui.Text(opt.label).Style(s.FontSize(TypeControl), s.TextColor(p.Ink), s.SingleLine(true))
+							})
+						}
+					}).Style(s.Direction(s.Horizontal), s.Gap(Space1), s.Padding(Space1), s.Radius(RadiusBubble), s.Background(p.Sunken), s.NoShrink(true)).Label("History scope")
+				})
 
 				mono(ui.Text(func() string {
 					readHistory()

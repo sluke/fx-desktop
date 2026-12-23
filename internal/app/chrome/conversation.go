@@ -360,17 +360,9 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 				h := current()
 				ui.Column().Style(style.Grow(1), style.Width(style.Fill), style.MinHeight(0), style.Align(style.Center), style.Justify(style.Center), style.Padding(Space12)).Children(func() {
 					ui.Column().Style(style.Width(style.Fill), style.MaxWidth(contentWidth), style.Align(style.Center), style.Gap(Space5)).Children(func() {
-						ui.Row().Style(style.Align(style.Center), style.Gap(Space4)).Children(func() {
-							signalDot(p.Accent, 6)
-
-							mono(ui.Text("AGENT WORKSPACE")).Style(style.FontSize(TypeBadge), style.FontWeight(600), style.LetterSpacing(1.2), style.TextColor(p.InkMuted))
-						})
-
 						ui.Text("What are we working on?").Style(style.Font(MonoFont), style.FontSize(DisplayLead), style.FontWeight(500), style.LetterSpacing(-.6), style.TextColor(p.InkStrong), style.TextAlign(style.Center))
 						if h.Project != "" {
-
 							ui.Row().Style(style.Align(style.Center), style.Gap(Space3), style.Padding(Space1, Space4), style.Radius(RadiusChip), style.Background(p.Surface), style.BorderWidth(1), style.BorderColor(p.Hairline)).Children(func() {
-
 								mono(ui.Text(h.Project)).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted), style.SingleLine(true))
 							})
 						}
@@ -545,8 +537,9 @@ func conversationBody(state *ConversationState, revision func() uint64, host fun
 					})
 				})
 				ui.Show(func() bool {
+					configRevision.Get()
 					revision()
-					return len(current().Notices) > 0
+					return len(current().Notices) > 0 && configOpenKey(state) == "closed"
 				}, func() {
 					ui.DynamicOn(func() string {
 						revision()

@@ -91,11 +91,11 @@ func consoleDrawerFrom(read func() Host, colors func() Palette, sh *ShellState) 
 			}, func(key terminalKey) {
 				switch {
 				case key.empty:
-					emptyState(colors(), IconTerminal, "No runs yet · fx doctor, fx pr and fx login land here")
+					emptyState(colors(), IconTerminal, "No runs")
 				case key.mounted:
 					read().Console.Body()
 				default:
-					emptyState(colors(), IconTerminal, "This run has no output to show")
+					emptyState(colors(), IconTerminal, "No output")
 				}
 			})
 		})

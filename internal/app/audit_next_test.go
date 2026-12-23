@@ -233,7 +233,7 @@ func TestAuditNextInspectorToggle(t *testing.T) {
 	s, ts := auditMountedChat(t, 20)
 	ts.Resize(1280, 800)
 	ts.Frame()
-	if !ts.HasText("Context & Memory") {
+	if _, ok := ts.Find("Refresh files"); !ok {
 		t.Fatalf("initial files pane not found: %v", ts.Texts())
 	}
 	if err := ts.Click("Toggle Files"); err != nil {
@@ -244,7 +244,7 @@ func TestAuditNextInspectorToggle(t *testing.T) {
 	if s.shell.InspectorOpen {
 		t.Fatal("toggle action did not update state")
 	}
-	if ts.HasText("Context & Memory") {
+	if _, ok := ts.Find("Refresh files"); ok {
 		t.Fatal("files pane still rendered after closing")
 	}
 }

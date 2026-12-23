@@ -64,7 +64,7 @@ func reviewDrawer(host func() Host, sh *ShellState, p Palette) {
 	ui.Column().Style(s.NoShrink(true), s.Width(func() float32 {
 		_, review := paneWidths(size.Get().Width, host(), sh)
 		return review
-	}), s.Height(s.Fill), s.Background(p.Surface), s.BorderColor(p.Hairline), s.BorderWidth(0, 1, 0, 0)).
+	}), s.Height(s.Fill), s.Background(p.Surface), s.BorderColor(p.Hairline), s.BorderWidth(0, 0, 0, 1)).
 		Children(func() {
 			ui.DynamicOn(func() reviewIndexKeyState { return reviewIndexState(host()) }, func(reviewIndexKeyState) {
 				reviewHeader(host(), p)
@@ -77,7 +77,6 @@ func reviewDrawer(host func() Host, sh *ShellState, p Palette) {
 					reviewDiff(host(), p)
 				})
 			})
-			hairlineH(p)
 			ui.DynamicOn(func() reviewWriteKeyState { return reviewWriteState(host(), sh) }, func(reviewWriteKeyState) {
 				reviewActions(host, sh, p)
 			})
@@ -198,25 +197,23 @@ func reviewHeader(h Host, p Palette) {
 	})
 }
 
-// reviewSummary is the header line: what changed, how much, and where. A
-// clean tree says so rather than showing an empty tally.
 func reviewSummary(d ReviewData) string {
 	if len(d.Changes) == 0 {
 		if d.ListTruncated {
-			return "Change list incomplete"
+			return "Incomplete"
 		}
 		switch d.Workspace {
 		case WorkspaceFailed:
-			return "Workspace unavailable"
+			return "Unreadable"
 		case WorkspaceNotRepo:
-			return "Not a git repository"
+			return "No git"
 		case WorkspaceRepo:
 			if d.Branch != "" {
 				return "Clean · " + d.Branch
 			}
-			return "Working tree clean"
+			return "Clean"
 		default:
-			return "Reading workspace…"
+			return "Reading…"
 		}
 	}
 	out := itoa(len(d.Changes)) + " changed"
@@ -240,7 +237,7 @@ func reviewSummary(d ReviewData) string {
 		out += " · " + d.Branch
 	}
 	if d.ListTruncated {
-		out += " · list incomplete"
+		out += " · incomplete"
 	}
 	return out
 }
@@ -264,18 +261,18 @@ func reviewFiles(host func() Host, p Palette) {
 	}, func(k emptyKey) {
 		if !k.hasChanges {
 			if k.truncated {
-				emptyState(p, IconFile, "Change list incomplete")
+				emptyState(p, IconFile, "Incomplete")
 				return
 			}
 			switch k.workspace {
 			case WorkspaceFailed:
-				emptyState(p, IconAlert, "Could not read the workspace")
+				emptyState(p, IconAlert, "Unreadable")
 			case WorkspaceNotRepo:
-				emptyState(p, IconFile, "Not a git repository — nothing to review here")
+				emptyState(p, IconFile, "No git")
 			case WorkspaceRepo:
-				emptyState(p, IconCheck, "Working tree clean")
+				emptyState(p, IconCheck, "Clean")
 			default:
-				emptyState(p, IconFile, "Reading workspace…")
+				emptyState(p, IconFile, "Reading…")
 			}
 			return
 		}
@@ -386,26 +383,14 @@ func reviewDiff(h Host, p Palette) {
 	})
 }
 
-// reviewActions are the working-tree writes. Both stage the whole tree, so
-// both go through the confirmation the app asks for before touching git;
-// the drawer only offers them where there is something to commit.
 func reviewActions(host func() Host, sh *ShellState, p Palette) {
 	h := host()
 	d := h.Review
-	// "Nothing to commit" is a statement about a tree git answered for.
-	// Where there is no tree — still reading, no repository, or unreadable
-	// — the bar stays silent: the drawer above already said which it is,
-	// and a second, wrong sentence would only muddle it.
-	if d.Workspace != WorkspaceRepo || (len(d.Changes) == 0 && d.ListTruncated) {
+	if d.Workspace != WorkspaceRepo || len(d.Changes) == 0 || h.Actions.Commit == nil || sh == nil {
 		return
 	}
+	hairlineH(p)
 	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(Space5, panelPad), s.Gap(Space4)).Children(func() {
-
-		if len(d.Changes) == 0 || h.Actions.Commit == nil || sh == nil {
-
-			ui.Text("Nothing to commit").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted))
-			return
-		}
 		// The app's form sizes: a 12px input and 11px buttons, as the
 		// tools pages. At the widget defaults this row rendered several
 		// pixels taller than everything around it and read as a louder,

@@ -110,14 +110,12 @@ func TestConsoleDrawerSpeaksWhenEmptyAndCanBeHidden(t *testing.T) {
 		c := ui.Current()
 		consoleDrawerFrom(snapshot.Get, func() Palette { return palette(c.Theme()) }, sh)
 	}, 900, consoleHeight)
-	mustHave(t, ts, "No runs yet")
-	// A run with no terminal behind it (the app never shows this, but the
-	// projection can be the only thing a window has) says so too.
+	mustHave(t, ts, "No runs")
 	h.Console = ConsoleData{Runs: []ConsoleRun{{ID: 1, Title: "fx doctor"}}}
 	sh.ConsoleRun = 1
 	snapshot.Set(h)
 	ts.Frame()
-	mustHave(t, ts, "This run has no output to show")
+	mustHave(t, ts, "No output")
 	if err := ts.Click("Hide console"); err != nil {
 		t.Fatal(err)
 	}

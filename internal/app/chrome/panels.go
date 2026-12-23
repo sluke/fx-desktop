@@ -94,35 +94,24 @@ func railButton(p Palette, icon *ui.SVG, label, tip string, active bool, action 
 	})
 }
 
-// railHeader is the New Session action, or the install block on a machine
-// that has no fx yet (the welcome window makes the same offer).
 func railHeader(h Host, p Palette) {
 	d := h.Data
+	if !d.Welcome {
+		return
+	}
 	ui.Column().Style(s.Width(s.Fill), s.Padding(Space5, Space5, Space4, Space5), s.Gap(Space4)).Children(func() {
-		switch {
-		case d.Welcome:
-
-			ui.Text("Install fx").Style(s.FontSize(TypeTitle), s.FontWeight(600), s.TextColor(p.InkStrong))
-			// "Download fx" is the one thing to do here; the button's
-			// label carries it, so no second line is needed.
-			if d.WelcomeBusy {
-
-				ui.Text(d.WelcomeText).Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted))
-			} else if d.OnInstall != nil {
-
-				ui.PrimaryButton("Download fx").Style(s.Background(p.Ink), s.TextColor(p.OnInk), s.Width(s.Fill)).OnClick(d.OnInstall)
-			}
-		case h.Actions.NewSession != nil:
-			navigationButton(p, IconPlus, "New Session", "⌘T", false, h.Actions.NewSession)
+		ui.Text("Install fx").Style(s.FontSize(TypeTitle), s.FontWeight(600), s.TextColor(p.InkStrong))
+		if d.WelcomeBusy {
+			ui.Text(d.WelcomeText).Style(s.FontSize(TypeControl), s.TextColor(p.InkMuted))
+		} else if d.OnInstall != nil {
+			ui.PrimaryButton("Download fx").Style(s.Background(p.Ink), s.TextColor(p.OnInk), s.Width(s.Fill)).OnClick(d.OnInstall)
 		}
 	})
 }
 
-// railList draws one row per session. SortSessionSummaries already ordered
-// them, so the top row is always the one that most wants the user.
 func railList(h Host, p Palette) {
 	if len(h.Sessions) == 0 {
-		sidebarEmptyState(p, IconClock, "No sessions yet")
+		sidebarEmptyState(p, IconClock, "No sessions")
 		return
 	}
 	sectionLabel(p, "Sessions", itoa(len(h.Sessions)))
@@ -225,35 +214,32 @@ func railMeta(sum SessionSummary) string {
 	return label
 }
 
-// changesEntry is the rail's pointer to the review drawer: the count of what
-// changed, and a way in. The file list and the working-tree actions moved to
-// the drawer (§4.3) — a change is something you read, not something you
-// scroll past in a sidebar.
 func changesEntry(h Host, p Palette) {
 	if len(h.Data.Changes) == 0 {
 		hairlineH(p)
 		sectionLabel(p, "Changes", "")
 		if h.Data.ChangesIncomplete {
-			sidebarEmptyState(p, IconFile, "Change list incomplete")
+			sidebarEmptyState(p, IconFile, "Incomplete")
 			return
 		}
 		switch h.Data.Workspace {
 		case WorkspaceFailed:
-			sidebarEmptyState(p, IconAlert, "Could not read the workspace")
+			sidebarEmptyState(p, IconAlert, "Unreadable")
 		case WorkspaceNotRepo:
-			// A fact about the workspace, said plainly: there is no git
-			// here, so there is no change list to read and the review
-			// drawer is not offered.
-			sidebarEmptyState(p, IconFile, "Not a git repository")
+			sidebarEmptyState(p, IconFile, "No git")
 		case WorkspaceRepo:
-			sidebarEmptyState(p, IconCheck, "Working tree clean")
+			sidebarEmptyState(p, IconCheck, "Clean")
 		default:
-			sidebarEmptyState(p, IconFile, "Reading workspace…")
+			sidebarEmptyState(p, IconFile, "Reading…")
 		}
 		return
 	}
 	hairlineH(p)
-	sectionLabel(p, "Changes", "")
+	shortcut := ""
+	if h.Actions.ToggleReview != nil {
+		shortcut = "⌘R"
+	}
+	sectionLabel(p, "Changes", shortcut)
 	detail := changesDetail(h)
 	row := ui.ButtonBase().Label("Review "+detail).Style(s.Width(s.Fill), s.Padding(Space3, panelPad), s.Radius(controlRadius), s.Align(s.Center), s.Gap(Space4))
 	if h.Actions.ToggleReview != nil {
@@ -262,13 +248,8 @@ func changesEntry(h Host, p Palette) {
 
 	stateSurface(row, p, false)
 	row.Children(func() {
-
 		ui.Icon(IconChanges).Style(s.FontSize(IconMedium), s.TextColor(p.InkMuted))
-
-		ui.Text(detail).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.SingleLine(true), s.MinWidth(0))
-		ui.Box().Style(s.Grow(1))
-
-		ui.Text("⌘R").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.NoShrink(true))
+		ui.Text(detail).Style(s.FontSize(TypeInput), s.TextColor(p.Ink), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 	})
 }
 
@@ -292,30 +273,29 @@ func changesDetail(h Host) string {
 	return out
 }
 
-// savedSection lists fx's saved conversations for the workspace; picking one
-// resumes it (session/load), the contract the old Sessions panel had.
 func savedSection(h Host, p Palette) {
 	if len(h.Data.Saved) == 0 && h.Actions.OpenHistory == nil {
 		return
 	}
 	hairlineH(p)
 	collapsed := h.Shell != nil && h.Shell.HistoryCollapsed
-	ui.ButtonBase().Label("Toggle history").Style(s.Width(s.Fill), s.Padding(Space6, panelPad, Space3, panelPad), s.Gap(Space3), s.Align(s.Center)).OnClick(func() {
+	ui.ButtonBase().Label("Toggle history").Style(s.Width(s.Fill), s.Padding(Space6, panelPad, Space3, panelPad), s.Align(s.Center)).OnClick(func() {
 		if h.Shell != nil {
 			h.Shell.HistoryCollapsed = !h.Shell.HistoryCollapsed
 			h.Shell.requestRefresh()
 		}
 	}).Children(func() {
-		mark := "▾"
-		if collapsed {
-			mark = "▸"
-		}
-
-		ui.Text(mark).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted))
-
-		ui.Text("History").Style(s.FontSize(TypeControl), s.FontWeight(500), s.TextColor(p.InkMuted))
-
-		ui.Text(itoa(min(5, len(h.Data.Saved)))+" recent").Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted))
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			ui.Box().Style(s.Width(3), s.Height(10), s.Background(p.Accent), s.NoShrink(true))
+			ui.Box().Style(s.Width(Space3), s.NoShrink(true))
+			mark := "▾ "
+			if collapsed {
+				mark = "▸ "
+			}
+			labelText(mark+"History", p.InkMuted)
+			ui.Box().Style(s.Grow(1), s.MinWidth(0))
+			labelText(itoa(min(5, len(h.Data.Saved))), p.InkMuted)
+		})
 	})
 	if !collapsed {
 		for _, sv := range h.Data.Saved[:min(5, len(h.Data.Saved))] {
@@ -324,24 +304,27 @@ func savedSection(h Host, p Palette) {
 			if title == "" {
 				title = sv.ID
 			}
-			meta := ""
-			if sv.Turns > 0 {
-				meta = itoa(sv.Turns) + " turns"
-			}
+			meta := savedMeta(sv)
 			sidebarRow(p, IconClock, title, meta, sv.Active, func() {
 				if h.Actions.ResumeSession != nil {
 					h.Actions.ResumeSession(sv.ID, sv.Workspace)
 				}
 			})
-			if sv.When != "" {
-
-				ui.Text(sv.When).Style(s.FontSize(TypeLabel), s.TextColor(p.InkMuted), s.SingleLine(true), s.Padding(Space0, Space0, Space2, panelPad+21))
-			}
 		}
 	}
 	if h.Actions.OpenHistory != nil {
+		ui.Button("All history").Label("View all session history").Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted), s.Padding(Space3, panelPad)).OnClick(h.Actions.OpenHistory)
+	}
+}
 
-		ui.Button("View all…").Label("View all session history").Style(s.FontSize(TypeControl), s.BorderWidth(0), s.Background(p.Surface), s.TextColor(p.InkMuted), s.Padding(Space3, panelPad)).OnClick(h.Actions.OpenHistory)
+func savedMeta(sv SavedSession) string {
+	switch {
+	case sv.Turns > 0 && sv.When != "":
+		return itoa(sv.Turns) + "t · " + sv.When
+	case sv.Turns > 0:
+		return itoa(sv.Turns) + "t"
+	default:
+		return sv.When
 	}
 }
 

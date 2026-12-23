@@ -547,24 +547,9 @@ func mountFrame(snapshot func() Host, colors func() Palette, background style.Co
 		}, func(titleBarKey) {
 			titleBar(read(), colors(), sh)
 		})
-		ui.Column().Style(
-			style.Width(style.Fill), style.MinHeight(0),
-			style.Grow(func() float32 {
-				if showConsole() && sh.ConsoleExpanded {
-					return 0
-				}
-				return 1
-			}),
-			style.Dynamic(func() style.Attr {
-				if showConsole() && sh.ConsoleExpanded {
-					return style.Of(style.Height(0), style.MaxHeight(0), style.Overflow(style.Clip))
-				}
-				return style.Height(style.Auto)
-			}),
-		).Children(func() {
-			frameBodyFrom(read, colors, sh, theme, redraw.Get)
+		ui.Column().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
+			frameBodyFrom(read, colors, sh, showConsole, theme, redraw.Get)
 		})
-		ui.Show(showConsole, func() { consoleDrawerFrom(read, colors, sh) })
 		ui.DynamicOn(func() statusBarKey {
 			return statusBarDynamicKey(read(), theme())
 		}, func(statusBarKey) {
@@ -616,12 +601,10 @@ func currentThemeKey(t *ui.Theme) themeKey {
 type titleBarKey struct {
 	theme           themeKey
 	title           string
-	subtitle        string
 	centerOnly      bool
 	conversation    bool
 	reviewOpen      bool
 	inspectorOpen   bool
-	showSubtitle    bool
 	showFilesButton bool
 	hasToggleFiles  bool
 }
@@ -635,12 +618,10 @@ func titleBarDynamicKey(h Host, sh *ShellState, width float32, theme themeKey) t
 	return titleBarKey{
 		theme:           theme,
 		title:           h.Title,
-		subtitle:        h.Subtitle,
 		centerOnly:      h.CenterOnly,
 		conversation:    h.Conversation,
 		reviewOpen:      sh.ReviewOpen,
 		inspectorOpen:   sh.InspectorOpen,
-		showSubtitle:    h.Subtitle != "" && !h.CenterOnly && width >= 900,
 		showFilesButton: showFiles,
 		hasToggleFiles:  h.Actions.ToggleInspector != nil,
 	}
@@ -792,7 +773,7 @@ func historyDialogDynamicKey(h Host, sh *ShellState, theme themeKey) historyDial
 	return historyDialogKey{open: true, theme: theme}
 }
 
-func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, theme func() themeKey, shellRedraw func() uint64) {
+func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, showConsole func() bool, theme func() themeKey, shellRedraw func() uint64) {
 	ui.DynamicOn(func() frameLayoutKey {
 		shellRedraw()
 		h := read()
@@ -801,7 +782,7 @@ func frameBodyFrom(read func() Host, colors func() Palette, sh *ShellState, them
 			theme: theme(),
 		}
 	}, func(frameLayoutKey) {
-		frameBody(read, colors(), sh)
+		frameBody(read, colors, sh, showConsole)
 	})
 }
 
@@ -812,15 +793,13 @@ type frameLayoutKey struct {
 	theme        themeKey
 }
 
-func frameBody(host func() Host, p Palette, sh *ShellState) {
+func frameBody(host func() Host, colors func() Palette, sh *ShellState, showConsole func() bool) {
 	c := ui.Current()
 	size := c.Size()
+	p := colors()
 	h := host()
 	if h.CenterOnly {
 		ui.Column().Style(style.Grow(1), style.MinHeight(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-			// A start screen is exactly where a signed-out user lands,
-			// so fx's own sign-in guidance belongs at the top of it —
-			// above the page, not buried in a menu.
 			ui.Show(func() bool { return host().Auth.NeedsSignIn() }, func() {
 				h := host()
 				ui.Row().Style(style.Width(style.Fill), style.NoShrink(true), style.Padding(Space9, Space12, Space0, Space12), style.Justify(style.Center)).
@@ -831,13 +810,12 @@ func frameBody(host func() Host, p Palette, sh *ShellState) {
 	} else {
 		ui.Row().Style(style.Grow(1), style.MinHeight(0), style.Align(style.Stretch)).Children(func() {
 			if sh.SidebarOpen {
-				sidebarSplit(host, p, sh).Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill))
+				sidebarSplit(host, colors, p, sh, showConsole).Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill))
 			} else {
-				ui.Box().Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() { mainPanel(host, p) })
+				ui.Box().Style(style.Grow(1), style.MinWidth(0), style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					centerStage(host, colors, p, sh, showConsole)
+				})
 			}
-			// The drawer sits beside the work rather than over it: the
-			// change under review stays readable while the agent keeps
-			// going in the conversation next to it.
 			ui.Show(func() bool { host(); return sh.ReviewOpen }, func() {
 				reviewDrawer(host, sh, p)
 			})
@@ -850,10 +828,32 @@ func frameBody(host func() Host, p Palette, sh *ShellState) {
 	}
 }
 
-// sidebarSplit keeps MyGo's native splitter input and accessibility. Split
-// captures its theme when constructed; only its divider gets Hairline, while
-// the panes and the rest of the frame keep Edge for accessible control borders.
-func sidebarSplit(host func() Host, p Palette, sh *ShellState) ui.Element {
+func centerStage(host func() Host, colors func() Palette, p Palette, sh *ShellState, showConsole func() bool) {
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.MinWidth(0), style.MinHeight(0)).Children(func() {
+		ui.Column().Style(
+			style.Width(style.Fill), style.MinHeight(0),
+			style.Grow(func() float32 {
+				if showConsole() && sh.ConsoleExpanded {
+					return 0
+				}
+				return 1
+			}),
+			style.Dynamic(func() style.Attr {
+				if showConsole() && sh.ConsoleExpanded {
+					return style.Of(style.Height(0), style.MaxHeight(0), style.Overflow(style.Clip))
+				}
+				return style.Height(style.Auto)
+			}),
+		).Children(func() {
+			mainPanel(host, p)
+		})
+		ui.Show(showConsole, func() {
+			consoleDrawerFrom(host, colors, sh)
+		})
+	})
+}
+
+func sidebarSplit(host func() Host, colors func() Palette, p Palette, sh *ShellState, showConsole func() bool) ui.Element {
 	base := ui.Current().Theme()
 	divider := *base
 	divider.Border = p.Hairline
@@ -866,8 +866,6 @@ func sidebarSplit(host func() Host, p Palette, sh *ShellState) ui.Element {
 		}
 	}
 	ui.Watch(width.Get, func(now, _ float32) {
-		// A layout clamp publishes the effective width of the current
-		// preference. Only a different value is the user moving the split.
 		sidebar, _ := paneWidths(size.Get().Width, host(), sh)
 		if now == sidebar && now != sh.SidebarWidth {
 			return
@@ -891,7 +889,7 @@ func sidebarSplit(host func() Host, p Palette, sh *ShellState) ui.Element {
 			})
 		}, func() {
 			ui.Themed(base).Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-				mainPanel(host, p)
+				centerStage(host, colors, p, sh, showConsole)
 			})
 		}).Style(style.Width(style.Fill), style.Height(style.Fill))
 	})
@@ -928,14 +926,7 @@ func titleBar(h Host, p Palette, sh *ShellState) {
 					})
 				brandMark(p)
 			}
-			ui.Column().Style(style.MinWidth(0), style.Gap(Space0)).Children(func() {
-				windowTitle(title, p.InkStrong)
-
-				if h.Subtitle != "" && !h.CenterOnly && width >= 900 {
-
-					mono(ui.Text(h.Subtitle)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted), style.SingleLine(true))
-				}
-			})
+			windowTitle(title, p.InkStrong)
 			ui.Box().Style(style.Grow(1))
 			if !h.CenterOnly {
 
@@ -992,9 +983,6 @@ func brandMark(p Palette) {
 	})
 }
 
-// inspectorWidth answers whether the file panel belongs in this frame.
-// It gives way to the review drawer — one side panel at a time — and to a
-// window too narrow to keep a usable conversation beside it.
 func inspectorWidth(window float32, h Host, sh *ShellState) float32 {
 	if !h.Conversation || sh.ReviewOpen || !sh.InspectorOpen {
 		return 0
@@ -1003,35 +991,6 @@ func inspectorWidth(window float32, h Host, sh *ShellState) float32 {
 		return 0
 	}
 	return inspectorWide
-}
-
-func navigationButton(p Palette, icon *ui.SVG, label, hint string, active bool, action func()) {
-	btn := ui.Button("").Label(label).Tooltip(label).Style(style.Width(style.Fill), style.Height(32), style.Padding(Space0, Space5), style.Radius(controlRadius), style.BorderWidth(0)).OnClick(action)
-	col := p.InkMuted
-	if active {
-
-		btn.Style(style.Background(p.SurfaceHi)).Style(style.BorderWidth(0, 0, 0, 2)).Style(style.BorderColor(p.Accent))
-		col = p.Accent
-	} else {
-
-		btn.Style(style.Background(p.Surface))
-	}
-	btn.Children(func() {
-		ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(Space4)).Children(func() {
-
-			ui.Icon(icon).Style(style.FontSize(IconLarge), style.TextColor(col))
-			// Sidebar actions belong to the workbench body, not the
-			// top-level chrome: keep them on the same mono face as the
-			// section labels and rows around them.
-
-			ui.Text(label).Style(style.Font(MonoFont), style.FontSize(TypeInput), style.FontWeight(500), style.TextColor(p.Ink))
-			ui.Box().Style(style.Grow(1))
-			if hint != "" {
-
-				mono(ui.Text(hint)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
-			}
-		})
-	})
 }
 
 // mainPanel gives the terminal the full work surface between two compact context rows.
@@ -1517,11 +1476,8 @@ func paletteHighlighted(groups []paletteGroup, index int) (paletteRow, bool) {
 	return paletteRow{}, false
 }
 
-// paletteListMax caps the palette's list so the sheet stays a sheet: about
-// 70% of the window, with the field above it and the key hints below both
-// left in place while the list scrolls.
 func paletteListMax(height float32) float32 {
-	return min(float32(340), max(float32(120), height*0.7-90))
+	return min(float32(340), max(float32(120), height*0.7-56))
 }
 
 func paletteRows(h Host, query, prefix string, cmds []Command) []paletteRow {
@@ -1666,11 +1622,6 @@ func commandPalette(read func() Host, sh *ShellState, colors func() Palette) {
 					})
 				})
 			})
-			ui.Row().Style(style.Width(style.Fill), style.Padding(Space4, panelPad), style.Align(style.Center), style.Background(func() style.Color { return colors().Surface }), style.BorderColor(func() style.Color { return colors().Hairline }), style.BorderWidth(1, 0, 0, 0)).Label("Command palette footer").
-				Children(func() {
-					ui.Box().Style(style.Grow(1), style.MinWidth(0))
-					mono(ui.Text(func() string { return itoa(count.Get()) + " commands" })).Style(style.FontSize(TypeBadge), style.TextColor(func() style.Color { return colors().InkFaint }))
-				})
 		})
 	})
 }
@@ -1757,6 +1708,13 @@ func paletteAction(a Actions, id string) func() {
 	return nil
 }
 
+func askColumnField(p Palette, label string, build func()) {
+	ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(Space1)).Children(func() {
+		mono(ui.Text(label)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
+		build()
+	})
+}
+
 // askDialog is the native front end for fx ask. It keeps the one-shot
 // request out of a terminal: the result is parsed from --json and shown here,
 // while the prompt and the console stay available for the main conversation.
@@ -1798,113 +1756,109 @@ func askDialog(h Host, sh *ShellState, p Palette, live func() Host) {
 					ui.Column().Style(style.Width(style.Fill), style.Padding(Space6, panelPad, Space4, panelPad), style.Gap(Space4)).Children(func() {
 						field := func(label string, build func()) {
 							ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
-
 								mono(ui.Text(label)).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
 								build()
 							})
 						}
 						field("Prompt", func() {
-
 							ui.TextArea(bindFormValue(&sh.AskPrompt)).Lines(2, 5).Label("Prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
 						})
-						field("Model override", func() {
-
-							ui.TextInput(bindFormValue(&sh.AskModel)).Placeholder("provider/model").Style(style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("Reasoning effort", func() {
-
-							ui.TextInput(bindFormValue(&sh.AskEffort)).Placeholder("auto, minimal, low, medium, high, xhigh").Style(style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("Additional directories", func() {
-							// The format rides in the empty control, where
-							// it belongs, instead of a paragraph beside it.
-
-							ui.TextArea(bindFormValue(&sh.AskAddDirs)).Placeholder("one absolute path per line").Lines(1, 3).Label("Additional directories").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("Context limit overrides", func() {
-
-							ui.TextArea(bindFormValue(&sh.AskContextLimits)).Placeholder("NAME=BYTES|off, one per line").Lines(1, 3).Label("Context limit overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+						ui.Row().Style(style.Width(style.Fill), style.Gap(Space4)).Children(func() {
+							askColumnField(p, "Model", func() {
+								ui.TextInput(bindFormValue(&sh.AskModel)).Placeholder("provider/model").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+							})
+							askColumnField(p, "Effort", func() {
+								ui.TextInput(bindFormValue(&sh.AskEffort)).Placeholder("auto, low, medium, high").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+							})
 						})
 						ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
-
 							mono(ui.Text("Access")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
 							ui.RadioGroup(func() {
 								choiceAskAccess := bindFormValue(&sh.AskAccess)
-
-								ui.Radio(choiceAskAccess, "auto", "Auto · rules, then review").Style(style.FontSize(TypeControl))
-
+								ui.Radio(choiceAskAccess, "auto", "Auto").Style(style.FontSize(TypeControl))
 								ui.Radio(choiceAskAccess, "ask", "Ask in terminal").Style(style.FontSize(TypeControl))
-
 								ui.Radio(choiceAskAccess, "full-access", "Full access").Style(style.FontSize(TypeControl))
-							})
+							}).Style(style.Direction(style.Horizontal), style.Gap(Space6))
 						})
-						ui.Row().Style(style.Width(style.Fill), style.Gap(Space9)).Children(func() {
-							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(Space1)).Children(func() {
 
-								mono(ui.Text("Fast mode")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
-								ui.RadioGroup(func() {
-									choiceAskFast := bindFormValue(&sh.AskFast)
+						hasAdvanced := sh.AskProvider != "" || sh.AskProviderOrder != "" || sh.AskTimeout != "" || sh.AskWaitMinutes != "" ||
+							sh.AskSession != "" || sh.AskAddDirs != "" || sh.AskContextLimits != "" || sh.AskConfig != "" ||
+							sh.AskSystem != "" || sh.AskImages != "" || sh.AskFast != "default" || sh.AskUltra != "default" ||
+							sh.AskNoSave || sh.AskStrict || sh.AskNoAdditionalDirs
+						advancedOpen := ui.NewSignal(hasAdvanced)
+						ui.ButtonBase().Label("Toggle advanced options").Style(style.Width(style.Fill), style.Padding(Space2, Space0), style.Align(style.Center), style.Gap(Space2)).OnClick(func() {
+							advancedOpen.Set(!advancedOpen.Peek())
+						}).Children(func() {
+							mono(ui.Text(func() string {
+								if advancedOpen.Get() {
+									return "▾ Advanced"
+								}
+								return "▸ Advanced"
+							})).Style(style.FontSize(TypeLabel), style.TextColor(p.InkMuted))
+						})
 
-									ui.Radio(choiceAskFast, "default", "Default").Style(style.FontSize(TypeControl))
-
-									ui.Radio(choiceAskFast, "on", "On").Style(style.FontSize(TypeControl))
-
-									ui.Radio(choiceAskFast, "off", "Off").Style(style.FontSize(TypeControl))
+						ui.Show(advancedOpen.Get, func() {
+							ui.Column().Style(style.Width(style.Fill), style.Gap(Space4)).Children(func() {
+								ui.Row().Style(style.Width(style.Fill), style.Gap(Space9)).Children(func() {
+									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(Space1)).Children(func() {
+										mono(ui.Text("Fast mode")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
+										ui.RadioGroup(func() {
+											choiceAskFast := bindFormValue(&sh.AskFast)
+											ui.Radio(choiceAskFast, "default", "Default").Style(style.FontSize(TypeControl))
+											ui.Radio(choiceAskFast, "on", "On").Style(style.FontSize(TypeControl))
+											ui.Radio(choiceAskFast, "off", "Off").Style(style.FontSize(TypeControl))
+										}).Style(style.Direction(style.Horizontal), style.Gap(Space4))
+									})
+									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(Space1)).Children(func() {
+										mono(ui.Text("Ultra mode")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
+										ui.RadioGroup(func() {
+											choiceAskUltra := bindFormValue(&sh.AskUltra)
+											ui.Radio(choiceAskUltra, "default", "Default").Style(style.FontSize(TypeControl))
+											ui.Radio(choiceAskUltra, "on", "On").Style(style.FontSize(TypeControl))
+											ui.Radio(choiceAskUltra, "off", "Off").Style(style.FontSize(TypeControl))
+										}).Style(style.Direction(style.Horizontal), style.Gap(Space4))
+									})
+								})
+								ui.Row().Style(style.Width(style.Fill), style.Gap(Space4)).Children(func() {
+									askColumnField(p, "Provider", func() {
+										ui.TextInput(bindFormValue(&sh.AskProvider)).Placeholder("gateway, google, codex").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+									})
+									askColumnField(p, "Provider order", func() {
+										ui.TextInput(bindFormValue(&sh.AskProviderOrder)).Placeholder("gateway-a,gateway-b").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+									})
+								})
+								ui.Row().Style(style.Width(style.Fill), style.Gap(Space4)).Children(func() {
+									askColumnField(p, "Timeout (s)", func() {
+										ui.TextInput(bindFormValue(&sh.AskTimeout)).Placeholder("fx --timeout").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+									})
+									askColumnField(p, "Wait (min)", func() {
+										ui.TextInput(bindFormValue(&sh.AskWaitMinutes)).Placeholder("10").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+									})
+								})
+								field("Session", func() {
+									ui.TextInput(bindFormValue(&sh.AskSession)).Placeholder("last").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+								})
+								field("Additional directories", func() {
+									ui.TextArea(bindFormValue(&sh.AskAddDirs)).Placeholder("one absolute path per line").Lines(1, 3).Label("Additional directories").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+								})
+								field("Context limits", func() {
+									ui.TextArea(bindFormValue(&sh.AskContextLimits)).Placeholder("NAME=BYTES|off, one per line").Lines(1, 3).Label("Context limits").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+								})
+								field("Config overrides", func() {
+									ui.TextArea(bindFormValue(&sh.AskConfig)).Placeholder("key=value, one per line").Lines(1, 3).Label("Config overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+								})
+								field("System prompt", func() {
+									ui.TextArea(bindFormValue(&sh.AskSystem)).Lines(1, 3).Label("System prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+								})
+								field("Images", func() {
+									ui.TextArea(bindFormValue(&sh.AskImages)).Placeholder("one path per line").Lines(1, 3).Label("Image paths").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
+								})
+								ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
+									ui.Checkbox(bindFormValue(&sh.AskNoSave), "No save").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
+									ui.Checkbox(bindFormValue(&sh.AskStrict), "Strict provider order").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
+									ui.Checkbox(bindFormValue(&sh.AskNoAdditionalDirs), "Ignore saved dirs").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
 								})
 							})
-							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(Space1)).Children(func() {
-
-								mono(ui.Text("Ultra mode")).Style(style.FontSize(TypeBadge), style.TextColor(p.InkMuted))
-								ui.RadioGroup(func() {
-									choiceAskUltra := bindFormValue(&sh.AskUltra)
-
-									ui.Radio(choiceAskUltra, "default", "Default").Style(style.FontSize(TypeControl))
-
-									ui.Radio(choiceAskUltra, "on", "On").Style(style.FontSize(TypeControl))
-
-									ui.Radio(choiceAskUltra, "off", "Off").Style(style.FontSize(TypeControl))
-								})
-							})
-						})
-						ui.Column().Style(style.Width(style.Fill), style.Gap(Space1)).Children(func() {
-
-							ui.Checkbox(bindFormValue(&sh.AskNoSave), "Do not save this request as a session").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
-
-							ui.Checkbox(bindFormValue(&sh.AskStrict), "Restrict gateway providers to the order below").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
-
-							ui.Checkbox(bindFormValue(&sh.AskNoAdditionalDirs), "Ignore saved additional directories").Style(style.FontSize(TypeControl)).Disabled(askDisabled)
-						})
-						field("Provider override", func() {
-
-							ui.TextInput(bindFormValue(&sh.AskProvider)).Placeholder("gateway, google, codex, grok").Style(style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("Config overrides", func() {
-
-							ui.TextArea(bindFormValue(&sh.AskConfig)).Placeholder("key=value, one per line").Lines(1, 3).Label("Config overrides").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("fx timeout (seconds)", func() {
-
-							ui.TextInput(bindFormValue(&sh.AskTimeout)).Placeholder("fx --timeout").Style(style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("Wait limit (minutes)", func() {
-
-							ui.TextInput(bindFormValue(&sh.AskWaitMinutes)).Placeholder("10").Style(style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("Provider order (optional, comma-separated)", func() {
-
-							ui.TextInput(bindFormValue(&sh.AskProviderOrder)).Placeholder("gateway-a,gateway-b").Style(style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("Resume session (last or id, optional)", func() {
-
-							ui.TextInput(bindFormValue(&sh.AskSession)).Placeholder("last").Style(style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("System prompt override (optional)", func() {
-
-							ui.TextArea(bindFormValue(&sh.AskSystem)).Lines(1, 3).Label("System prompt").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
-						})
-						field("Image paths (one per line, optional)", func() {
-
-							ui.TextArea(bindFormValue(&sh.AskImages)).Lines(1, 3).Label("Image paths").Style(style.FontSize(TypeInput), style.Width(style.Fill)).Disabled(askDisabled)
 						})
 
 						ui.Show(func() bool { return watchAsk().AskBusy }, func() {

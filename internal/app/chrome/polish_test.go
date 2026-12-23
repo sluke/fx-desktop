@@ -136,7 +136,7 @@ func TestSidebarEmptyStateKeepsShortNoteOnOneLine(t *testing.T) {
 	h.Actions.OpenHistory = nil
 	ts := ui.NewTester(func() { Frame(h) }, float32(1280), float32(800))
 	ts.Frame()
-	note, ok := ts.Find("Not a git repository")
+	note, ok := ts.Find("No git")
 	if !ok {
 		t.Fatal("sidebar note missing")
 	}

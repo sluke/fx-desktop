@@ -100,9 +100,9 @@ func fileBrowserPanel(host func() Host, p Palette) {
 		case "problem":
 			fileBrowserMessage(p, k.problem)
 		case "loading":
-			fileBrowserMessage(p, "Reading workspace…")
+			fileBrowserMessage(p, "Reading…")
 		case "empty":
-			fileBrowserMessage(p, "This folder is empty")
+			fileBrowserMessage(p, "Empty")
 		default:
 			type fileRowsSnap struct {
 				rev  uint64
@@ -154,10 +154,8 @@ func findFileRow(rows []FileRow, abs string, more bool, hint int) (FileRow, bool
 	return FileRow{}, false
 }
 
-// fileBrowserHead names the root and offers a fresh read. The footer already
-// shows the absolute path and the way to Finder, so the head stays short.
 func fileBrowserHead(h Host, p Palette) {
-	ui.Row().Style(s.NoShrink(true), s.Width(s.Fill), s.Padding(Space5, panelPad, Space2, panelPad), s.Align(s.Center), s.Gap(Space4)).Children(func() {
+	ui.Row().Style(s.NoShrink(true), s.Width(s.Fill), s.Height(36), s.Padding(Space0, panelPad), s.Align(s.Center), s.Gap(Space4), s.BorderColor(p.Hairline), s.BorderWidth(0, 0, 1, 0)).Children(func() {
 		name := filepath.Base(h.Files.Root)
 		if name == "" || name == "." || name == string(filepath.Separator) {
 			name = "Workspace"

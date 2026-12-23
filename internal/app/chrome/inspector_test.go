@@ -16,9 +16,9 @@ func TestFileRailTracksSessionContext(t *testing.T) {
 	for _, used := range []int{100, 800} {
 		h.Agent.ContextUsed, h.Agent.ContextTotal = used, 1000
 		publish()
-		mustHave(t, ts, "Context & Memory", countText(used)+" / 1.0k tokens")
+		mustHave(t, ts, "Context", countText(used)+" / 1.0k")
 		list, ok := ts.Find("Workspace files")
-		footer, found := ts.Find("Context & Memory")
+		footer, found := ts.Find("Context")
 		if !ok || !found || list.H <= 0 || list.Y+list.H > footer.Y || footer.Y < 600 {
 			t.Fatalf("file list and footer bounds: %+v %+v", list, footer)
 		}
@@ -27,10 +27,10 @@ func TestFileRailTracksSessionContext(t *testing.T) {
 	h.Agent.ContextTotal = 0
 	h.Agent.Tokens = "4.5M"
 	publish()
-	mustHave(t, ts, "Context & Memory", "Context usage unavailable", "Session tokens", "4.5M")
-	mustNotHave(t, ts, "800 / 1.0k tokens")
+	mustHave(t, ts, "Session", "4.5M")
+	mustNotHave(t, ts, "Context", "Context usage unavailable", "800 / 1.0k")
 	h.Agent.Tokens = ""
 	publish()
-	mustHave(t, ts, "Session tokens", "—")
+	mustHave(t, ts, "Session", "—")
 	mustNotHave(t, ts, "4.5M")
 }
