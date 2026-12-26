@@ -5,6 +5,8 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"fx-desktop/internal/conversation"
 )
 
 func questionCard(host func() ConversationHost, p Palette, r *ChatPermission) {
@@ -14,13 +16,33 @@ func questionCard(host func() ConversationHost, p Palette, r *ChatPermission) {
 		choices[i] = ui.NewSignal("")
 		custom[i] = ui.NewSignal("")
 	}
+	// answerFor reads one question's current answer with its mode: the exact
+	// selected choice, or the typed supplement when the question is free
+	// text or the user picked the Custom ("Other") radio. A selected choice
+	// counts even when its value is all whitespace; typed text must not be
+	// blank. ok reports whether an answer exists yet.
+	answerFor := func(i int, q conversation.Question) (conversation.FormAnswer, bool) {
+		v := choices[i].Get()
+		if len(q.Choices) == 0 {
+			if strings.TrimSpace(custom[i].Get()) == "" {
+				return conversation.FormAnswer{}, false
+			}
+			return conversation.FormAnswer{Text: custom[i].Get()}, true
+		}
+		if q.Custom != "" && v == q.Custom {
+			if strings.TrimSpace(custom[i].Get()) == "" {
+				return conversation.FormAnswer{}, false
+			}
+			return conversation.FormAnswer{Text: custom[i].Get(), Custom: true}, true
+		}
+		if v == "" {
+			return conversation.FormAnswer{}, false
+		}
+		return conversation.FormAnswer{Text: v}, true
+	}
 	isComplete := func() bool {
 		for i, q := range r.Questions {
-			v := choices[i].Get()
-			if len(q.Choices) == 0 || (q.Custom != "" && v == q.Custom) {
-				v = custom[i].Get()
-			}
-			if strings.TrimSpace(v) == "" {
+			if _, ok := answerFor(i, q); !ok {
 				return false
 			}
 			for j := 0; j < i; j++ {
@@ -31,20 +53,17 @@ func questionCard(host func() ConversationHost, p Palette, r *ChatPermission) {
 		}
 		return true
 	}
-	collect := func() map[string]string {
-		answers := make(map[string]string, len(choices))
+	collect := func() map[string]conversation.FormAnswer {
+		answers := make(map[string]conversation.FormAnswer, len(choices))
 		for i, q := range r.Questions {
-			v := choices[i].Get()
-			if len(q.Choices) == 0 || (q.Custom != "" && v == q.Custom) {
-				v = custom[i].Get()
-			}
-			if strings.TrimSpace(v) == "" {
+			answer, ok := answerFor(i, q)
+			if !ok {
 				return nil
 			}
 			if _, dup := answers[q.Key]; dup {
 				return nil
 			}
-			answers[q.Key] = v
+			answers[q.Key] = answer
 		}
 		return answers
 	}

@@ -9,8 +9,8 @@ import (
 
 func TestFx021FormAndRetryControls(t *testing.T) {
 	state := ConversationState{Draft: "keep this"}
-	var answers map[string]string
-	h := ConversationHost{Ready: true, Busy: true, Permission: &ChatPermission{ID: "q", Questions: []conversation.Question{{Key: "answer_1", Title: "Choose a color", Choices: []string{"Red", "Blue", "Other"}, Custom: "Other"}}}, AnswerForm: func(id string, a map[string]string) {
+	var answers map[string]conversation.FormAnswer
+	h := ConversationHost{Ready: true, Busy: true, Permission: &ChatPermission{ID: "q", Questions: []conversation.Question{{Key: "answer_1", Title: "Choose a color", Choices: []string{"Red", "Blue", "Other"}, Custom: "Other"}}}, AnswerForm: func(id string, a map[string]conversation.FormAnswer) {
 		if id != "q" {
 			t.Fatal(id)
 		}
@@ -29,7 +29,7 @@ func TestFx021FormAndRetryControls(t *testing.T) {
 	if err := ts.Click("Submit answers"); err != nil {
 		t.Fatal(err)
 	}
-	if answers["answer_1"] != "Violet" || state.Draft != "keep this" {
+	if answers["answer_1"] != (conversation.FormAnswer{Text: "Violet", Custom: true}) || state.Draft != "keep this" {
 		t.Fatalf("answers=%v draft=%s", answers, state.Draft)
 	}
 	h.Permission = nil

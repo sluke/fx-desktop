@@ -199,6 +199,12 @@ func hashLines(lines []string) []uint64 {
 	return hashes
 }
 
+// myersMaxDepth bounds the Myers search in lcsDiff. A shortest script needs
+// at least |n−m| edits, so when the line-count difference alone exceeds
+// this depth the search cannot succeed and its trace would be allocated
+// only to be discarded on the way to the DP fallback.
+const myersMaxDepth = 512
+
 // lcsDiff computes an optimal shortest edit script over lines. It first tries
 // Myers' O((N+M)D) algorithm with hashed line comparisons, which is much faster
 // and allocates far less memory than the quadratic DP table for typical edits.
@@ -222,14 +228,64 @@ func lcsDiff(a, b []string) []DiffLine {
 	}
 	ha := hashLines(a)
 	hb := hashLines(b)
-	maxD := n + m
-	if maxD > 512 {
-		maxD = 512
-	}
-	if out, ok := myersDiff(a, b, ha, hb, maxD); ok {
-		return out
+	// Skip the doomed search when the minimum possible edit distance
+	// (|n−m|) already exceeds the depth cap. Otherwise probe Myers at a
+	// shallow depth first: sparse edits (the common case) finish there
+	// with a small trace. Reaching beyond the probe depth means a large
+	// edit — check for a total rewrite before paying for the full search
+	// and its trace: if the sides share no line, every deletion followed
+	// by every addition is already optimal and the DP table would only
+	// prove it quadratically. Equal lines hash equal, so hash-disjoint
+	// guarantees string-disjoint; a mere hash collision sends us onward
+	// to Myers/DP, never to a wrong script.
+	if diff := n - m; diff <= myersMaxDepth && -diff <= myersMaxDepth {
+		maxD := min(n+m, myersMaxDepth)
+		probeD := min(maxD, 64)
+		if out, ok := myersDiff(a, b, ha, hb, probeD); ok {
+			return out
+		}
+		if probeD < maxD {
+			if linesDisjoint(ha, hb) {
+				return disjointScript(a, b)
+			}
+			if out, ok := myersDiff(a, b, ha, hb, maxD); ok {
+				return out
+			}
+		}
+	} else if linesDisjoint(ha, hb) {
+		return disjointScript(a, b)
 	}
 	return lcsDiffDP(a, b, ha, hb)
+}
+
+// disjointScript is the optimal script for sides with no common line.
+func disjointScript(a, b []string) []DiffLine {
+	out := make([]DiffLine, 0, len(a)+len(b))
+	for _, line := range a {
+		out = append(out, DiffLine{Kind: DiffDel, Text: line})
+	}
+	for _, line := range b {
+		out = append(out, DiffLine{Kind: DiffAdd, Text: line})
+	}
+	return out
+}
+
+// linesDisjoint reports whether no hash appears on both sides.
+func linesDisjoint(ha, hb []uint64) bool {
+	small, big := ha, hb
+	if len(ha) > len(hb) {
+		small, big = hb, ha
+	}
+	set := make(map[uint64]struct{}, len(small))
+	for _, h := range small {
+		set[h] = struct{}{}
+	}
+	for _, h := range big {
+		if _, ok := set[h]; ok {
+			return false
+		}
+	}
+	return true
 }
 
 func myersDiff(a, b []string, ha, hb []uint64, maxD int) ([]DiffLine, bool) {

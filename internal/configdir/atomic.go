@@ -1,6 +1,7 @@
 package configdir
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -21,6 +22,17 @@ var renameFile = os.Rename
 // cannot leave the new name pointing at a file whose bytes never reached
 // the disk.
 func WriteFile(path string, data []byte, perm os.FileMode) error {
+	return ReplaceFile(path, perm, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// ReplaceFile is WriteFile for content produced incrementally: write
+// streams into the same-directory temporary file, so a multi-megabyte
+// document never needs its whole encoded form as one []byte first. A
+// writer error discards the temporary file; the old file is untouched.
+func ReplaceFile(path string, perm os.FileMode, write func(io.Writer) error) error {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		if target, err := filepath.EvalSymlinks(path); err == nil {
 			path = target
@@ -36,7 +48,7 @@ func WriteFile(path string, data []byte, perm os.FileMode) error {
 		tmp.Close()
 		os.Remove(name)
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if err := write(tmp); err != nil {
 		cleanup()
 		return err
 	}

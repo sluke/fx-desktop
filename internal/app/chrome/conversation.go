@@ -220,7 +220,7 @@ type ConversationHost struct {
 	DraftEdited      func()
 	Stop             func()
 	ChoosePermission func(id, option string)
-	AnswerForm       func(string, map[string]string)
+	AnswerForm       func(string, map[string]conversation.FormAnswer)
 	// Changed repaints the window; the copy revert fires from a timer
 	// goroutine, which may call it because Invalidate is goroutine-safe.
 	Changed       func()

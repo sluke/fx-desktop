@@ -3129,8 +3129,9 @@ func (c *chatSession) runCommandTurn(client *acp.Client, sid string, turnGen int
 // prompt is empty: completed tool calls already arrived in the load replay,
 // and the desktop does not send them again. The call is a normal busy turn
 // on the session context, so Stop can cancel it and a short handshake budget
-// cannot. A cancelled turn and an upstream "no turn" error are reported and
-// not retried as a user message. The paused queue is not drained.
+// cannot. A cancelled, failed or refused turn and an upstream "no turn"
+// error are reported and not retried as a user message. The paused queue
+// is not drained.
 func (c *chatSession) continueLoadedTurn(client *acp.Client, sessionID string) {
 	if !c.producers.enter() {
 		return
@@ -3165,11 +3166,17 @@ func (c *chatSession) continueLoadedTurn(client *acp.Client, sessionID string) {
 		usage = result.Usage
 	}
 	if c.finishTurnLocked(turnGen, usage) && !c.closed {
-		switch {
+		// Share the terminal classification with ordinary and command turns:
+		// a failed or refused continuation must say so instead of looking
+		// like a clean finish. No failed-prompt retry is created (there is
+		// no user text to resend) and the paused queue is not drained.
+		switch outcome := classifyTurnOutcome(err, wasStopping, result.StopReason); {
 		case err != nil:
 			c.problem = "Could not continue the interrupted turn: " + err.Error()
-		case wasStopping || strings.EqualFold(result.StopReason, "cancelled"):
+		case outcome == turnCancelled:
 			c.problem = "The interrupted turn was cancelled and was not run again."
+		case outcome == turnFailed:
+			c.problem = "The interrupted turn stopped · " + result.StopReason
 		}
 	}
 	c.mu.Unlock()

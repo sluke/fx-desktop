@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"fx-desktop/internal/acp"
+	"fx-desktop/internal/conversation"
 )
 
 // TestFormOneOfSchemaValidation verifies that malformed or over-constrained
@@ -136,7 +137,7 @@ func TestFormPipeRejectsInvalidOneOfOnceAndAcceptsNextForm(t *testing.T) {
 	if snap.Permission == nil || snap.Permission.ID != "12" {
 		t.Fatalf("valid follow-up form not enqueued: %+v", snap.Permission)
 	}
-	chat.answerForm("12", map[string]string{"q": "blue"})
+	chat.answerForm("12", map[string]conversation.FormAnswer{"q": {Text: "blue"}})
 	resp3 := readWire()
 	if string(resp3.ID) != "12" || !strings.Contains(string(resp3.Result), `"accept"`) || !strings.Contains(string(resp3.Result), `"blue"`) {
 		t.Fatalf("valid form response = id:%s result:%s", resp3.ID, resp3.Result)

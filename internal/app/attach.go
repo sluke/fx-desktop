@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
@@ -102,6 +104,80 @@ type imageBatch struct {
 	maxEncoded int
 	ctx        context.Context
 	cancel     context.CancelFunc
+
+	// Settlement state, guarded by mu. The worker owns the batch until it
+	// hands the result off: it stores the pending-budget release and the
+	// loaded/refused result here, then queues a closure that references
+	// only the batch. The reservation therefore stays held while the
+	// result waits for the app loop — releasing it in the worker (as a
+	// defer did) let a second batch reserve the same bytes before the
+	// first was adopted. adoptImages (or retireImageBatches for a batch
+	// whose callback will never run) settles the release exactly once.
+	mu        sync.Mutex
+	release   func()
+	loaded    []chrome.Attachment
+	refused   []string
+	handedOff bool
+}
+
+// setRelease records the pending-budget release the worker took for this
+// batch (or the caller took beforehand, for a paste).
+func (b *imageBatch) setRelease(release func()) {
+	b.mu.Lock()
+	b.release = release
+	b.mu.Unlock()
+}
+
+// settle hands the recorded reservation back, exactly once.
+func (b *imageBatch) settle() {
+	b.mu.Lock()
+	release := b.release
+	b.release = nil
+	b.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+func (b *imageBatch) handedOffNow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.handedOff
+}
+
+// finishResult stores the worker's result on the batch and drops the
+// worker's input references (pasted bytes, paths) it no longer needs.
+func (b *imageBatch) finishResult(loaded []chrome.Attachment, refused []string) {
+	b.mu.Lock()
+	b.loaded = loaded
+	b.refused = refused
+	b.handedOff = true
+	b.pasted = nil
+	b.pastedName = ""
+	b.paths = nil
+	b.mu.Unlock()
+}
+
+// takeResult removes and returns the stored result; inputs are dropped too.
+func (b *imageBatch) takeResult() ([]chrome.Attachment, []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	loaded, refused := b.loaded, b.refused
+	b.loaded, b.refused = nil, nil
+	b.pasted = nil
+	b.pastedName = ""
+	b.paths = nil
+	return loaded, refused
+}
+
+// clearInputs drops the worker's input references when it exits without
+// handing off (cancellation, refusal before publish).
+func (b *imageBatch) clearInputs() {
+	b.mu.Lock()
+	b.pasted = nil
+	b.pastedName = ""
+	b.paths = nil
+	b.mu.Unlock()
 }
 
 // attachImageFiles turns dropped or chosen files into images on the next
@@ -157,11 +233,35 @@ func (c *Coordinator) enqueueImageBatch(s *ProjectWindow, batch *imageBatch) {
 // here as well: a high-resolution image is the most expensive part of the
 // request, and the app loop must not pay it (N5).
 //
-// The batch is admitted by the window before it reads anything, and gives those
-// bytes back when it ends: one drop's worth of compressed data is what a window
-// holds at a time, however many drops arrive at once (S5).
+// The batch is admitted by the window before it reads anything, and the
+// batch itself holds that reservation until its result is adopted or
+// discarded on the app loop: one drop's worth of compressed data is what a
+// window holds at a time, however many drops arrive at once (S5).
 func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
-	defer batch.cancel()
+	if batch.cancel != nil {
+		defer batch.cancel()
+	}
+	// Ownership of the pending reservation transfers to the batch: the
+	// worker settles it on every exit that does not hand the result to the
+	// app loop, and adoptImages settles it after adoption (or
+	// retireImageBatches settles a handed-off batch whose callback was
+	// dropped). Dispatch only queues — it does not run the callback — so
+	// releasing in the worker would free the bytes before adoption.
+	handedOff := false
+	defer func() {
+		batch.clearInputs()
+		if !handedOff {
+			batch.settle()
+		}
+	}()
+	publish := func(loaded []chrome.Attachment, refused []string) {
+		batch.finishResult(loaded, refused)
+		handedOff = true
+		s.dispatch(func() { c.adoptImages(s, batch) })
+	}
+	if batch.pending != nil {
+		batch.setRelease(batch.pending)
+	}
 	maxCount := maxDraftImages
 	remEncoded := chrome.MaxPromptBytes
 	if batch.budgetSet {
@@ -170,36 +270,27 @@ func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 	}
 	hasWork := len(batch.pasted) > 0 || len(batch.paths) > 0
 	if hasWork && maxCount <= 0 {
-		if batch.pending != nil {
-			batch.pending()
-		}
 		if batch.ctx.Err() != nil {
 			return
 		}
-		s.dispatch(func() { c.adoptImages(s, batch, nil, []string{draftImageLimitMessage()}) })
+		publish(nil, []string{draftImageLimitMessage()})
 		return
 	}
 	byteCap := maxRawForEncoded(remEncoded)
 	if hasWork && byteCap <= 0 {
-		if batch.pending != nil {
-			batch.pending()
-		}
 		if batch.ctx.Err() != nil {
 			return
 		}
-		s.dispatch(func() {
-			c.adoptImages(s, batch, nil, []string{fmt.Sprintf("the drop is over %s in total; add the rest in another message",
-				chrome.HumanSize(imageBatchBytes))})
-		})
+		publish(nil, []string{fmt.Sprintf("the drop is over %s in total; add the rest in another message",
+			chrome.HumanSize(imageBatchBytes))})
 		return
 	}
-	if batch.pending != nil {
-		defer batch.pending()
-	} else {
+	if batch.pending == nil {
 		// The window's admission for compressed bytes, taken once for the
-		// whole batch before anything is read and given back when this worker
-		// ends (S5). Reserving everything at once is what makes the wait
-		// deadlock-free: a batch that waits holds nothing while it waits.
+		// whole batch before anything is read and given back when the
+		// result is adopted or discarded (S5). Reserving everything at
+		// once is what makes the wait deadlock-free: a batch that waits
+		// holds nothing while it waits.
 		need := batchBytes(batch, byteCap)
 		release, err := s.imagePending.reserve(batch.ctx, need)
 		if err != nil {
@@ -208,10 +299,10 @@ func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 			}
 			// Too large for this window to ever hold: say so, instead of
 			// queueing a drop that could never be admitted.
-			s.dispatch(func() { c.adoptImages(s, batch, nil, []string{err.Error()}) })
+			publish(nil, []string{err.Error()})
 			return
 		}
-		defer release()
+		batch.setRelease(release)
 	}
 	candidates := len(batch.paths)
 	if len(batch.pasted) > 0 {
@@ -270,7 +361,7 @@ func (c *Coordinator) readImageBatch(s *ProjectWindow, batch *imageBatch) {
 	if batch.ctx.Err() != nil {
 		return
 	}
-	s.dispatch(func() { c.adoptImages(s, batch, loaded, refused) })
+	publish(loaded, refused)
 }
 
 // prepareImage validates and decodes one image on a worker, inside the window's
@@ -305,14 +396,47 @@ func (c *Coordinator) prepareImage(s *ProjectWindow, ctx context.Context, name s
 	return decodeImageAttachment(name, data, limit)
 }
 
+// errImageChanged marks a file whose length changed between the handle
+// stat that sized the read and the read itself.
+var errImageChanged = errors.New("changed while it was being read")
+
+// readSized reads exactly size bytes from r into a single allocation of
+// size+1: the extra byte is the witness that the source did not grow past
+// the size the batch reserved for. A source that shrank, or grew at all,
+// is refused rather than loaded past its reservation; callers may retry
+// the whole batch with fresh sizes.
+func readSized(r io.Reader, size, limit int) ([]byte, error) {
+	if size < 0 || size > limit {
+		return nil, fmt.Errorf("size %d over limit %d", size, limit)
+	}
+	data := make([]byte, size+1)
+	n, err := io.ReadFull(r, data)
+	if n == size && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		return data[:n], nil
+	}
+	if err == nil {
+		// Filled the witness byte: the source is longer than sized for.
+		return nil, errImageChanged
+	}
+	if n < size {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, errImageChanged
+		}
+		return nil, err
+	}
+	return nil, err
+}
+
 // readImageFile bounds one image's read and reports what went wrong in words a
 // person can act on.
 //
 // The size is checked from Lstat first, so a FIFO is refused without being
 // opened (opening one for reading blocks until a writer arrives). The opened
-// file is checked again as a regular file, and the bytes are read through
-// LimitReader: a file that grows between the check and the read is still cut
-// at the limit instead of being loaded whole (N5).
+// file is checked again as a regular file and its size sizes one exact
+// allocation (plus a witness byte), so a stable file is read without the
+// repeated growth io.ReadAll would pay. A file that grows or shrinks
+// between the checks and the read is refused as changed, never loaded
+// past the bytes the batch reserved (N5).
 func readImageFile(ctx context.Context, path string, limit int) (pendingImage, error) {
 	name := filepath.Base(path)
 	info, err := os.Lstat(path)
@@ -334,17 +458,20 @@ func readImageFile(ctx context.Context, path string, limit int) (pendingImage, e
 	}
 	defer file.Close()
 	// The path could have been replaced between the check and the open; the
-	// handle is what will actually be read.
+	// handle is what will actually be read, and its size sizes the buffer.
 	opened, err := file.Stat()
 	if err != nil || !opened.Mode().IsRegular() {
 		return pendingImage{}, fmt.Errorf("%s is not a regular file", name)
 	}
-	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+	if opened.Size() > int64(limit) {
+		return pendingImage{}, imageTooLarge(name, opened.Size(), limit)
+	}
+	data, err := readSized(file, int(opened.Size()), limit)
+	if errors.Is(err, errImageChanged) {
+		return pendingImage{}, fmt.Errorf("%s %s", name, errImageChanged.Error())
+	}
 	if err != nil {
 		return pendingImage{}, fmt.Errorf("could not read %s", name)
-	}
-	if len(data) > limit {
-		return pendingImage{}, imageTooLarge(name, int64(len(data)), limit)
 	}
 	if err := ctx.Err(); err != nil {
 		return pendingImage{}, err
@@ -391,7 +518,13 @@ func batchBytes(batch *imageBatch, capBytes int) int {
 // adoptImages attaches what the worker read. It runs on the app loop, where
 // the composer's state is owned, and only while the request that started the
 // read still owns the draft (N1).
-func (c *Coordinator) adoptImages(s *ProjectWindow, batch *imageBatch, loaded []chrome.Attachment, refused []string) {
+func (c *Coordinator) adoptImages(s *ProjectWindow, batch *imageBatch) {
+	loaded, refused := batch.takeResult()
+	// The pending reservation is released here, after adoption — on every
+	// path, including a retired batch or a gone chat. If this callback is
+	// dropped instead of run, retireImageBatches settles a handed-off
+	// batch; the release is idempotent either way.
+	defer batch.settle()
 	if s == nil || s.chat == nil {
 		return
 	}
@@ -399,7 +532,9 @@ func (c *Coordinator) adoptImages(s *ProjectWindow, batch *imageBatch, loaded []
 	tracked := false
 	for i, active := range s.images {
 		if active == batch {
-			s.images = append(s.images[:i], s.images[i+1:]...)
+			// Delete (not append-truncate) so the vacated tail slot cannot
+			// keep referencing this batch's pasted bytes or paths.
+			s.images = slices.Delete(s.images, i, i+1)
 			tracked = true
 			break
 		}
@@ -429,6 +564,12 @@ func (s *ProjectWindow) retireImageBatches() {
 	for _, batch := range batches {
 		if batch.cancel != nil {
 			batch.cancel()
+		}
+		// A worker that already handed off will not settle (its callback
+		// may be dropped with the window), so settle it here. A worker
+		// still reading settles itself when its cancellation lands.
+		if batch.handedOffNow() {
+			batch.settle()
 		}
 	}
 }

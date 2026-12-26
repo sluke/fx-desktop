@@ -18,6 +18,7 @@ import (
 
 	"fx-desktop/internal/acp"
 	"fx-desktop/internal/app/chrome"
+	"fx-desktop/internal/conversation"
 	"fx-desktop/internal/fxbin"
 	"fx-desktop/internal/fxconfig"
 	"fx-desktop/internal/testutil"
@@ -267,7 +268,7 @@ data: {"type":"finish","finishReason":{"unified":"stop"},"usage":{"inputTokens":
 	}
 	c.setConfig("mode", "ask")
 	awaitChat(t, c, func(s chatSnapshot) bool { return s.Mode == "ask" && !s.ConfigChanging })
-	c.answerForm(s.Permission.ID, map[string]string{"answer_1": "Violet", "answer_2": "Small"})
+	c.answerForm(s.Permission.ID, map[string]conversation.FormAnswer{"answer_1": {Text: "Violet", Custom: true}, "answer_2": {Text: "Small"}})
 	s = awaitChat(t, c, func(s chatSnapshot) bool { return !s.Busy })
 	if !clarified.Load() || s.fork.ID == "" || !strings.Contains(s.lastUsage, "6 thought") {
 		t.Fatalf("clarified=%v fork=%+v usage=%q", clarified.Load(), s.fork, s.lastUsage)

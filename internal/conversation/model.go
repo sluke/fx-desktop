@@ -71,6 +71,15 @@ type Question struct {
 	Custom     string
 }
 
+// FormAnswer is one answer to a form Question. Text is the exact value the
+// user selected or typed — never trimmed into a different choice. Custom
+// records that the user chose the Custom ("Other") mode and Text is their
+// free-form supplement, even when it happens to equal another choice.
+type FormAnswer struct {
+	Text   string
+	Custom bool
+}
+
 // Permission is the approval a running turn is waiting for. It must be chosen
 // explicitly; an expired request is never answered.
 type Permission struct {

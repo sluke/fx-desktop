@@ -357,7 +357,7 @@ func (c *Coordinator) completeDraftOp(done <-chan struct{}, handoff draftHandoff
 		}
 		c.lastDraftHandoffs[handoff.sourcePath] = handoff
 	}
-	if !handoff.ok && handoff.recoveryPath != "" && handoff.recoveryPath == handoff.sourcePath {
+	if handoff.protectSource || (!handoff.ok && handoff.recoveryPath != "" && handoff.recoveryPath == handoff.sourcePath) {
 		if c.protectedDrafts == nil {
 			c.protectedDrafts = map[string]draftHandoff{}
 		}
@@ -378,6 +378,76 @@ func (c *Coordinator) isDraftProtected(path string) (draftHandoff, bool) {
 	defer c.mu.Unlock()
 	h, ok := c.protectedDrafts[path]
 	return h, ok
+}
+
+// protectUnseenDraft guards path's file from the moment a restore slot for
+// it opens: until the restored draft is confirmed in the composer, a blank
+// initialization must not delete it and a first edit must back it up. An
+// existing protection entry (e.g. a failed move) keeps its record and gains
+// the unseen flag.
+func (c *Coordinator) protectUnseenDraft(path string) {
+	if c == nil || path == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.protectedDrafts == nil {
+		c.protectedDrafts = map[string]draftHandoff{}
+	}
+	h, ok := c.protectedDrafts[path]
+	if !ok {
+		h = draftHandoff{sourcePath: path, recoveryPath: path}
+	}
+	h.protectSource = true
+	if h.recoveryPath == "" {
+		h.recoveryPath = path
+	}
+	c.protectedDrafts[path] = h
+}
+
+// failedDraftLatest returns the retained latest snapshot for path that a
+// finished handoff recorded as not saved anywhere durable (neither the
+// source file nor a recovery copy verifiably holds it).
+func (c *Coordinator) failedDraftLatest(path string) (composerDraft, bool) {
+	if c == nil || path == "" {
+		return composerDraft{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, ok := c.lastDraftHandoffs[path]
+	if !ok || !h.hasLatest || h.latestSaved {
+		return composerDraft{}, false
+	}
+	if h.latest.Text == "" && len(h.latest.Images) == 0 {
+		return composerDraft{}, false
+	}
+	return h.latest, true
+}
+
+// markDraftLatestSaved records that the retained latest snapshot for path is
+// now durable at savedPath, clearing it as pending retry on every record.
+func (c *Coordinator) markDraftLatestSaved(path, savedPath string) {
+	if c == nil || path == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if h, ok := c.lastDraftHandoffs[path]; ok && h.hasLatest {
+		h.latestSaved = true
+		if h.recoveryPath == "" {
+			h.recoveryPath = savedPath
+		}
+		c.lastDraftHandoffs[path] = h
+	}
+	for done, rec := range c.draftHandoffs {
+		if rec.sourcePath == path && rec.hasLatest && !rec.latestSaved {
+			rec.latestSaved = true
+			if rec.recoveryPath == "" {
+				rec.recoveryPath = savedPath
+			}
+			c.draftHandoffs[done] = rec
+		}
+	}
 }
 
 func (c *Coordinator) clearDraftProtection(path string) {

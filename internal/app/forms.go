@@ -213,7 +213,28 @@ func (c *chatSession) popPermissionLocked() {
 	}
 }
 
+// formResult validates plain string answers. It stays for callers that
+// have no mode information (tests, direct answers): an exact choice match
+// wins, a non-choice text on a Custom question is the supplement.
 func formResult(questions []conversation.Question, answers map[string]string) (map[string]any, string, bool) {
+	if answers == nil {
+		return map[string]any{"action": "decline"}, "", true
+	}
+	modeled := make(map[string]conversation.FormAnswer, len(answers))
+	for key, text := range answers {
+		modeled[key] = conversation.FormAnswer{Text: text}
+	}
+	return formResultMode(questions, modeled)
+}
+
+// formResultMode validates answers while preserving each value exactly as
+// selected or typed. Blankness is a separate check from the submitted
+// value: an all-whitespace *choice* is a real option and submits verbatim,
+// while blank free text (or a blank Other supplement) is no answer at all.
+// A Custom-mode answer always goes out as the Custom choice plus the
+// supplement message, even when the supplement equals another choice —
+// the mode the user picked is intent, never inferred back from the text.
+func formResultMode(questions []conversation.Question, answers map[string]conversation.FormAnswer) (map[string]any, string, bool) {
 	if answers == nil {
 		return map[string]any{"action": "decline"}, "", true
 	}
@@ -225,18 +246,34 @@ func formResult(questions []conversation.Question, answers map[string]string) (m
 			return nil, "", false
 		}
 		seen[q.Key] = true
-		a := strings.TrimSpace(answers[q.Key])
-		if a == "" {
+		answer, answered := answers[q.Key]
+		if !answered {
 			return nil, "", false
 		}
-		if len(q.Choices) > 0 && !slices.Contains(q.Choices, a) {
+		a := answer.Text
+		switch {
+		case answer.Custom:
+			if q.Custom == "" || len(q.Choices) == 0 || strings.TrimSpace(a) == "" {
+				return nil, "", false
+			}
+			custom = append(custom, fmt.Sprintf("Answer %d (%s): %s", i+1, q.Title, a))
+			content[q.Key] = q.Custom
+		case len(q.Choices) > 0 && slices.Contains(q.Choices, a):
+			// Exact match on the offered value, whitespace and all.
+			content[q.Key] = a
+		case strings.TrimSpace(a) == "":
+			return nil, "", false
+		case len(q.Choices) > 0:
+			// No exact choice and no declared Other mode: only a Custom
+			// question may accept this as a supplement.
 			if q.Custom == "" {
 				return nil, "", false
 			}
 			custom = append(custom, fmt.Sprintf("Answer %d (%s): %s", i+1, q.Title, a))
-			a = q.Custom
+			content[q.Key] = q.Custom
+		default:
+			content[q.Key] = a
 		}
-		content[q.Key] = a
 	}
 	if len(answers) != len(seen) {
 		// An answer for a key the form never asked would silently widen
@@ -247,14 +284,14 @@ func formResult(questions []conversation.Question, answers map[string]string) (m
 	return map[string]any{"action": "accept", "content": content}, extra, len(extra) <= 64<<10
 }
 
-func (c *chatSession) answerForm(id string, answers map[string]string) {
+func (c *chatSession) answerForm(id string, answers map[string]conversation.FormAnswer) {
 	c.mu.Lock()
 	p := c.permission
 	if c.closed || c.stopping || p == nil || p.ID != id || len(p.Questions) == 0 || c.client == nil {
 		c.mu.Unlock()
 		return
 	}
-	response, extra, ok := formResult(p.Questions, answers)
+	response, extra, ok := formResultMode(p.Questions, answers)
 	if !ok || (extra != "" && !c.steering) {
 		c.problem = "Choose an option for each question or shorten the custom answers."
 		c.mu.Unlock()
