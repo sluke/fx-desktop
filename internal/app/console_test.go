@@ -303,6 +303,8 @@ func TestToggleConsoleAcceptsShellInput(t *testing.T) {
 	}
 	testutil.IsolateHome(t)
 	t.Setenv("SHELL", "/bin/sh")
+	// The shell can save history on exit while testing removes the temporary HOME.
+	t.Setenv("HISTFILE", os.DevNull)
 	c := NewCoordinator()
 	s := consoleSession()
 	s.project = t.TempDir()
